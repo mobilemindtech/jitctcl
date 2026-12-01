@@ -351,8 +351,9 @@ inline):
    `-verify`.
 5. **Avançado**: `list`/`dict` com elementos tipados, inline nível B,
    promoção automática, `CallFrame` mínimo para saídas.
-6. **Documentação para usuários**: um livro no estilo mdBook, publicado
-   no GitHub Pages, com exemplos executáveis para cada recurso:
+6. **Documentação para usuários, em inglês**: o README passa para inglês
+   e a documentação vira um livro no estilo mdBook, publicado no GitHub
+   Pages, com exemplos executáveis para cada recurso:
    instalação, assinaturas e tipos, o que compila em C × o que sai para o
    Tcl (com `jit::report`), módulos e invalidação (inclusive a
    consequência de trocar um `jit::proc` por `proc`, §16), diferenças em
