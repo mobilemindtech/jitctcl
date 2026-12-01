@@ -165,10 +165,9 @@ test div-1.2 {typed parameters are normalised on entry} -body {
 } -result 3.0
 
 # ---------------------------------------------------------------- compile errors
-test err-1.1 {mixing int and double in one variable} {
-    compileError mix {n:int} { set s 0; set s [expr {$s + 0.5}]; return $s }
-} {{JITC TCL COMPILE} {jit::proc ::ce::mix::mix: variable "s" mixes int and double (use a double literal such as 0.0 to make it double everywhere)
-    at line 1: set s [expr {$s + 0.5}]}}
+test err-1.1 {int and double in one variable: decided at run time} {
+    difftest mix {n:int} - { set s 0; if {$n > 0} { set s [expr {$s + 0.5}] }; return $s } {{0} {1}}
+} {}
 test err-1.2 {possibly unset variable} {
     compileError unset {n:int} {
         if {$n} { set x 1 }
@@ -185,13 +184,11 @@ test err-1.4 {call out to Tcl with -strict} {
 } {{JITC TCL COMPILE} {jit::proc ::ce::out::out: call out to Tcl command "puts" is not allowed with -strict
     at line 1: puts $n}}
 test err-1.5 {untyped parameter used as a number} {
-    compileError untyped {n} { expr {$n + 1} }
-} {{JITC TCL COMPILE} {jit::proc ::ce::untyped::untyped: operator +: a string used as a number (Tcl decides at run time; convert with int() or double(), or declare the type)
-    at line 1: expr {$n + 1}}}
+    difftest untyped {n} - { expr {$n + 1} } {{1} {1.5} {0x10} {abc} {""} {{1 2}} {nan} {1e400}}
+} {}
 test err-1.6 {numbers and strings in one variable} {
-    compileError str {n:int} { set s "abc"; set s $n; return $s }
-} {{JITC TCL COMPILE} {jit::proc ::ce::str::str: variable "s" mixes numbers and strings (obj and int)
-    at line 1: set s $n}}
+    difftest str {n:int} - { set s "abc"; if {$n} { set s $n }; append s x; return $s } {{0} {7}}
+} {}
 test err-1.7 {catch} {
     compileError ctch {n:int} { catch { expr {1/$n} }; return $n }
 } {{JITC TCL COMPILE} {jit::proc ::ce::ctch::ctch: catch/try is not supported yet

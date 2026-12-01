@@ -199,6 +199,8 @@ proc ::jitc::tcl::CompileModule {module} {
         set f [open [file join $dir runtime.h]]; set rt [read $f]; close $f
         # a unique marker keeps distinct compilations of the same module apart
         set cdef [list options [dict get $config -opt] code "/* jitc::tcl module $module #[incr seq] */\n$rt\n$csrc"]
+        # kept for inspection (jit::dump, failed compilations)
+        dict set modules $module csrc $csrc
         # compile (and resolve every entry point) before replacing any command
         jitc::symbols $cdef
         dict for {fq P} $procs {

@@ -1,0 +1,116 @@
+# numbers.test -- dynamic numbers: strings used as numbers, int/double
+# decided at run time, comparisons Tcl decides at run time; differential
+source [file join [file dirname [file normalize [info script]]] common.tcl]
+
+proc each {xs} { lmap x $xs { list $x } }
+proc pairs {xs ys} { set r {}; foreach x $xs { foreach y $ys { lappend r [list $x $y] } }; return $r }
+set vals [list 0 1 -7 3 2.5 -0.5 0x1F 1e3 " 4 " "" abc nan {1 2} 1e400 true]
+set small [list 0 1 -7 3 2.5 0x1F "" abc]
+
+test num-1.1 {arithmetic on strings} {
+    difftest a1 {a b} - {
+        list [expr {$a + $b}] [expr {$a - $b}] [expr {$a * $b}]
+    } [pairs $vals $small]
+} {}
+test num-1.2 {division, power: integer or float rules at run time} {
+    difftest a2 {a b} - { list [expr {$a / $b}] [expr {$a ** $b}] } [pairs $small {2 -2 0 0.5 2.0 x}]
+} {}
+test num-1.3 {integer-only operators} {
+    difftest a3 {a b} - {
+        list [expr {$a & $b}] [expr {$a | $b}] [expr {$a ^ $b}] [expr {$a % $b}] [expr {$a << 1}] [expr {$b >> 1}] [expr {~$a}]
+    } [pairs $vals {1 3 2.5 abc 0 ""}]
+} {}
+test num-1.4 {mixed with typed values} {
+    difftest a4 {a i:int d:double} - {
+        list [expr {$a + $i}] [expr {$i * $a}] [expr {$a + $d}] [expr {$d - $a}] [expr {$i ^ $a}] [expr {-$a}] [expr {+$a}] [expr {!$a}]
+    } [lmap v $vals { list $v 3 1.5 }]
+} {}
+test num-1.5 {comparisons Tcl decides at run time} {
+    difftest c1 {a b} - {
+        list [expr {$a < $b}] [expr {$a > $b}] [expr {$a <= $b}] [expr {$a >= $b}] [expr {$a == $b}] [expr {$a != $b}]
+    } [pairs {0 10 9 "10" " 1" 0x10 16 abc "" nan 2.5 1e3} {9 10 "1" 16 abc "" nan 2.5 0}]
+} {}
+test num-1.6 {comparisons with typed values and constants} {
+    difftest c2 {a i:int d:double} - {
+        list [expr {$a < $i}] [expr {$i < $a}] [expr {$a == $d}] [expr {$a < 5}] [expr {$a == 0}] [expr {$a eq $i}]
+    } [lmap v $vals { list $v 3 1.5 }]
+} {}
+test num-1.7 {conditions and loops bounded by strings (numeric ones: "abc" loops forever in Tcl too)} {
+    difftest c3 {n} - {
+        set s 0
+        for {set i 0} {$i < $n} {incr i} { set s [expr {$s + $i}] }
+        if {$n} { lappend s yes } else { lappend s no }
+        return $s
+    } [each {0 1 5 2.5 0x3}]
+} {}
+test num-1.8 {math functions with string arguments} {
+    difftest m1 {a} - {
+        list [expr {abs($a)}] [expr {int($a)}] [expr {double($a)}] [expr {round($a)}] [expr {wide($a)}] [expr {bool($a)}] [expr {sqrt(abs($a))}]
+    } [each {0 -7 2.5 -2.5 0x1F abc "" 1e3}]
+} {}
+test num-1.9 {min/max with mixed kinds} {
+    difftest m2 {a b:int c:double} - { list [expr {min($a, $b)}] [expr {max($a, $c)}] [expr {max($b, $c)}] [expr {min($b, $c, $a)}] } \
+        [lmap v {0 5 2.5 -1 2 2.0 abc} { list $v 2 2.0 }]
+} {}
+test num-1.10 {int and double merged in a variable} {
+    difftest v1 {n:int} - {
+        set x 0
+        for {set i 0} {$i < $n} {incr i} { if {$i % 2} { set x [expr {$x + 0.5}] } else { set x [expr {$x + 1}] } }
+        list $x [expr {$x * 2}] [expr {$x > 1}]
+    } [each {0 1 2 3 4}]
+} {}
+test num-1.11 {numbers stored into a string variable} {
+    difftest v2 {s} - {
+        set v $s
+        set v [expr {$v * 2}]
+        append v !
+        set w 1
+        set w "x$w"
+        list $v $w
+    } [each {3 2.5 0x10}]
+} {}
+test num-1.12 {returns: undeclared num, declared int and double} -body {
+    namespace eval ::dn {
+        jit::proc half {a} { expr {$a / 2} }
+        jit::proc toint {a} int { expr {$a * 1} }
+        jit::proc todbl {a} double { expr {$a * 1} }
+        jit::proc use {a} { list [half $a] [expr {[half $a] + 1}] [todbl $a] }
+    }
+    list [::dn::half 7] [::dn::half 7.0] [::dn::toint 3] [catch {::dn::toint 1.5} m] $m [::dn::todbl 3] [::dn::use 5]
+} -result {3 3.5 3 1 {expected integer but got "1.5"} 3.0 {2 3 5.0}}
+test num-1.13 {typed parameters fed with dynamic values (direct calls)} -body {
+    namespace eval ::dp {
+        jit::proc sq {x:int} int { expr {$x * $x} }
+        jit::proc hv {x:double} double { expr {$x / 2} }
+        jit::proc use {a} { list [sq $a] [hv $a] }
+        jit::proc same {a} { sq [expr {$a * 1}] }
+    }
+    list [::dp::use 6] [catch {::dp::use abc} m] $m [::dp::same 4] [catch {::dp::same 1.5} m] $m
+} -result {{36 3.0} 1 {expected integer but got "abc"} 16 1 {expected integer but got "1.5"}}
+test num-1.14 {a CRC-style loop over a table of strings} {
+    difftest crc {s} - {
+        set tbl {}
+        for {set i 0} {$i < 256} {incr i} {
+            set c $i
+            for {set j 0} {$j < 8} {incr j} {
+                if {$c & 1} { set c [expr {($c >> 1) ^ 0xEDB88320}] } else { set c [expr {$c >> 1}] }
+            }
+            lappend tbl [format 0x%08X $c]
+        }
+        set crc 0xFFFFFFFF
+        foreach ch [split $s ""] {
+            set b [scan $ch %c]
+            set crc [expr {[lindex $tbl [expr {($crc ^ $b) & 0xFF}]] ^ (($crc >> 8) & 0x00FFFFFF)}]
+        }
+        expr {$crc ^ 0xFFFFFFFF}
+    } [each {"" a "hello world" "The quick brown fox"}]
+} {}
+test num-1.15 {64-bit limits: overflow is an error where Tcl makes a bignum (bignum operands too)} {
+    set r {}
+    foreach e {{$a + 1} {$a * 2} {$a << 1} {-$a} {$a - 1} {$a & 1}} {
+        lappend r [difftest ov[llength $r] {a} - "expr {$e}" {{9223372036854775807} {-9223372036854775808} {5}}]
+    }
+    return [string trim [join $r ""]]
+} {}
+
+cleanupTests

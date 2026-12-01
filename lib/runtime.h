@@ -598,3 +598,138 @@ static Tcl_Obj *jt_tv_ns(const char *procNs, Tcl_Obj *ns, Tcl_Obj *name) {
     Tcl_AppendToObj(r, n, -1);
     return r;
 }
+
+/* ======================================================================
+ * Dynamic numbers ("num"): a value that is an int or a double, decided at
+ * run time, kept in three C variables: tag (0 int, 1 double), wide, double.
+ * Strings used as numbers are converted with Tcl's rules and messages.
+ * ====================================================================== */
+
+/* Tcl's error for an operand an operator cannot use (IllegalExprOperandType);
+ * side: "left ", "right " or "" */
+static int jt_err_operand(Tcl_Interp *interp, Tcl_Obj *o, const char *side, const char *op) {
+    void *p;
+    int type;
+    const char *desc;
+    Tcl_Size n;
+    if (Tcl_GetNumberFromObj(NULL, o, &p, &type) != TCL_OK) {
+        if (Tcl_ListObjLength(NULL, o, &n) == TCL_OK && n > 1) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("cannot use a list as %soperand of \"%s\"", side, op));
+            Tcl_SetErrorCode(interp, "ARITH", "DOMAIN", "list", (char *)NULL);
+            return TCL_ERROR;
+        }
+        desc = "non-numeric string";
+    } else if (type == TCL_NUMBER_NAN) {
+        desc = "non-numeric floating-point value";
+    } else if (type == TCL_NUMBER_DOUBLE) {
+        desc = "floating-point value";
+    } else {
+        desc = "(big) integer";
+    }
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("cannot use %s \"%s\" as %soperand of \"%s\"",
+        desc, Tcl_GetString(o), side, op));
+    Tcl_SetErrorCode(interp, "ARITH", "DOMAIN", desc, (char *)NULL);
+    return TCL_ERROR;
+}
+static int jt_err_operand_d(Tcl_Interp *interp, double d, const char *side, const char *op) {
+    Tcl_Obj *o = Tcl_NewDoubleObj(d);
+    Tcl_IncrRefCount(o);
+    jt_err_operand(interp, o, side, op);
+    Tcl_DecrRefCount(o);
+    return TCL_ERROR;
+}
+
+/* a string used as an operand of an arithmetic operator */
+static int jt_num(Tcl_Interp *interp, Tcl_Obj *o, const char *side, const char *op,
+                  int *t, Tcl_WideInt *i, double *d) {
+    void *p;
+    int type;
+    if (Tcl_GetNumberFromObj(NULL, o, &p, &type) != TCL_OK || type == TCL_NUMBER_NAN)
+        return jt_err_operand(interp, o, side, op);
+    if (type == TCL_NUMBER_INT) { *t = 0; *i = *(Tcl_WideInt *)p; *d = 0.0; return TCL_OK; }
+    if (type == TCL_NUMBER_DOUBLE) { *t = 1; *d = *(double *)p; *i = 0; return TCL_OK; }
+    return jt_err_overflow(interp);     /* bignum */
+}
+/* ... of an integer-only operator */
+static int jt_int(Tcl_Interp *interp, Tcl_Obj *o, const char *side, const char *op, Tcl_WideInt *i) {
+    void *p;
+    int type;
+    if (Tcl_GetNumberFromObj(NULL, o, &p, &type) != TCL_OK || type == TCL_NUMBER_NAN
+            || type == TCL_NUMBER_DOUBLE)
+        return jt_err_operand(interp, o, side, op);
+    if (type == TCL_NUMBER_INT) { *i = *(Tcl_WideInt *)p; return TCL_OK; }
+    return jt_err_overflow(interp);
+}
+
+/* numeric comparison: -1, 0, 1, or 2 when unordered (NaN) */
+static int jt_cmp_nn(int ta, Tcl_WideInt ia, double da, int tb, Tcl_WideInt ib, double db) {
+    if (!ta && !tb) return (ia > ib) - (ia < ib);
+    if (!ta) return JT_ISNAN(db) ? 2 : jt_cmp_id(ia, db);
+    if (!tb) return JT_ISNAN(da) ? 2 : -jt_cmp_id(ib, da);
+    if (JT_ISNAN(da) || JT_ISNAN(db)) return 2;
+    return (da > db) - (da < db);
+}
+static int jt_isempty(Tcl_Obj *o) {
+    if (o->bytes) return o->length == 0;
+    return Tcl_GetString(o)[0] == 0;
+}
+/* Tcl's comparison operators on values that may be numbers or strings:
+ * numeric when both are numbers, else a string comparison */
+static int jt_cmp_oo(Tcl_Obj *a, Tcl_Obj *b) {
+    void *pa, *pb;
+    int ta, tb;
+    if (!jt_isempty(a) && !jt_isempty(b)
+            && Tcl_GetNumberFromObj(NULL, a, &pa, &ta) == TCL_OK
+            && Tcl_GetNumberFromObj(NULL, b, &pb, &tb) == TCL_OK) {
+        if (ta == TCL_NUMBER_NAN || tb == TCL_NUMBER_NAN) return 2;
+        if (ta == TCL_NUMBER_INT && tb == TCL_NUMBER_INT) {
+            Tcl_WideInt x = *(Tcl_WideInt *)pa, y = *(Tcl_WideInt *)pb;
+            return (x > y) - (x < y);
+        }
+        if (ta != TCL_NUMBER_BIG && tb != TCL_NUMBER_BIG)
+            return jt_cmp_nn(ta == TCL_NUMBER_DOUBLE, ta == TCL_NUMBER_INT ? *(Tcl_WideInt *)pa : 0,
+                             ta == TCL_NUMBER_DOUBLE ? *(double *)pa : 0.0,
+                             tb == TCL_NUMBER_DOUBLE, tb == TCL_NUMBER_INT ? *(Tcl_WideInt *)pb : 0,
+                             tb == TCL_NUMBER_DOUBLE ? *(double *)pb : 0.0);
+        {   /* a bignum: compare as doubles */
+            double x, y;
+            Tcl_GetDoubleFromObj(NULL, a, &x); Tcl_GetDoubleFromObj(NULL, b, &y);
+            return (x > y) - (x < y);
+        }
+    }
+    return jt_strcmp(a, b);
+}
+/* a value compared with a number (t, i, d) */
+static int jt_cmp_on(Tcl_Obj *a, int t, Tcl_WideInt i, double d) {
+    void *pa;
+    int ta, r;
+    Tcl_Obj *b;
+    if (!jt_isempty(a) && Tcl_GetNumberFromObj(NULL, a, &pa, &ta) == TCL_OK
+            && ta != TCL_NUMBER_BIG) {
+        if (ta == TCL_NUMBER_NAN) return 2;
+        return jt_cmp_nn(ta == TCL_NUMBER_DOUBLE, ta == TCL_NUMBER_INT ? *(Tcl_WideInt *)pa : 0,
+                         ta == TCL_NUMBER_DOUBLE ? *(double *)pa : 0.0, t, i, d);
+    }
+    b = t ? Tcl_NewDoubleObj(d) : Tcl_NewWideIntObj(i);
+    Tcl_IncrRefCount(b);
+    r = jt_cmp_oo(a, b);
+    Tcl_DecrRefCount(b);
+    return r;
+}
+static Tcl_Obj *jt_box_num(int t, Tcl_WideInt i, double d) {
+    return t ? Tcl_NewDoubleObj(d) : Tcl_NewWideIntObj(i);
+}
+/* a num where an integer is required (typed parameter, return, incr) */
+static int jt_num_int(Tcl_Interp *interp, int t, Tcl_WideInt i, double d, Tcl_WideInt *r) {
+    Tcl_Obj *o;
+    if (!t) { *r = i; return TCL_OK; }
+    o = Tcl_NewDoubleObj(d);
+    Tcl_IncrRefCount(o);
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("expected integer but got \"%s\"", Tcl_GetString(o)));
+    Tcl_DecrRefCount(o);
+    Tcl_SetErrorCode(interp, "TCL", "VALUE", "NUMBER", (char *)NULL);
+    return TCL_ERROR;
+}
+static void jt_append_num(Tcl_Obj *r, int t, Tcl_WideInt i, double d) {
+    if (t) jt_append_dbl(r, d); else jt_append_int(r, i);
+}

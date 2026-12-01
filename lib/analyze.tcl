@@ -4,6 +4,8 @@
 #   {kind attrs}
 # with kind one of
 #   int double     numbers
+#   num            int or double decided at run time (strings used as
+#                  numbers, merges of int and double)
 #   char           one character (or "" from an out-of-range index): codepoint
 #   obj            a Tcl_Obj* (strings, lists, dicts)
 #   none           not known yet (bottom; recursion / inference in progress)
@@ -220,9 +222,7 @@ proc ::jitc::tcl::analyze::join {P pc a b what} {
     if {$ka eq "none"} { return $b }
     if {$kb eq "none"} { return $a }
     if {$ka ne $kb} {
-        if {[lsort [list $ka $kb]] eq {double int}} {
-            Err $P $pc "$what is int on one path and double on another (use double literals)"
-        }
+        if {$ka in {int double num} && $kb in {int double num}} { return [V num] }
         return [V junk]
     }
     set attrs {}
@@ -241,18 +241,19 @@ proc ::jitc::tcl::analyze::joinVar {P pc old new name} {
     if {$old eq "none"} { return $new }
     set pair [lsort [list $old $new]]
     if {$pair eq {char obj}} { return obj }
-    if {$pair eq {double int}} {
-        Err $P $pc "variable \"$name\" mixes int and double (use a double literal such as 0.0 to make it double everywhere)"
-    }
-    Err $P $pc "variable \"$name\" mixes numbers and strings ($old and $new)"
+    # int and double: decided at run time
+    if {$old in {int double num} && $new in {int double num}} { return num }
+    # numbers and strings: the variable holds strings, numbers are formatted
+    if {$old in {char obj int double num} && $new in {char obj int double num}} { return obj }
+    Err $P $pc "variable \"$name\" mixes $old and $new"
 }
 
 proc ::jitc::tcl::analyze::needNum {P pc v what} {
     switch -- [K $v] {
-        int - double - none { return [K $v] }
+        int - double - none - num { return [K $v] }
         big  { Err $P $pc "integer literal [A $v text] does not fit in 64 bits" }
         junk { Err $P $pc "$what: value has different kinds on different paths (e.g. if without else)" }
-        char - obj { Err $P $pc "$what: [Show $v] used as a number (Tcl decides at run time; convert with int() or double(), or declare the type)" }
+        char - obj { return num }
         default { Err $P $pc "$what: unexpected value [K $v]" }
     }
 }
@@ -266,7 +267,7 @@ proc ::jitc::tcl::analyze::needInt {P pc v what} {
 # any value usable as a string (numbers are formatted, chars boxed)
 proc ::jitc::tcl::analyze::needStr {P pc v what} {
     switch -- [K $v] {
-        int - double - char - obj - none { return [K $v] }
+        int - double - char - obj - none - num { return [K $v] }
         big  { Err $P $pc "integer literal [A $v text] does not fit in 64 bits" }
         junk { Err $P $pc "$what: value has different kinds on different paths (e.g. if without else)" }
         default { Err $P $pc "$what: unexpected value [K $v]" }
@@ -415,7 +416,7 @@ proc ::jitc::tcl::analyze::mathfunc {P pc fn argv} {
             set r none
             foreach a $types {
                 if {$a eq "none"} continue
-                if {$r ne "none" && $a ne $r} { Err $P $pc "${fn}() with mixed int and double arguments (convert explicitly with double())" }
+                if {$r ne "none" && $a ne $r} { set r num; continue }
                 set r $a
             }
             return [V $r]
@@ -615,9 +616,6 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             appendScalar - lappendScalar - lappendList {
                 set v [lindex $a 0]
                 needStr $P $pc $top $op
-                if {[dict get $localT $v] in {int double}} {
-                    Err $P $pc "[expr {$op eq "appendScalar" ? "append" : "lappend"}] to \"[VarName $P $v]\", which holds numbers"
-                }
                 SetVar $P $pc localT changed $v obj
                 dict set assigned $v 1
                 set stack [unalias [lrange $stack 0 end-1] $v]
@@ -636,7 +634,11 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 if {[K $top] eq "obj"} { Err $P $pc "expr of a string value (Tcl converts it at run time); use int() or double()" }
                 needStr $P $pc $top "expr"
             }
-            uplus { needNum $P $pc $top "unary +" }
+            uplus {
+                # +$s checks that $s is a number
+                if {[K $top] in {obj char}} { set stack [lreplace $stack end end [V num]] } \
+                else { needNum $P $pc $top "unary +" }
+            }
             jump { set succ [list [lindex $a 0]]; dict set targets [lindex $a 0] 1 }
             jumpTrue - jumpFalse {
                 if {[K $top] ne "obj"} { needNum $P $pc $top "condition" }
@@ -655,7 +657,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             done {
                 set succ {}
                 switch -- [K $top] {
-                    int - double - char - none { lappend rets [K $top] }
+                    int - double - char - none - num { lappend rets [K $top] }
                     obj { lappend rets [expr {[HasA $top text] && [A $top text] eq "" ? "void" : "obj"}] }
                     junk { lappend rets junk }
                     default { needStr $P $pc $top "return value" }
@@ -672,7 +674,10 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 if {[K $top] ne "obj"} { needNum $P $pc $top "!" }
                 set stack [lreplace $stack end end [V int]]
             }
-            bitnot { set stack [lreplace $stack end end [V [needInt $P $pc $top "~"]]] }
+            bitnot {
+                set t [needInt $P $pc $top "~"]
+                set stack [lreplace $stack end end [V [expr {$t eq "none" ? "none" : "int"}]]]
+            }
             streq - strneq - strcmp {
                 needStr $P $pc $top $op; needStr $P $pc [lindex $stack end-1] $op
                 set stack [lreplace $stack end-1 end [V int]]
@@ -894,9 +899,10 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                     set tb [needNum $P $pc $b "operator [OpName $op]"]
                     if {"none" in [list $ta $tb]} { lappend stack [V none] } \
                     elseif {$ta eq "int" && $tb eq "int"} { lappend stack [V int] } \
-                    else { lappend stack [V double] }
+                    elseif {"double" in [list $ta $tb]} { lappend stack [V double] } \
+                    else { lappend stack [V num] }
                 } elseif {$op in $compare} {
-                    CompareKinds $P $pc $op $x $b
+                    if {[CompareKinds $P $pc $op $x $b] eq "dyn"} { dict set calls $pc cmpdyn }
                     lappend stack [V int]
                 } else {
                     Err $P $pc "bytecode operation \"$op\" is not handled"
@@ -939,7 +945,7 @@ proc ::jitc::tcl::analyze::MarkU {ucacheVar v} {
 # Which comparisons are statically typable (see docs/design.md §15)
 proc ::jitc::tcl::analyze::CompareKinds {P pc op x b} {
     set kx [K $x]; set kb [K $b]
-    if {$kx in {int double none} && $kb in {int double none}} return
+    if {$kx in {int double none num} && $kb in {int double none num}} return
     foreach {u w} [list $x $b $b $x] {
         set ku [K $u]; set kw [K $w]
         # char vs char: codepoint order equals Tcl's order for single characters
@@ -949,7 +955,8 @@ proc ::jitc::tcl::analyze::CompareKinds {P pc op x b} {
         # string vs non-numeric constant: always a string comparison in Tcl
         if {$ku in {char obj} && $kw eq "obj" && [HasA $w text] && ![string is double -strict [A $w text]]} return
     }
-    Err $P $pc "operator [OpName $op] between [Show $x] and [Show $b]: Tcl decides between numeric and string comparison at run time; use eq/ne/string compare, or convert with int()/double()"
+    # Tcl decides between numeric and string comparison at run time
+    return dyn
 }
 
 proc ::jitc::tcl::analyze::CallType {P pc target argv registry retTypes} {
@@ -1053,6 +1060,7 @@ proc ::jitc::tcl::analyze::module {procs registry} {
                     if {$r eq $t} continue
                     set pair [lsort [list $r $t]]
                     if {$pair in {{char obj} {obj void} {char void}}} { set r obj; continue }
+                    if {$r in {int double num} && $t in {int double num}} { set r num; continue }
                     if {"void" in $pair} {
                         Err $P -1 "returns a value on some paths and nothing on others; declare the return type"
                     }
@@ -1061,6 +1069,8 @@ proc ::jitc::tcl::analyze::module {procs registry} {
                     }
                     Err $P -1 "returns both numbers and strings; declare the return type"
                 }
+                # a number decided at run time is returned as a Tcl value
+                if {$r eq "num"} { set r obj }
                 if {$r ne [dict get $retTypes $fq]} { dict set retTypes $fq $r; set moduleChanged 1 }
             }
         }
@@ -1080,8 +1090,8 @@ proc ::jitc::tcl::analyze::module {procs registry} {
             if {$t eq "none"} continue
             if {$t eq "junk" && $rk ne "void"} { Err $P -1 "returns values of different kinds on different paths" }
             switch -- $rk {
-                int { if {$t ne "int"} { Err $P -1 "declared to return $ret but returns $t" } }
-                double { if {$t ni {int double}} { Err $P -1 "declared to return $ret but returns $t" } }
+                int { if {$t ni {int num}} { Err $P -1 "declared to return $ret but returns $t" } }
+                double { if {$t ni {int double num}} { Err $P -1 "declared to return $ret but returns $t" } }
                 char { if {$t ne "char"} { Err $P -1 "declared to return char but returns $t" } }
             }
         }
