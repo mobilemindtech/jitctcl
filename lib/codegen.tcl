@@ -711,10 +711,10 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 }
                 set res [dict get $calls $pc]
                 append c [Hz $pc [lmap av $argv {OE {*}$av}]]
-                if {[lindex $res 0] eq "mathfunc"} {
-                    append c [Mathfunc [lindex $res 1] $argv $base]
-                } else {
-                    append c [Call [lindex $res 1] $argv $base $infos $procs]
+                switch -- [lindex $res 0] {
+                    mathfunc { append c [Mathfunc [lindex $res 1] $argv $base] }
+                    call { append c [Call [lindex $res 1] $argv $base $infos $procs] }
+                    xcall - escape { append c [Escape $res $base [lindex $stack $base] $argv [dict get $P ns]] }
                 }
                 append c [RefreshFor]
             }
@@ -1053,6 +1053,52 @@ proc ::jitc::tcl::codegen::Call {target argv base infos procs} {
             set vt [expr {$ret eq "bool" ? "int" : $rk}]
             append c "    [slot $base $vt] = _r;\n"
         }
+    }
+    append c "  }\n"
+    return $c
+}
+
+# call out to Tcl (escape) or to a jit::proc of another module (xcall)
+proc ::jitc::tcl::codegen::Escape {res base cmdv argv ns} {
+    lassign $res kind name
+    set n [expr {[llength $argv] + 3}]
+    set pre ""; set post ""
+    if {$kind eq "xcall"} {
+        set cmd [lit $name]
+    } else {
+        lassign [Obj $base $cmdv] p1 cmd p2
+        append pre $p1; append post $p2
+    }
+    set set " _ov\[0\] = [lit ::apply]; _ov\[1\] = [lit [list args {{*}$args} $ns]]; _ov\[2\] = $cmd;"
+    set j 3
+    foreach av $argv {
+        lassign $av kk v
+        lassign [Obj $kk $v] p1 o p2
+        append pre $p1; append post $p2
+        append set " _ov\[$j\] = $o;"
+        incr j
+    }
+    # boxing (pre) declares the temporaries the vector refers to
+    set c "  { Tcl_Obj *_ov\[$n\]; Tcl_Obj *_r = NULL; int _rc;\n    $pre\n   $set\n"
+    append c "    _rc = jt_escape(interp, $n, _ov, &_r);$post\n"
+    append c "    if (_rc != TCL_OK) goto [label E_out];\n"
+    set dl [list $base $cmdv]
+    foreach av $argv { lappend dl {*}$av }
+    append c "   [Drops $dl]\n"
+    # result: an object, or converted to the callee's declared type
+    set rt obj
+    if {$kind eq "xcall"} { set rt [dict get $::jitc::tcl::registry $name sig ret] }
+    switch -- $rt {
+        int - bool {
+            append c "    { Tcl_WideInt _w; _rc = Tcl_GetWideIntFromObj(interp, _r, &_w); Tcl_DecrRefCount(_r); if (_rc != TCL_OK) goto [label E_out]; [slot $base int] = _w; }\n"
+        }
+        double {
+            append c "    { double _d; _rc = Tcl_GetDoubleFromObj(interp, _r, &_d); Tcl_DecrRefCount(_r); if (_rc != TCL_OK) goto [label E_out]; [slot $base double] = _d; }\n"
+        }
+        char {
+            append c "    { Tcl_WideInt _w; _rc = jt_get_char(interp, _r, &_w); Tcl_DecrRefCount(_r); if (_rc != TCL_OK) goto [label E_out]; [slot $base char] = _w; }\n"
+        }
+        default { append c "    [slot $base obj] = _r;\n" }
     }
     append c "  }\n"
     return $c

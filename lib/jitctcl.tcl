@@ -3,6 +3,7 @@
 #   jit::proc name arglist ?rettype? body ?-types spec? ?-module m? ?-inline|-noinline? ?-strict?
 #   jit::compile ?module ...?
 #   jit::dump c|types procName
+#   jit::report procName
 #   jit::configure ?-option ?value? ...?
 #
 # See docs/design.md.
@@ -21,7 +22,7 @@ foreach f {signature frontend analyze codegen} {
 }
 
 namespace eval ::jit {
-    namespace export proc compile dump configure
+    namespace export proc compile dump configure report
 }
 
 proc ::jit::proc {name arglist args} {
@@ -34,6 +35,11 @@ proc ::jit::compile {args} {
 proc ::jit::dump {what name} {
     set fq [::jitc::tcl::Qualify [uplevel 1 {namespace current}] $name]
     ::jitc::tcl::Dump $what $fq
+}
+proc ::jit::report {name} {
+    set fq [::jitc::tcl::Qualify [uplevel 1 {namespace current}] $name]
+    if {![dict exists $::jitc::tcl::registry $fq]} { return -code error "\"$fq\" is not a jit::proc" }
+    ::jitc::tcl::Report $fq
 }
 proc ::jit::configure {args} {
     variable ::jitc::tcl::config
@@ -75,6 +81,7 @@ proc ::jitc::tcl::Define {callerNs name arglist args} {
             Invalidate $old
         }
     }
+    if {[dict exists $registry $fq]} { InvalidateCallers $fq $module }
     dict set registry $fq [dict create sig $sig ns $ns module $module]
     if {![dict exists $modules $module]} {
         dict set modules $module [dict create procs {} state stubs csrc {} infos {} cdef {}]
@@ -85,13 +92,72 @@ proc ::jitc::tcl::Define {callerNs name arglist args} {
     return
 }
 
+# ---------------------------------------------------------------- commands
+#
+# Every command we install (stub or compiled) carries a command trace, so
+# that renaming, deleting or redefining a jit::proc from the outside (rename,
+# proc, namespace delete) takes it out of jit control and invalidates its
+# module: the other procs of the module called it directly in C and must be
+# recompiled.  Our own replacements run with `internal` raised so the traces
+# ignore them.
+variable ::jitc::tcl::internal 0
+
+proc ::jitc::tcl::Install {fq script} {
+    variable internal
+    incr internal
+    try {
+        uplevel #0 $script
+        trace add command $fq {rename delete} [list ::jitc::tcl::OnCommandChange $fq]
+    } finally {
+        incr internal -1
+    }
+}
+
+proc ::jitc::tcl::OnCommandChange {fq old new op} {
+    variable internal; variable registry; variable modules
+    if {$internal || ![dict exists $registry $fq]} return
+    set m [dict get $registry $fq module]
+    set sig [dict get $registry $fq sig]
+    set wasStub [expr {[dict get $modules $m state] eq "stubs"}]
+    dict unset registry $fq
+    dict set modules $m procs [lsearch -all -inline -not -exact [dict get $modules $m procs] $fq]
+    # a renamed compiled proc keeps working under its new name, frozen; a
+    # renamed stub would compile a proc that is no longer registered, so it
+    # becomes the plain Tcl proc it stands for
+    if {$op eq "rename" && $new ne "" && $wasStub} {
+        incr internal
+        try {
+            uplevel #0 [list ::proc $new [dict get $sig procArgs] [dict get $sig body]]
+        } finally {
+            incr internal -1
+        }
+    }
+    if {[llength [dict get $modules $m procs]]} { Invalidate $m } else { dict set modules $m state stubs }
+    InvalidateCallers $fq $m
+}
+
+# Modules that call fq through its command (xcall) were compiled against its
+# signature (argument and return conversions): recompile them too.
+proc ::jitc::tcl::InvalidateCallers {fq {except ""}} {
+    variable modules
+    dict for {m md} $modules {
+        if {$m eq $except || [dict get $md state] ne "compiled"} continue
+        dict for {caller info} [dict get $md infos] {
+            if {[lsearch -exact [dict values [dict get $info calls]] [list xcall $fq]] >= 0} {
+                Invalidate $m
+                break
+            }
+        }
+    }
+}
+
 # Put every proc of the module back to a stub that compiles on first call
 proc ::jitc::tcl::Invalidate {module} {
     variable modules
     dict set modules $module state stubs
     dict set modules $module cdef {}
     foreach fq [dict get $modules $module procs] {
-        ::proc $fq args "tailcall ::jitc::tcl::Trigger [list $fq] {*}\$args"
+        Install $fq [list ::proc $fq args "tailcall ::jitc::tcl::Trigger [list $fq] {*}\$args"]
     }
 }
 
@@ -120,15 +186,17 @@ proc ::jitc::tcl::CompileModule {module} {
         set f [open [file join $dir runtime.h]]; set rt [read $f]; close $f
         # a unique marker keeps distinct compilations of the same module apart
         set cdef [list options [dict get $config -opt] code "/* jitc::tcl module $module #[incr seq] */\n$rt\n$csrc"]
+        # compile (and resolve every entry point) before replacing any command
+        jitc::symbols $cdef
         dict for {fq P} $procs {
-            jitc::bind $fq $cdef JTC[dict get $P idx]
+            Install $fq [list jitc::bind $fq $cdef JTC[dict get $P idx]]
         }
     } on error {msg opts} {
         if {[dict get $config -onfail] eq "interp"} {
             puts stderr "jitc::tcl: module $module not compiled, running interpreted:\n$msg"
             foreach fq [dict get $modules $module procs] {
                 set sig [dict get $registry $fq sig]
-                ::proc $fq [dict get $sig procArgs] [dict get $sig body]
+                Install $fq [list ::proc $fq [dict get $sig procArgs] [dict get $sig body]]
             }
             dict set modules $module state interp
             return
@@ -140,6 +208,25 @@ proc ::jitc::tcl::CompileModule {module} {
     dict set modules $module infos $infos
     dict set modules $module procs_ir $procs
     dict set modules $module cdef $cdef
+}
+
+# What a compiled proc does at run time: calls out to Tcl and their lines
+proc ::jitc::tcl::Report {fq} {
+    variable registry; variable modules
+    set m [dict get $registry $fq module]
+    CompileModule $m
+    set info [dict get $modules $m infos $fq]
+    set P [dict get $modules $m procs_ir $fq]
+    set calls {}
+    dict for {pc res} [dict get $info calls] {
+        lassign $res kind name
+        if {$kind eq "mathfunc"} continue
+        set line [lindex [frontend::where [dict get $P bc] $pc] 0]
+        lappend calls [dict create line $line kind [dict get {call direct xcall module escape tcl} $kind] command $name]
+    }
+    set calls [lsort -command {apply {{a b} {expr {[dict get $a line] - [dict get $b line]}}}} $calls]
+    dict create module $m return [dict get $info ret] calls $calls \
+        escapes [llength [lsearch -all -index 3 $calls tcl]]
 }
 
 proc ::jitc::tcl::Dump {what fq} {

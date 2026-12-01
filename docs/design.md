@@ -344,8 +344,9 @@ inline):
    `switch`, `foreach`, `lappend`/`append`, `error`. **Fatia vertical**:
    tokenizador JSON em Tcl puro, medido contra o interpretado e contra
    `jitclib::json_check` (re2c em C). `bytes` e `dict` ficaram para depois.
-3. **Módulos e chamadas**: chamadas diretas, invalidação por trace,
-   inline nível A, saídas com avisos e `-strict`.
+3. **Módulos e chamadas** ✅ (§16): saídas para o Tcl, chamadas entre
+   módulos, invalidação por trace, `-strict`, `jit::report`. Inline nível
+   A e chamadas diretas em C entre módulos ficaram para depois.
 4. **Ferramentas**: `#line`/`-g`, `jit::dump`, `jit::report`, modo
    `-verify`.
 5. **Avançado**: `list`/`dict` com elementos tipados, inline nível B,
@@ -421,8 +422,8 @@ Compilar o módulo com as 5 procs (análise em Tcl + codegen + MIR) leva
 
 ### Limitações conhecidas (para as próximas fases)
 
-- `rename`/`proc` por cima de um `jit::proc` ainda não invalidam os
-  dependentes. Só redefinir via `jit::proc` invalida (fase 3, traces).
+- ~~`rename`/`proc` por cima de um `jit::proc` não invalidam os
+  dependentes~~: resolvido na fase 3 (traces de comando, §16).
 - Laços compilados não checam `interp cancel`/limits: um laço infinito não
   pode ser interrompido. Planejado: checagem barata em back-edges (fase 4).
 - `errorInfo` não ganha os quadros "(procedure ... line N)" do código
@@ -533,4 +534,92 @@ prefixo `_jt_`.
   pela thread que o criou.
 - **Fora desta fase**: `dict`, `string map/trim/repeat`, `string is
   integer`, `lset`, `concat`, `join`/`split`, `string first` com índice
-  inicial, `bytes`. Chamadas a comandos Tcl comuns continuam na fase 3.
+  inicial, `bytes`. Chamadas a comandos Tcl comuns: fase 3 (§16).
+
+## 16. Fase 3 — saídas para o Tcl e módulos
+
+### Resolução de comandos (`invokeStk`)
+
+Cada chamada que o Tcl não compilou em bytecode é classificada em tempo de
+compilação:
+
+| tipo       | quando                                   | como                                   |
+|------------|------------------------------------------|----------------------------------------|
+| `mathfunc` | `tcl::mathfunc::NOME`                     | C inline                               |
+| `call`     | `jit::proc` do mesmo módulo               | chamada C à porta tipada               |
+| `xcall`    | `jit::proc` de outro módulo               | pelo comando Tcl, resultado convertido para o tipo declarado do alvo |
+| `escape`   | qualquer outro comando, ou nome calculado | `Tcl_EvalObjv`, resultado `obj`        |
+
+- **Saída** (`jt_escape`): o vetor é `{::apply {args {{*}$args} NS} cmd
+  arg…}`. O comando resolve como resolveria dentro do namespace do
+  `jit::proc`, e roda abaixo de um quadro de proc descartável: `upvar 1`
+  e `uplevel 1` no chamado caem nesse quadro, nunca no de quem chamou o
+  `jit::proc`. O lambda é um literal do módulo, então o bytecode dele é
+  compilado uma vez só.
+- Argumentos numéricos e chars são encaixotados (`Tcl_Obj` temporário). Os
+  objetos são passados emprestados, sem cópia.
+- O resultado de uma saída é `obj`. Para usá-lo como número é preciso
+  converter (`int()`/`double()`), como qualquer string. Exceção: `xcall`
+  já converte para o tipo de retorno declarado do `jit::proc` chamado.
+- `break`/`continue` vindos do comando chamado viram erro (o `apply`
+  produz `invoked "break" outside of a loop`). Outros códigos não-OK viram
+  erro `JITC TCL RETURNCODE`.
+- **Parâmetros sem tipo** são aceitos e valem `string`.
+
+### Comandos que precisam do quadro de quem chama
+
+Um `jit::proc` não tem quadro Tcl: as variáveis vivem em C. Por isso são
+rejeitados na compilação, com mensagem que sugere a forma de valor:
+`set/unset/incr/append/lappend/lassign/lset/upvar/uplevel/global/variable/
+eval/catch/try/…` chamados como saída, `dict` com variável (`dict set`,
+`dict with`…), `regexp` com variáveis de captura (use `-inline`),
+`regsub` com variável, `scan` com variáveis, `gets chan var`, `binary
+scan`, `info exists/locals/vars/level/frame/…` e `namespace upvar`.
+
+O Tcl 9 compila subcomandos de ensemble direto para a implementação
+(`info vars` chega como `::tcl::info::vars` sem o subcomando). A checagem
+reconstrói o par comando/subcomando antes de decidir.
+
+Comandos que o Tcl compila em bytecode (`format`, `concat`, `dict`,
+`string map`, `info exists`…) **não** são saídas: seguem o caminho de
+bytecode e, se o opcode não é suportado, dão o erro de subconjunto de
+sempre.
+
+### `-strict` e `jit::report`
+
+- `-strict` transforma em erro de compilação toda saída, chamada
+  `xcall` e chamada de comando calculado.
+- `jit::report NOME` compila o módulo (se preciso) e devolve
+  `module M return T calls {{line L kind direct|module|tcl command C} …}
+  escapes N`.
+
+### Invalidação
+
+- Todo comando instalado (stub ou compilado) recebe `trace add command
+  {rename delete}`. As trocas feitas pelo próprio pacote rodam com um
+  contador `internal` levantado, e os traces as ignoram.
+- `proc`/`rename`/`namespace delete` por cima de um `jit::proc` o tiram do
+  controle do jit: sai do registro e do módulo, e o resto do módulo é
+  invalidado (recompila na próxima chamada, agora tratando o nome como
+  saída).
+- Um `jit::proc` **compilado** renomeado continua funcionando com o nome
+  novo, congelado. Um **stub** renomeado vira a `proc` Tcl equivalente
+  (corpo original), porque compilar exigiria o registro que ele perdeu.
+- Módulos que chamam um proc via `xcall` foram compilados contra a
+  assinatura dele. Redefinir ou remover esse proc invalida esses módulos
+  também.
+- Consequência: se um `jit::proc` usado como número (`[g $n] + 1`) é
+  trocado por uma `proc` comum, o chamador deixa de compilar com a
+  mensagem de string usada como número. Com `-onfail interp`, roda
+  interpretado.
+
+### Limitações conhecidas
+
+- Chamadas entre módulos passam pelo comando Tcl (`Tcl_EvalObjv`), não
+  por chamada C direta via `jitc` `use`/`symbols`.
+- `errorInfo` de um erro numa saída mostra o quadro do `apply`
+  (`lambda term "args {{*}$args} NS"`), e não ganha as linhas do
+  `jit::proc` (fase 4).
+- `yield` dentro do comando chamado falha ("cannot yield: C stack busy").
+- O aviso de compilação listando as saídas não foi implementado; o
+  `jit::report` cumpre esse papel sob demanda.

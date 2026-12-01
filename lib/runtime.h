@@ -369,3 +369,29 @@ static int jt_return_opts(Tcl_Interp *interp, Tcl_Obj *msg, Tcl_Obj *opts) {
     Tcl_SetObjResult(interp, msg);
     return code;
 }
+
+/* ======================================================================
+ * Phase 3: calls out to Tcl
+ *
+ * objv is {::apply {args {{*}$args} NS} cmd arg...}: the command resolves
+ * as it would inside the jit::proc's namespace NS, and runs below a
+ * throwaway proc frame, so `upvar 1` / `uplevel 1` in the callee land there
+ * and never in the caller's frame (a jit::proc has no Tcl frame of its own;
+ * its variables live in C).  The lambda is a module literal: its bytecode
+ * is compiled once.
+ * ====================================================================== */
+static int jt_escape(Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[], Tcl_Obj **res) {
+    int rc = Tcl_EvalObjv(interp, objc, objv, 0);
+    if (rc == TCL_OK) {
+        *res = Tcl_GetObjResult(interp);
+        Tcl_IncrRefCount(*res);
+        return TCL_OK;
+    }
+    if (rc != TCL_ERROR) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf(
+            "command \"%s\" returned code %d (break/continue/return) inside a jit::proc",
+            Tcl_GetString(objv[2]), rc));
+        Tcl_SetErrorCode(interp, "JITC", "TCL", "RETURNCODE", (char *)NULL);
+    }
+    return TCL_ERROR;
+}

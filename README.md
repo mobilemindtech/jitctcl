@@ -23,12 +23,14 @@ jit::proc collatz {limit:int} {
 Todo `jit::proc` também é uma `proc` Tcl válida. Sem o jitc, ele roda
 interpretado.
 
-**Status**: fases 1 e 2 implementadas. Inteiros, doubles e bool, strings,
+**Status**: fases 1, 2 e 3 implementadas. Inteiros, doubles e bool, strings,
 chars e listas, `foreach`, `switch`, `string is`, `lappend`/`append`,
-`error`, e chamadas entre `jit::proc` do mesmo módulo. Ganho de 25–82× em
+`error`, chamadas entre `jit::proc` (diretas em C no mesmo módulo) e
+saídas para qualquer comando Tcl, com invalidação quando um `jit::proc` é
+redefinido, renomeado ou apagado. Ganho de 25–82× em
 código numérico; num tokenizador JSON em Tcl puro, 8,6× ao gerar a lista de
 tokens e 41× na varredura (a 4,5× de um validador re2c em C). Ver
-[docs/design.md §14–15](docs/design.md).
+[docs/design.md §14–16](docs/design.md).
 
 ```tcl
 jit::proc fib {n:int} {
@@ -38,6 +40,7 @@ jit::proc fib {n:int} {
 fib 25                    ;# compila o módulo na 1ª chamada, depois roda nativo
 jit::dump types fib       ;# return int variables {n int}
 jit::dump c fib           ;# C gerado
+jit::report fib          ;# chamadas e saídas para o Tcl, com linha
 jit::configure -onfail interp   ;# se não compilar, roda interpretado (com aviso)
 ```
 
@@ -53,6 +56,7 @@ Os testes procuram o jitc em `$JITC_PATH` ou em `../jitc/build09`.
     tclsh9.0 tests/signature.test
     tclsh9.0 tests/compile.test     # fase 1, diferencial: compilado × interpretado
     tclsh9.0 tests/strings.test     # fase 2: strings, listas, tokenizador JSON
+    tclsh9.0 tests/calls.test       # fase 3: saídas para o Tcl, módulos, invalidação
     JT_LINT=1 tclsh9.0 tests/strings.test   # + compila o C gerado com gcc -Wall
     tclsh9.0 bench/numeric.tcl
     tclsh9.0 bench/json.tcl ?KB?

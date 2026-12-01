@@ -133,7 +133,7 @@ proc ::jitc::tcl::analyze::needNum {P pc v what} {
         int - double - none { return [K $v] }
         big  { Err $P $pc "integer literal [A $v text] does not fit in 64 bits" }
         junk { Err $P $pc "$what: value has different kinds on different paths (e.g. if without else)" }
-        char - obj { Err $P $pc "$what: [Show $v] used as a number (Tcl decides at run time; convert with int() or double())" }
+        char - obj { Err $P $pc "$what: [Show $v] used as a number (Tcl decides at run time; convert with int() or double(), or declare the type)" }
         default { Err $P $pc "$what: unexpected value [K $v]" }
     }
 }
@@ -174,8 +174,12 @@ proc ::jitc::tcl::analyze::vtype {t} {
     }
 }
 
-# Resolve a command name used in an invokeStk: {mathfunc NAME} | {call FQ}
-proc ::jitc::tcl::analyze::resolve {P pc name registry} {
+# Resolve a command used in an invokeStk:
+#   {mathfunc NAME}   built-in math function, compiled inline
+#   {call FQ}         jit::proc of the same module: direct C call
+#   {xcall FQ}        jit::proc of another module: through its Tcl command
+#   {escape NAME}     any other command: Tcl_EvalObjv (NAME "" if computed)
+proc ::jitc::tcl::analyze::resolve {P pc name registry argv} {
     if {[regexp {^(?:::)?tcl::mathfunc::(\w+)$} $name -> fn]} { return [list mathfunc $fn] }
     if {$name eq "switch"} {
         Err $P $pc "this switch was not compiled by Tcl (patterns with backslash escapes such as \"\\t\" or \"\\\{\" prevent it); use if/elseif with eq, or patterns without escapes"
@@ -189,16 +193,83 @@ proc ::jitc::tcl::analyze::resolve {P pc name registry} {
     }
     foreach c $cands {
         if {[dict exists $registry $c]} {
-            if {[dict get $registry $c module] ne [dict get $P module]} {
-                Err $P $pc "call to jit::proc $c of another module ([dict get $registry $c module]); cross-module calls arrive in phase 3"
-            }
-            return [list call $c]
+            if {[dict get $registry $c module] eq [dict get $P module]} { return [list call $c] }
+            Strict $P $pc "call to jit::proc $c of another module"
+            return [list xcall $c]
         }
-        if {[llength [info commands $c]]} {
-            Err $P $pc "call to \"$name\", which is not a jit::proc; calls out to Tcl arrive in phase 3"
+        if {[llength [info commands $c]]} break
+    }
+    FrameCheck $P $pc $name $argv
+    Strict $P $pc "call out to Tcl command \"$name\""
+    return [list escape $name]
+}
+
+proc ::jitc::tcl::analyze::Strict {P pc what} {
+    if {[dict get $P sig options strict]} {
+        Err $P $pc "$what is not allowed with -strict"
+    }
+}
+
+# Commands that read or write variables of the calling frame, or evaluate
+# scripts in it, cannot be called out of a jit::proc: its variables live in
+# C, not in a Tcl frame.  Value-only forms are allowed.
+proc ::jitc::tcl::analyze::FrameCheck {P pc name argv} {
+    # Tcl compiles ensemble subcommands straight to their implementation:
+    # `info vars` arrives as ::tcl::info::vars with the subcommand dropped
+    if {[regexp {^(?:::)?tcl::(\w+)::(\w+)$} $name -> ens sub]} {
+        set name $ens
+        set argv [linsert $argv 0 [V obj text $sub]]
+    }
+    set cmd [namespace tail $name]
+    if {$name ni [list $cmd ::$cmd]} return     ;# a namespaced command, not the builtin
+    set lit [lmap a $argv {expr {[HasA $a text] ? [list [A $a text]] : "?"}}]
+    set sub [lindex $lit 0 0]
+    # words after leading options
+    set rest $lit
+    while {[llength $rest] && [string match -* [lindex $rest 0 0]] && [lindex $rest 0] ne "?"} {
+        if {[lindex $rest 0 0] eq "--"} { set rest [lrange $rest 1 end]; break }
+        set rest [lrange $rest 1 end]
+    }
+    set opts [lrange $lit 0 end-[llength $rest]]
+    set bad ""
+    switch -- $cmd {
+        set - unset - incr - append - lappend - lassign - lset - upvar - uplevel - global
+        - variable - eval - catch - try - if - while - for - foreach - lmap - subst - array
+        - trace - vwait - expr - time - timerate - tailcall {
+            set bad "\"$cmd\" works on variables or scripts of the calling frame"
+        }
+        dict {
+            if {$sub ni {get create exists keys values size merge remove replace info getdef getwithdefault}} {
+                set bad "\"dict $sub\" works on a variable or a script; use the value forms (dict replace, dict merge, dict remove...) and set the result"
+            }
+        }
+        regexp {
+            if {[llength $rest] > 2 && [lsearch $opts -inline] < 0} {
+                set bad "\"regexp\" with match variables writes variables of the calling frame; use regexp -inline"
+            }
+        }
+        regsub {
+            if {[llength $rest] > 3} { set bad "\"regsub\" with a variable name writes the calling frame; use the 3-argument form and set the result" }
+        }
+        scan {
+            if {[llength $rest] > 2} { set bad "\"scan\" with variable names writes the calling frame; use the 2-argument form (returns a list)" }
+        }
+        gets {
+            if {[llength $argv] > 1} { set bad "\"gets\" with a variable name writes the calling frame; use the 1-argument form" }
+        }
+        binary {
+            if {$sub eq "scan"} { set bad "\"binary scan\" writes variables of the calling frame" }
+        }
+        info {
+            if {$sub in {exists locals vars level frame default args body}} {
+                set bad "\"info $sub\" inspects the calling frame, which a jit::proc does not have"
+            }
+        }
+        namespace {
+            if {$sub eq "upvar"} { set bad "\"namespace upvar\" creates local variables" }
         }
     }
-    Err $P $pc "call to unknown command \"$name\""
+    if {$bad ne ""} { Err $P $pc "$bad (jit::proc variables live in C, not in a Tcl frame)" }
 }
 
 proc ::jitc::tcl::analyze::mathfunc {P pc fn argv} {
@@ -508,13 +579,28 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 set words [lrange $stack end-[expr {$n-1}] end]
                 set stack [lrange $stack 0 end-$n]
                 set cmd [lindex $words 0]
-                if {[K $cmd] ne "obj" || ![HasA $cmd text]} { Err $P $pc "command name must be a literal" }
-                set res [resolve $P $pc [A $cmd text] $registry]
-                dict set calls $pc $res
-                if {[lindex $res 0] eq "mathfunc"} {
-                    lappend stack [mathfunc $P $pc [lindex $res 1] [lrange $words 1 end]]
+                if {[K $cmd] eq "obj" && [HasA $cmd text]} {
+                    set res [resolve $P $pc [A $cmd text] $registry [lrange $words 1 end]]
                 } else {
-                    lappend stack [CallType $P $pc [lindex $res 1] [lrange $words 1 end] $registry $retTypes]
+                    needStr $P $pc $cmd "command name"
+                    Strict $P $pc "call of a computed command"
+                    set res [list escape ""]
+                }
+                dict set calls $pc $res
+                switch -- [lindex $res 0] {
+                    mathfunc { lappend stack [mathfunc $P $pc [lindex $res 1] [lrange $words 1 end]] }
+                    call { lappend stack [CallType $P $pc [lindex $res 1] [lrange $words 1 end] $registry $retTypes] }
+                    xcall - escape {
+                        foreach w [lrange $words 1 end] { needStr $P $pc $w "argument of [lindex $res 1]" }
+                        set rt obj
+                        if {[lindex $res 0] eq "xcall"} { set rt [dict get $registry [lindex $res 1] sig ret] }
+                        switch -- $rt {
+                            int - bool { lappend stack [V int] }
+                            double { lappend stack [V double] }
+                            char { lappend stack [V char] }
+                            default { lappend stack [V obj] }
+                        }
+                    }
                 }
             }
             default {
@@ -640,9 +726,6 @@ proc ::jitc::tcl::analyze::precheck {P} {
     if {[dict get $P sig variadic]} { Err $P -1 "\"args\" is not supported yet" }
     foreach p [dict get $P sig params] {
         set t [dict get $p type]
-        if {$t eq "obj"} {
-            Err $P -1 "parameter \"[dict get $p name]\" needs a type: int, double, bool, char, string or list (got obj)"
-        }
         if {$t eq "bytes"} { Err $P -1 "parameter type bytes is not supported yet" }
     }
     if {[dict get $P sig ret] eq "bytes"} { Err $P -1 "return type bytes is not supported yet" }

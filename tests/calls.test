@@ -1,0 +1,143 @@
+# calls.test -- phase 3: calls out to Tcl, cross-module calls, invalidation
+source [file join [file dirname [file normalize [info script]]] common.tcl]
+
+proc each {xs} { lmap x $xs { list $x } }
+
+namespace eval ::dt {}
+proc ::dt::upper {x} { string toupper $x }
+proc ::dt::fail {s} { error "fail $s" "" {MY CODE} }
+proc ::dt::brk {} { return -code break }
+proc ::dt::up {} { upvar 1 leaked z; set z 1; uplevel 1 {info level} }
+
+# ---------------------------------------------------------------- calls out
+test out-1.1 {call out to a proc, result used as a string} {
+    difftest o1 {s:string} - {
+        set u [upper $s]
+        return "$u-[string length $u]"
+    } [each {"" a hello "ação" "x y"}]
+} {}
+test out-1.2 {call out to builtins with boxed int, double and char arguments} {
+    difftest o2 {n:int d:double s:string} - {
+        set c [string index $s 0]
+        list [format %05d $n] [format %.2f $d] [lsort -integer [list 3 1 $n]] [string repeat $c 3] [join [list $n $c $d] ,]
+    } {{7 1.5 abc} {-3 0.0 x} {0 2.25 ""}}
+} {}
+test out-1.3 {untyped parameters are strings} {
+    difftest o3 {a b} - { list [string length $a] [lsort [list $b $a]] [lindex [split $b ,] end] } \
+        {{1 2} {"" ""} {"x y" "a,b,c"}}
+} {}
+test out-1.4 {computed command name} {
+    difftest o4 {s:string} - { set c upper; return [$c $s] } [each {abc ""}]
+} {}
+test out-1.5 {call out inside a loop, results accumulated} {
+    difftest o5 {n:int} - {
+        set r {}
+        for {set i 0} {$i < $n} {incr i} { lappend r [format %x [expr {$i * 17}]] }
+        return $r
+    } [each {0 1 10}]
+} {}
+test out-1.6 {errors keep message and errorCode} {
+    difftest o6 {s:string} - { return [fail $s] } [each {q ""}]
+} {}
+test out-1.7 {unknown command} {
+    difftest o7 {n:int} - { return [nosuch $n] } [each {1}]
+} {}
+test out-1.8 {break out of a called command is an error} -body {
+    namespace eval ::dt::o8 { jit::proc o8 {} string { return [::dt::brk] } }
+    ::dt::o8::o8
+} -returnCodes error -result {invoked "break" outside of a loop}
+test out-1.9 {upvar/uplevel in the callee land in a throwaway frame} -body {
+    namespace eval ::dt::o9 { jit::proc o9 {} { return [::dt::up] } }
+    proc ::dt::o9::caller {} { set lvl [::dt::o9::o9]; list $lvl [info exists leaked] }
+    ::dt::o9::caller
+} -result {2 0}
+test out-1.10 {jit::report lists the calls out} -body {
+    namespace eval ::dt::rp { jit::proc rp {s:string} { set u [::dt::upper $s]; return [lsort [list $u !]] } }
+    jit::report ::dt::rp::rp
+} -result {module ::dt::rp return obj calls {{line 1 kind tcl command ::dt::upper} {line 1 kind tcl command lsort}} escapes 2}
+
+# ---------------------------------------------------------------- frame commands
+test frame-1.1 {commands that need the calling frame are rejected} {
+    set r {}
+    foreach body {
+        { set x 1; return [eval {set x}] }
+        { scan "12" %d v; return $v }
+        { regexp {(a)} abc -> m; return $m }
+        { return [info vars] }
+        { return [uplevel 1 {set y}] }
+        { binary scan abc a v; return $v }
+    } {
+        lappend r [lindex [split [lindex [compileError fr[llength $r] {} $body] 1] \n] 0]
+    }
+    join $r \n
+} {jit::proc ::ce::fr0::fr0: "eval" works on variables or scripts of the calling frame (jit::proc variables live in C, not in a Tcl frame)
+jit::proc ::ce::fr1::fr1: "scan" with variable names writes the calling frame; use the 2-argument form (returns a list) (jit::proc variables live in C, not in a Tcl frame)
+jit::proc ::ce::fr2::fr2: "regexp" with match variables writes variables of the calling frame; use regexp -inline (jit::proc variables live in C, not in a Tcl frame)
+jit::proc ::ce::fr3::fr3: "info vars" inspects the calling frame, which a jit::proc does not have (jit::proc variables live in C, not in a Tcl frame)
+jit::proc ::ce::fr4::fr4: "uplevel" works on variables or scripts of the calling frame (jit::proc variables live in C, not in a Tcl frame)
+jit::proc ::ce::fr5::fr5: "binary scan" writes variables of the calling frame (jit::proc variables live in C, not in a Tcl frame)}
+test frame-1.2 {value forms are allowed} {
+    difftest fv {s:string} - {
+        list [regexp -inline {(b+)} $s] [regsub -all {b+} $s B] [scan "12 ab" "%d %s"]
+    } [each {abbc "" b}]
+} {}
+test frame-1.3 {-strict rejects calls out} {
+    compileError st {s:string} { return [lsort $s] } -strict
+} {{JITC TCL COMPILE} {jit::proc ::ce::st::st: call out to Tcl command "lsort" is not allowed with -strict
+    at line 1: lsort $s}}
+
+# ---------------------------------------------------------------- modules
+test mod-1.1 {cross-module call converts to the declared return type} -body {
+    namespace eval ::dt::ma { jit::proc g {n:int} int { expr {$n * 2} } }
+    namespace eval ::dt::mb { jit::proc k {n:int} int { expr {[::dt::ma::g $n] + 100} } }
+    list [::dt::mb::k 5] [dict get [jit::report ::dt::mb::k] calls]
+} -result {110 {{line 1 kind module command ::dt::ma::g}}}
+test mod-1.2 {redefining a jit::proc recompiles its callers in other modules} -body {
+    namespace eval ::dt::mc { jit::proc p {n:int} int { expr {$n + 1} } }
+    namespace eval ::dt::md { jit::proc q {n:int} int { expr {[::dt::mc::p $n] * 2} } }
+    set r [::dt::md::q 1]
+    namespace eval ::dt::mc { jit::proc p {n:int} double { expr {$n + 0.5} } }
+    lappend r [dict get $::jitc::tcl::modules ::dt::md state]
+    namespace eval ::dt::md { jit::proc q {n:int} double { expr {[::dt::mc::p $n] * 2} } }
+    lappend r [::dt::md::q 1]
+} -result {4 stubs 3.0}
+
+# ---------------------------------------------------------------- invalidation
+test inv-1.1 {proc over a jit::proc takes it out of jit control} -body {
+    namespace eval ::dt::ia {
+        jit::proc g {n:int} int { expr {$n * 2} }
+        jit::proc h {n:int} { return "h[g $n]" }
+    }
+    set r [::dt::ia::h 5]
+    proc ::dt::ia::g {n} { expr {$n * 10} }
+    lappend r [dict exists $::jitc::tcl::registry ::dt::ia::g] [::dt::ia::h 5]
+} -result {h10 0 h50}
+test inv-1.2 {renaming a compiled jit::proc keeps it working} -body {
+    namespace eval ::dt::ib { jit::proc f {n:int} int { expr {$n + 1} } }
+    set r [::dt::ib::f 1]
+    rename ::dt::ib::f ::dt::ib::f2
+    lappend r [::dt::ib::f2 1] [dict exists $::jitc::tcl::registry ::dt::ib::f]
+} -result {2 2 0}
+test inv-1.3 {renaming a stub turns it into the plain proc} -body {
+    namespace eval ::dt::ic { jit::proc f {n:int} int { expr {$n + 1} } }
+    rename ::dt::ic::f ::dt::ic::f2
+    list [::dt::ic::f2 1] [string trim [info body ::dt::ic::f2]]
+} -result {2 {expr {$n + 1}}}
+test inv-1.4 {deleting one proc recompiles the rest of the module} -body {
+    namespace eval ::dt::id {
+        jit::proc a {n:int} int { expr {$n + 1} }
+        jit::proc b {n:int} int { expr {$n * 3} }
+    }
+    set r [::dt::id::b 2]
+    rename ::dt::id::a {}
+    lappend r [dict get $::jitc::tcl::modules ::dt::id procs] [::dt::id::b 2] \
+        [dict get $::jitc::tcl::modules ::dt::id state]
+} -result {6 ::dt::id::b 6 compiled}
+test inv-1.5 {namespace delete drops the module's procs} -body {
+    namespace eval ::dt::ie { jit::proc a {n:int} int { expr {$n + 1} } }
+    ::dt::ie::a 1
+    namespace delete ::dt::ie
+    list [dict exists $::jitc::tcl::registry ::dt::ie::a] [dict get $::jitc::tcl::modules ::dt::ie procs]
+} -result {0 {}}
+
+cleanupTests
