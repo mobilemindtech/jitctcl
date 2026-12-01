@@ -1,0 +1,210 @@
+# strings.test -- phase 2: strings, chars, lists, foreach; differential against Tcl
+source [file join [file dirname [file normalize [info script]]] common.tcl]
+
+set strs [list "" a ab abc "hello world" "ação" "日本語テキスト" "\u{1F600}x" " \t\n" "a\"b\\c" "\{\}\[\]" "123" "-4.5" "x y {z w}"]
+proc pairs {xs ys} { set r {}; foreach x $xs { foreach y $ys { lappend r [list $x $y] } }; return $r }
+proc each {xs} { lmap x $xs { list $x } }
+
+# ---------------------------------------------------------------- basic string ops
+test str-1.1 {string length / index / range with constant and computed indexes} {
+    difftest sidx {s:string i:int} - {
+        list [string length $s] [string index $s $i] [string index $s end] [string index $s end-1] \
+             [string range $s 1 end-1] [string range $s $i end] [string range $s 0 $i] [string range $s end-2 end]
+    } [pairs $strs {-1 0 1 2 5 100}]
+} {}
+test str-1.2 {eq / ne / string compare / string equal} {
+    difftest scmp {a:string b:string} - {
+        list [expr {$a eq $b}] [expr {$a ne $b}] [string compare $a $b] [string equal $a $b] [expr {$a < "m"}] [expr {$a >= "b"}]
+    } [pairs $strs {"" a abc "ação" "123" "日本語テキスト"}]
+} {}
+test str-1.3 {chars compared with literals and each other} {
+    difftest ccmp {s:string} - {
+        set n 0
+        for {set i 0} {$i < [string length $s]} {incr i} {
+            set c [string index $s $i]
+            if {$c eq " " || $c eq "\t" || $c eq "\n"} { incr n 1 }
+            if {$c == "a"} { incr n 10 }
+            if {$c >= "0" && $c <= "9"} { incr n 100 }
+            if {$c ne [string index $s 0]} { incr n 1000 }
+            if {$c eq "ç"} { incr n 10000 }
+        }
+        return $n
+    } [each $strs]
+} {}
+test str-1.4 {string is classes on chars and whole strings} {
+    difftest sis {s:string} - {
+        set r {}
+        lappend r [string is digit $s] [string is alpha $s] [string is space $s] [string is alnum $s] [string is upper $s] [string is xdigit $s]
+        set c [string index $s 0]
+        lappend r [string is digit $c] [string is alpha $c] [string is punct $c] [string is wordchar $c] [string is lower $c]
+        return $r
+    } [concat [each $strs] {{ABC} {DEADbeef} {_x9} {!}}]
+} {}
+test str-1.5 {string first / last / match / case} {
+    difftest sfind {a:string b:string} - {
+        list [string first $a $b] [string last $a $b] [string match $a $b] [string match -nocase *B* $b] \
+             [string tolower $b] [string toupper $b] [string totitle $b]
+    } [pairs {"" a b "o w" "ç" *} $strs]
+} {}
+test str-1.6 {concatenation of strings, chars, ints, doubles and literals} {
+    difftest scat {s:string n:int d:double} - {
+        set c [string index $s 0]
+        return "<$s|$c|$n|$d|[expr {$n * 2}]|[expr {$d / 4}]|0x10>"
+    } {{"" 0 0.0} {abc -5 2.5} {ação 123456789 1e+20} {"a b" 7 -0.1}}
+} {}
+test str-1.7 {append builds strings in place} {
+    difftest sapp {s:string n:int} - {
+        set r ""
+        for {set i 0} {$i < $n} {incr i} { append r [string index $s [expr {$i % [string length $s]}]] $i }
+        append r !
+        return $r
+    } {{abc 0} {abc 5} {ação 9} {x 3}}
+} {}
+test str-1.8 {switch on a char, on a string and on an int} {
+    difftest sw {s:string} - {
+        set out {}
+        set n [string length $s]
+        for {set i 0} {$i < $n} {incr i} {
+            switch -- [string index $s $i] {
+                a - e - i - o - u { lappend out V }
+                , - : { lappend out P }
+                {"} - {[} { lappend out Q }
+                default { lappend out . }
+            }
+        }
+        switch -- $s { hello { lappend out HELLO } abc { lappend out ABC } }
+        switch -- $n { 0 { lappend out empty } 3 { lappend out three } }
+        return $out
+    } [concat [each $strs] {{"a,b:\"[x"}}]
+} {}
+
+# ---------------------------------------------------------------- lists
+test list-1.1 {list / llength / lindex / lrange} {
+    difftest lops {l:list i:int} - {
+        list [llength $l] [lindex $l $i] [lindex $l end] [lindex $l 0] [lrange $l 1 end] [lrange $l 0 end-1] [list $i [lindex $l 1] x]
+    } [pairs {{} {a} {a b c} {{x y} z {}} {1 2 3 4 5}} {-1 0 1 3}]
+} {}
+test list-1.2 {lappend in a loop, in/ni} {
+    difftest lapp {n:int} - {
+        set l {}
+        for {set i 0} {$i < $n} {incr i} { lappend l $i "s$i" }
+        list [llength $l] [expr {"s3" in $l}] [expr {"zz" ni $l}] [lindex $l end]
+    } {{0} {1} {5} {100}}
+} {}
+test list-1.3 {foreach: one var, two vars, two lists, empty, break/continue} {
+    difftest fe {a:list b:list} - {
+        set r {}
+        foreach x $a { if {$x eq "skip"} continue; if {$x eq "stop"} break; lappend r $x }
+        foreach {x y} $a { lappend r "$x=$y" }
+        foreach x $a y $b { lappend r "$x/$y" }
+        set n 0
+        foreach x $b { foreach y $a { incr n } }
+        lappend r $n
+        return $r
+    } [pairs {{} {1} {1 2 3} {a skip b stop c}} {{} {p} {p q r s}}]
+} {}
+test list-1.4 {list elements used as numbers via incr and int()/double()} {
+    difftest lnum {l:list} - {
+        set s 0; set d 0.0
+        foreach x $l { incr s $x; set d [expr {$d + double($x) / 2}] }
+        list $s $d [expr {int([lindex $l 0]) * 3}]
+    } [each {{1} {1 2 3} {10 -20 30} {7 x} {0x10 5}}]
+} {}
+test list-1.5 {string values as conditions} {
+    difftest bcond {l:list} - {
+        set n 0
+        foreach x $l { if {$x} { incr n } ; if {!$x} { incr n 10 } }
+        return $n
+    } [each {{1 0 yes no true false} {2 0.0} {maybe}}]
+} {}
+
+# ---------------------------------------------------------------- errors, params, returns
+test err-2.1 {error and return -code error} {
+    difftest errs {s:string} - {
+        if {$s eq ""} { error "empty input" }
+        if {$s eq "x"} { return -code error -errorcode {MY CODE} "bad x" }
+        if {$s eq "y"} { error "bad $s" "" {MY OTHER} }
+        return ok
+    } {{""} {x} {y} {z}}
+} {}
+test param-2.1 {char parameter and return, string default} -body {
+    namespace eval ::dt::cp {
+        jit::proc up {c:char} string { if {$c >= "a" && $c <= "z"} { return [string toupper $c] }; return $c }
+        jit::proc greet {{who:string world}} string { return "hello $who" }
+    }
+    list [::dt::cp::up a] [::dt::cp::up Z] [::dt::cp::up ""] [catch {::dt::cp::up ab} m] $m [::dt::cp::greet] [::dt::cp::greet you]
+} -result {A Z {} 1 {expected a single character but got "ab"} {hello world} {hello you}}
+test call-2.1 {calls passing strings and lists, returning strings} -body {
+    namespace eval ::dt::cs {
+        jit::proc rev {s:string} string {
+            set r ""
+            for {set i [expr {[string length $s] - 1}]} {$i >= 0} {incr i -1} { append r [string index $s $i] }
+            return $r
+        }
+        jit::proc revall {l:list} list {
+            set out {}
+            foreach w $l { lappend out [rev $w] }
+            return $out
+        }
+    }
+    ::dt::cs::revall {abc ação {日本 語} ""}
+} -result {cba oãça {語 本日} {}}
+test ref-2.1 {same object in several variables, self-assignment, shimmering} {
+    difftest refs {l:list} - {
+        set a $l; set b $a; set a $a
+        lappend a extra
+        set n [llength $b]
+        set s $b
+        set k [string length $s]
+        set m [llength $s]
+        list $n $k $m [lindex $a end] [string index $s 0]
+    } {{{}} {{a b}} {{x {y z}}}}
+} {}
+
+# ---------------------------------------------------------------- the target: a JSON tokenizer
+set ::tokenizer {
+    set toks {}
+    set i 0
+    set n [string length $s]
+    while {$i < $n} {
+        set c [string index $s $i]
+        if {$c eq " " || $c eq "\t" || $c eq "\n" || $c eq "\r"} { incr i; continue }
+        if {$c eq "\{" || $c eq "\}" || $c eq "\[" || $c eq "\]" || $c eq ":" || $c eq ","} {
+            lappend toks $c
+            incr i
+        } elseif {$c eq "\""} {
+            set j [expr {$i + 1}]
+            while {$j < $n} {
+                set d [string index $s $j]
+                if {$d eq "\\"} { incr j 2; continue }
+                if {$d eq "\""} break
+                incr j
+            }
+            if {$j >= $n} { error "unterminated string at $i" }
+            lappend toks [string range $s $i $j]
+            set i [expr {$j + 1}]
+        } elseif {[string is digit $c] || $c eq "-"} {
+            set j $i
+            while {$j < $n && [string first [string index $s $j] "0123456789+-.eE"] >= 0} { incr j }
+            lappend toks [string range $s $i [expr {$j - 1}]]
+            set i $j
+        } elseif {[string range $s $i [expr {$i + 3}]] in {true null}} {
+            lappend toks [string range $s $i [expr {$i + 3}]]
+            incr i 4
+        } elseif {[string range $s $i [expr {$i + 4}]] eq "false"} {
+            lappend toks false
+            incr i 5
+        } else {
+            error "unexpected \"$c\" at $i"
+        }
+    }
+    return $toks
+}
+test json-1.1 {JSON tokenizer, compiled vs interpreted} {
+    difftest jtok {s:string} list $::tokenizer [each {
+        {} {{}} {[1, 2, 3]} {{"a": "b", "c": [true, false, null], "d": -1.5e3}}
+        {{"esc": "a\"b\\c", "uni": "ação 日本"}} {  [ 1 ,2 ]  } {{"x": tru}} {{"x": "open}} {[1, @]}
+    }]
+} {}
+
+cleanupTests

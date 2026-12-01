@@ -1,41 +1,34 @@
-# analyze.tcl -- type inference and subset checking (phase 1)
+# analyze.tcl -- type inference and subset checking (phases 1-2)
 #
-# Abstract interpretation of the bytecode.  Abstract values on the operand
-# stack are:
-#   {int} {double}   typed numeric values
-#   {none}           not known yet (bottom; used while return types of
-#                    recursive / mutually recursive procs are being inferred)
-#   {lit S}          a non-numeric literal (only usable as a command name,
-#                    as the "" result of an if/else that is popped, or "" at done)
+# Abstract interpretation of the bytecode.  Abstract values are lists
+#   {kind attrs}
+# with kind one of
+#   int double     numbers
+#   char           one character (or "" from an out-of-range index): codepoint
+#   obj            a Tcl_Obj* (strings, lists, dicts)
+#   none           not known yet (bottom; recursion / inference in progress)
+#   junk           different kinds met at a merge: may only be popped
+#   big            integer literal that does not fit in 64 bits
+#   fe             foreach iteration state (internal)
+# and attrs a dict that may hold
+#   text  the literal's source text (constants)
+#   src   local variable index: the value is a *borrowed alias* of that
+#         variable (loaded and not modified since); obj only
 #
-# Every local variable has exactly ONE type for the whole proc.  Mixing int
-# and double in the same variable is a compile error (write 0.0 instead of
-# 0): this keeps the C code free of representation changes and avoids silent
-# divergence from Tcl (int vs float division, string forms).
-#
-# Phase 1 subset: int/double/bool values, local scalars, expr operators,
-# if/while/for (break/continue compiled to jumps), return, math functions,
-# calls to jit::procs of the same module.
+# Every local has ONE kind for the whole proc: int, double, char or obj.
+# char and obj may share a variable (it becomes obj); numbers never mix with
+# strings, and int never mixes with double.
 
 namespace eval ::jitc::tcl::analyze {
+    namespace export V K A HasA
     variable intOnly  {mod bitand bitor bitxor lshift rshift}
     variable arith    {add sub mult div expon}
     variable compare  {lt gt le ge eq neq}
     variable float1   {sqrt exp log log10 sin cos tan asin acos atan sinh cosh tanh floor ceil}
     variable float2   {pow atan2 fmod hypot}
+    variable classes  {alnum alpha ascii control digit graph lower print punct space upper wordchar word xdigit}
     variable friendly {
-        foreach_start "foreach (planned for phase 2: lists/strings)"
-        streq "string comparison eq/ne (phase 2: strings)"
-        strneq "string comparison eq/ne (phase 2: strings)"
-        listIn "in/ni operators (phase 2: lists)"
-        listNotIn "in/ni operators (phase 2: lists)"
-        strcat "string concatenation (phase 2: strings)"
-        strlen "string length (phase 2: strings)"
-        strindex "string index (phase 2: strings)"
-        lappendScalar "lappend (phase 2: lists)"
-        listLength "llength (phase 2: lists)"
-        returnImm "return with options"
-        returnStk "return with options"
+        returnStk "return with computed options"
         beginCatch "catch/try"
         break "break outside a loop"
         continue "continue outside a loop"
@@ -47,8 +40,28 @@ namespace eval ::jitc::tcl::analyze {
         nsupvar "namespace upvar"
         variable "variable"
         yield "yield"
+        dictGet "dict operations (planned)"
+        verifyDict "dict operations (planned)"
+        dictDone "dict operations (planned)"
+        dictSet "dict operations (planned)"
+        dictExists "dict operations (planned)"
+        numericType "string is integer/double (planned)"
+        strmap "string map (planned)"
+        strtrim "string trim (planned)"
+        strtrimLeft "string trim (planned)"
+        strtrimRight "string trim (planned)"
+        lsetList "lset (planned)"
+        lsetFlat "lset (planned)"
+        concatStk "concat (planned)"
+        invokeReplace "string first/last with a start index (planned)"
     }
 }
+
+# ---------------------------------------------------------------- values
+proc ::jitc::tcl::analyze::V {kind args} { list $kind [dict create {*}$args] }
+proc ::jitc::tcl::analyze::K {v} { lindex $v 0 }
+proc ::jitc::tcl::analyze::A {v key} { dict getdef [lindex $v 1] $key "" }
+proc ::jitc::tcl::analyze::HasA {v key} { dict exists [lindex $v 1] $key }
 
 proc ::jitc::tcl::analyze::Err {P pc msg} {
     set where [expr {$pc < 0 ? {} : [::jitc::tcl::frontend::where [dict get $P bc] {*}$pc]}]
@@ -61,36 +74,67 @@ proc ::jitc::tcl::analyze::Err {P pc msg} {
     return -code error -level 2 -errorcode {JITC TCL COMPILE} $text
 }
 
-# literal -> abstract value
+# literal -> abstract value (keeps the source text)
 proc ::jitc::tcl::analyze::classify {s} {
-    if {[string is wideinteger -strict $s]} { return {int} }
-    if {[string is entier -strict $s]}      { return [list big $s] }
-    if {[string is double -strict $s] && ![string match -nocase *nan* $s]} { return {double} }
-    return [list lit $s]
+    if {[string is wideinteger -strict $s]} { return [V int text $s] }
+    if {[string is entier -strict $s]}      { return [V big text $s] }
+    if {[string is double -strict $s] && ![string match -nocase *nan* $s]} { return [V double text $s] }
+    return [V obj text $s]
 }
 
-proc ::jitc::tcl::analyze::join {P pc a b what} {
-    if {$a eq $b} { return $a }
-    if {[lindex $a 0] eq "none"} { return $b }
-    if {[lindex $b 0] eq "none"} { return $a }
-    set ta [lindex $a 0]; set tb [lindex $b 0]
-    # values of different kinds meeting at a merge (e.g. the result of an if
-    # without else: "" on one path, a number on the other) can only be popped
-    if {"lit" in [list $ta $tb] || "junk" in [list $ta $tb]} { return {junk} }
-    Err $P $pc "$what mixes int and double (use a double literal such as 0.0 to make it double everywhere)"
+# Tcl index syntax -> {abs N} | {end K} (end+K) | "" if not a constant index
+proc ::jitc::tcl::analyze::parseIndex {s} {
+    if {[string index $s 0] eq "."} { set s [string range $s 1 end] }
+    if {[regexp {^([-+]?\d+)$} $s -> n]} { return [list abs [expr {$n}]] }
+    if {$s eq "end"} { return {end 0} }
+    if {[regexp {^end([-+]\d+)$} $s -> k]} { return [list end [expr {$k}]] }
+    if {[regexp {^([-+]?\d+)([-+])(\d+)$} $s -> a op b]} { return [list abs [expr "$a $op $b"]] }
+    return ""
 }
 
 proc ::jitc::tcl::analyze::Show {v} {
-    if {[lindex $v 0] eq "lit"} { return "\"[lindex $v 1]\"" }
-    return [lindex $v 0]
+    if {[HasA $v text]} { return "\"[A $v text]\"" }
+    switch -- [K $v] { obj { return "a string" } char { return "a char" } default { return [K $v] } }
+}
+
+# merge of two stack values at a join point
+proc ::jitc::tcl::analyze::join {P pc a b what} {
+    if {$a eq $b} { return $a }
+    set ka [K $a]; set kb [K $b]
+    if {$ka eq "none"} { return $b }
+    if {$kb eq "none"} { return $a }
+    if {$ka ne $kb} {
+        if {[lsort [list $ka $kb]] eq {double int}} {
+            Err $P $pc "$what is int on one path and double on another (use double literals)"
+        }
+        return [V junk]
+    }
+    set attrs {}
+    foreach key {text src} {
+        if {[HasA $a $key] && [HasA $b $key] && [A $a $key] eq [A $b $key]} { dict set attrs $key [A $a $key] }
+    }
+    return [list $ka $attrs]
+}
+
+# merge of variable kinds
+proc ::jitc::tcl::analyze::joinVar {P pc old new name} {
+    if {$old eq $new || $new eq "none"} { return $old }
+    if {$old eq "none"} { return $new }
+    set pair [lsort [list $old $new]]
+    if {$pair eq {char obj}} { return obj }
+    if {$pair eq {double int}} {
+        Err $P $pc "variable \"$name\" mixes int and double (use a double literal such as 0.0 to make it double everywhere)"
+    }
+    Err $P $pc "variable \"$name\" mixes numbers and strings ($old and $new)"
 }
 
 proc ::jitc::tcl::analyze::needNum {P pc v what} {
-    switch -- [lindex $v 0] {
-        int - double - none { return [lindex $v 0] }
-        big { Err $P $pc "integer literal [lindex $v 1] does not fit in 64 bits" }
+    switch -- [K $v] {
+        int - double - none { return [K $v] }
+        big  { Err $P $pc "integer literal [A $v text] does not fit in 64 bits" }
         junk { Err $P $pc "$what: value has different kinds on different paths (e.g. if without else)" }
-        default { Err $P $pc "$what: non-numeric value [Show $v] (phase 1 supports int, double and bool only)" }
+        char - obj { Err $P $pc "$what: [Show $v] used as a number (Tcl decides at run time; convert with int() or double())" }
+        default { Err $P $pc "$what: unexpected value [K $v]" }
     }
 }
 
@@ -100,22 +144,49 @@ proc ::jitc::tcl::analyze::needInt {P pc v what} {
     return $t
 }
 
-# map a declared signature type to the internal value type
-proc ::jitc::tcl::analyze::vtype {t} {
-    switch -- $t { bool { return int } default { return $t } }
+# any value usable as a string (numbers are formatted, chars boxed)
+proc ::jitc::tcl::analyze::needStr {P pc v what} {
+    switch -- [K $v] {
+        int - double - char - obj - none { return [K $v] }
+        big  { Err $P $pc "integer literal [A $v text] does not fit in 64 bits" }
+        junk { Err $P $pc "$what: value has different kinds on different paths (e.g. if without else)" }
+        default { Err $P $pc "$what: unexpected value [K $v]" }
+    }
 }
 
-# Resolve a command name used in an invokeStk
-#   -> {mathfunc NAME} | {call FQ} | error
+# index operand: int value or constant index text
+proc ::jitc::tcl::analyze::needIndex {P pc v what} {
+    switch -- [K $v] {
+        int - none { return }
+        obj - double {
+            if {[HasA $v text] && [parseIndex [A $v text]] ne ""} return
+        }
+    }
+    Err $P $pc "$what: index must be an integer or a constant like end-1 (got [Show $v])"
+}
+
+# map a declared signature type to a value kind
+proc ::jitc::tcl::analyze::vtype {t} {
+    switch -- $t {
+        bool { return int }
+        string - list - dict - obj { return obj }
+        default { return $t }
+    }
+}
+
+# Resolve a command name used in an invokeStk: {mathfunc NAME} | {call FQ}
 proc ::jitc::tcl::analyze::resolve {P pc name registry} {
     if {[regexp {^(?:::)?tcl::mathfunc::(\w+)$} $name -> fn]} { return [list mathfunc $fn] }
+    if {$name eq "switch"} {
+        Err $P $pc "this switch was not compiled by Tcl (patterns with backslash escapes such as \"\\t\" or \"\\\{\" prevent it); use if/elseif with eq, or patterns without escapes"
+    }
     set ns [dict get $P ns]
     if {[string match ::* $name]} {
         set cands [list $name]
     } else {
         set cands [list [expr {$ns eq "::" ? "::$name" : "${ns}::$name"}] "::$name"]
+        if {[lindex $cands 0] eq [lindex $cands 1]} { set cands [lrange $cands 0 0] }
     }
-    if {[lindex $cands 0] eq [lindex $cands end]} { set cands [lrange $cands 0 0] }
     foreach c $cands {
         if {[dict exists $registry $c]} {
             if {[dict get $registry $c module] ne [dict get $P module]} {
@@ -132,19 +203,21 @@ proc ::jitc::tcl::analyze::resolve {P pc name registry} {
 
 proc ::jitc::tcl::analyze::mathfunc {P pc fn argv} {
     variable float1; variable float2
-    set types [lmap a $argv {needNum $P $pc $a "argument of ${fn}()"}]
-    set n [llength $types]
-    set arity [expr {
-        $fn in {min max} ? "1+" :
-        $fn in $float2 ? 2 : 1}]
+    set n [llength $argv]
+    set arity [expr {$fn in {min max} ? "1+" : $fn in $float2 ? 2 : 1}]
     if {($arity eq "1+" && $n < 1) || ($arity ne "1+" && $n != $arity)} {
         Err $P $pc "wrong # args to math function ${fn}() (expected $arity, got $n)"
     }
+    # int() and double() also convert strings (Tcl semantics, checked at run time)
+    if {$fn in {int double} && [K [lindex $argv 0]] in {obj char}} {
+        return [V [expr {$fn eq "int" ? "int" : "double"}]]
+    }
+    set types [lmap a $argv {needNum $P $pc $a "argument of ${fn}()"}]
     set t [lindex $types 0]
     switch -- $fn {
-        double { return {double} }
-        int - entier - wide - round - bool { return {int} }
-        abs { return [list $t] }
+        double { return [V double] }
+        int - entier - wide - round - bool { return [V int] }
+        abs { return [V $t] }
         min - max {
             set r none
             foreach a $types {
@@ -152,27 +225,53 @@ proc ::jitc::tcl::analyze::mathfunc {P pc fn argv} {
                 if {$r ne "none" && $a ne $r} { Err $P $pc "${fn}() with mixed int and double arguments (convert explicitly with double())" }
                 set r $a
             }
-            return [list $r]
+            return [V $r]
         }
         default {
-            if {$fn in $float1 || $fn in $float2} { return {double} }
-            Err $P $pc "math function ${fn}() is not supported in phase 1"
+            if {$fn in $float1 || $fn in $float2} { return [V double] }
+            Err $P $pc "math function ${fn}() is not supported"
         }
     }
 }
 
+# Stack values aliasing variable v become owned copies (v is being modified)
+proc ::jitc::tcl::analyze::unalias {stack v} {
+    lmap x $stack {
+        if {[HasA $x src] && [A $x src] == $v} { list [K $x] [dict remove [lindex $x 1] src] } else { set x }
+    }
+}
+
+# Foreach descriptors from the aux data: startPc -> dict {lists stepPc bodyPc}
+proc ::jitc::tcl::analyze::foreaches {bc} {
+    set r {}
+    foreach {pc op a} [dict get $bc ins] {
+        if {$op ne "foreach_start"} continue
+        set aux [lindex [dict get $bc aux] [lindex $a 0]]
+        set off [dict get $aux jumpOffset]
+        set step [expr {$pc + 5 - $off}]
+        dict set r $pc [dict create lists [dict get $aux assign] stepPc $step bodyPc [expr {$step + $off}]]
+    }
+    return $r
+}
+
 # Analyse one proc once.  Returns dict:
-#   localT  idx -> int|double|none
-#   states  pc -> {stack assigned}   (reachable pcs only)
-#   calls   pc -> {mathfunc fn} | {call fq}
+#   localT   idx -> int|double|char|obj|none
+#   states   pc -> {stack assigned}   entry state (reachable pcs only)
+#   outs     pc -> stack after the instruction (before merging into successors)
+#   calls    pc -> {mathfunc fn} | {call fq}
 #   incrInit pcs where an incr creates the variable
-#   rets    list of returned types (int|double|void|none)
-#   targets jump target pcs
+#   rets     list of returned kinds (int|double|char|obj|void|junk|none)
+#   targets  jump target pcs
+#   ucache   vars whose unicode representation is used for indexing
+#   fe       foreach descriptors (see foreaches)
 proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
-    variable intOnly; variable arith; variable compare; variable friendly
+    variable intOnly; variable arith; variable compare; variable friendly; variable classes
     set bc [dict get $P bc]
     set ops [::jitc::tcl::frontend::supported]
     set lits [dict get $bc lits]
+    set fe [foreaches $bc]
+    set stepOf {}
+    dict for {spc d} $fe { dict set stepOf [dict get $d stepPc] $spc }
 
     set byPc {}; set next {}; set prev ""
     foreach {pc op a} [dict get $bc ins] {
@@ -186,7 +285,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
 
     set states [dict create 0 [list {} $assigned0]]
     set work {0}
-    set calls {}; set incrInit {}; set rets {}; set targets {}
+    set calls {}; set incrInit {}; set rets {}; set targets {}; set outs {}; set ucache {}
     set changed 0
 
     while {[llength $work]} {
@@ -197,10 +296,12 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             if {[dict exists $friendly $op]} {
                 Err $P $pc "[dict get $friendly $op] is not supported yet"
             }
-            Err $P $pc "bytecode operation \"$op\" is outside the phase 1 subset"
+            Err $P $pc "bytecode operation \"$op\" is outside the supported subset"
         }
-        set succ [expr {[dict exists $next $pc] ? [list [dict get $next $pc]] : {}}]
+        set nx [expr {[dict exists $next $pc] ? [dict get $next $pc] : ""}]
+        set succ [expr {$nx ne "" ? [list $nx] : {}}]
         set top [lindex $stack end]
+        set extra {}        ;# {pc assigned} for a successor with extra assignments
         switch -- $op {
             push {
                 lappend stack [classify [lindex $lits [lindex $a 0]]]
@@ -210,62 +311,205 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 if {![dict exists $assigned $v]} {
                     Err $P $pc "can't read \"[VarName $P $v]\": variable may be unset here (jit::proc variables must be set before use)"
                 }
-                lappend stack [list [dict get $localT $v]]
+                set t [dict get $localT $v]
+                lappend stack [expr {$t eq "obj" ? [V obj src $v] : [V $t]}]
             }
             storeScalar {
                 set v [lindex $a 0]
-                set t [needNum $P $pc $top "assignment to \"[VarName $P $v]\""]
-                set old [dict get $localT $v]
-                set new [lindex [join $P $pc [list $old] [list $t] "variable \"[VarName $P $v]\""] 0]
-                if {$new ne $old} { dict set localT $v $new; set changed 1 }
+                set t [needStr $P $pc $top "assignment to \"[VarName $P $v]\""]
+                SetVar $P $pc localT changed $v $t
                 dict set assigned $v 1
+                set stack [unalias $stack $v]
             }
             incrScalarImm - incrScalar {
                 set v [lindex $a 0]
                 if {$op eq "incrScalar"} {
-                    needInt $P $pc $top "incr amount"
+                    if {[K $top] ni {int none obj}} { needInt $P $pc $top "incr amount" }
                     set stack [lrange $stack 0 end-1]
                 }
-                if {[dict get $localT $v] eq "double"} {
-                    Err $P $pc "incr requires an integer variable, \"[VarName $P $v]\" is double"
+                set vt [dict get $localT $v]
+                if {$vt in {double char}} {
+                    Err $P $pc "incr requires an integer variable, \"[VarName $P $v]\" is $vt"
                 }
                 if {![dict exists $assigned $v]} { dict set incrInit $pc 1 }
-                if {[dict get $localT $v] ne "int"} { dict set localT $v int; set changed 1 }
+                if {$vt eq "none"} { SetVar $P $pc localT changed $v int }
                 dict set assigned $v 1
-                lappend stack {int}
+                set stack [unalias $stack $v]
+                lappend stack [V int]
+            }
+            appendScalar - lappendScalar - lappendList {
+                set v [lindex $a 0]
+                needStr $P $pc $top $op
+                if {[dict get $localT $v] in {int double}} {
+                    Err $P $pc "[expr {$op eq "appendScalar" ? "append" : "lappend"}] to \"[VarName $P $v]\", which holds numbers"
+                }
+                SetVar $P $pc localT changed $v obj
+                dict set assigned $v 1
+                set stack [unalias [lrange $stack 0 end-1] $v]
+                lappend stack [V obj src $v]
+                if {$op eq "appendScalar"} { dict set ucache $v 1 }
             }
             pop { set stack [lrange $stack 0 end-1] }
             dup { lappend stack $top }
+            over { lappend stack [lindex $stack end-[lindex $a 0]] }
+            reverse {
+                set n [lindex $a 0]
+                set stack [concat [lrange $stack 0 end-$n] [lreverse [lrange $stack end-[expr {$n-1}] end]]]
+            }
             nop - startCommand { }
-            tryCvtToNumeric - uplus { needNum $P $pc $top "numeric conversion" }
+            tryCvtToNumeric {
+                if {[K $top] eq "obj"} { Err $P $pc "expr of a string value (Tcl converts it at run time); use int() or double()" }
+                needStr $P $pc $top "expr"
+            }
+            uplus { needNum $P $pc $top "unary +" }
             jump { set succ [list [lindex $a 0]]; dict set targets [lindex $a 0] 1 }
             jumpTrue - jumpFalse {
-                needNum $P $pc $top "condition"
+                if {[K $top] ne "obj"} { needNum $P $pc $top "condition" }
                 set stack [lrange $stack 0 end-1]
                 lappend succ [lindex $a 0]; dict set targets [lindex $a 0] 1
             }
-            done {
-                set succ {}
-                switch -- [lindex $top 0] {
-                    int - double - none { lappend rets [lindex $top 0] }
-                    lit {
-                        if {[lindex $top 1] ne ""} { Err $P $pc "returns non-numeric value [Show $top]" }
-                        lappend rets void
-                    }
-                    junk { Err $P $pc "returns a number on some paths and nothing on others" }
-                    default { needNum $P $pc $top "return value" }
+            jumpTable {
+                needStr $P $pc $top "switch value"
+                set stack [lrange $stack 0 end-1]
+                set aux [lindex [dict get $bc aux] [lindex $a 0]]
+                foreach {key off} [dict get $aux mapping] {
+                    set t [expr {$pc + $off}]
+                    lappend succ $t; dict set targets $t 1
                 }
             }
-            uminus { set stack [lreplace $stack end end [list [needNum $P $pc $top "unary minus"]]] }
-            not    { needNum $P $pc $top "!"; set stack [lreplace $stack end end {int}] }
-            bitnot { set stack [lreplace $stack end end [list [needInt $P $pc $top "~"]]] }
+            done {
+                set succ {}
+                switch -- [K $top] {
+                    int - double - char - none { lappend rets [K $top] }
+                    obj { lappend rets [expr {[HasA $top text] && [A $top text] eq "" ? "void" : "obj"}] }
+                    junk { lappend rets junk }
+                    default { needStr $P $pc $top "return value" }
+                }
+            }
+            returnImm {
+                lassign $a code level
+                if {$code != 1} { Err $P $pc "return -code $code is not supported (only errors)" }
+                needStr $P $pc [lindex $stack end-1] "error message"
+                set succ {}
+            }
+            uminus { set stack [lreplace $stack end end [V [needNum $P $pc $top "unary minus"]]] }
+            not {
+                if {[K $top] ne "obj"} { needNum $P $pc $top "!" }
+                set stack [lreplace $stack end end [V int]]
+            }
+            bitnot { set stack [lreplace $stack end end [V [needInt $P $pc $top "~"]]] }
+            streq - strneq - strcmp {
+                needStr $P $pc $top $op; needStr $P $pc [lindex $stack end-1] $op
+                set stack [lreplace $stack end-1 end [V int]]
+            }
+            strlen {
+                needStr $P $pc $top "string length"
+                MarkU ucache $top
+                set stack [lreplace $stack end end [V int]]
+            }
+            strindex {
+                needIndex $P $pc $top "string index"
+                needStr $P $pc [lindex $stack end-1] "string index"
+                MarkU ucache [lindex $stack end-1]
+                set stack [lreplace $stack end-1 end [V char]]
+            }
+            strrange {
+                needIndex $P $pc $top "string range"
+                needIndex $P $pc [lindex $stack end-1] "string range"
+                needStr $P $pc [lindex $stack end-2] "string range"
+                MarkU ucache [lindex $stack end-2]
+                set stack [lreplace $stack end-2 end [V obj]]
+            }
+            strrangeImm {
+                needStr $P $pc $top "string range"
+                MarkU ucache $top
+                set stack [lreplace $stack end end [V obj]]
+            }
+            strcat {
+                set n [lindex $a 0]
+                foreach x [lrange $stack end-[expr {$n-1}] end] { needStr $P $pc $x "string concatenation" }
+                set stack [lreplace $stack end-[expr {$n-1}] end [V obj]]
+            }
+            strclass {
+                set cls [string trimleft [lindex $a 0] =]
+                if {$cls ni $classes} { Err $P $pc "string is $cls is not supported (classes: [::join $classes {, }])" }
+                needStr $P $pc $top "string is"
+                MarkU ucache $top
+                set stack [lreplace $stack end end [V int]]
+            }
+            strfind - strrfind {
+                needStr $P $pc $top $op; needStr $P $pc [lindex $stack end-1] $op
+                MarkU ucache $top; MarkU ucache [lindex $stack end-1]
+                set stack [lreplace $stack end-1 end [V int]]
+            }
+            strmatch {
+                needStr $P $pc $top "string match"; needStr $P $pc [lindex $stack end-1] "string match"
+                set stack [lreplace $stack end-1 end [V int]]
+            }
+            strcaseLower - strcaseUpper - strcaseTitle {
+                needStr $P $pc $top $op
+                set stack [lreplace $stack end end [V obj]]
+            }
+            list {
+                set n [lindex $a 0]
+                if {$n > 0} {
+                    foreach x [lrange $stack end-[expr {$n-1}] end] { needStr $P $pc $x "list element" }
+                    set stack [lrange $stack 0 end-$n]
+                }
+                lappend stack [V obj]
+            }
+            listLength {
+                needStr $P $pc $top "llength"
+                set stack [lreplace $stack end end [V int]]
+            }
+            listIndex {
+                needIndex $P $pc $top "lindex"
+                needStr $P $pc [lindex $stack end-1] "lindex"
+                set stack [lreplace $stack end-1 end [V obj]]
+            }
+            listIndexImm - listRangeImm {
+                needStr $P $pc $top $op
+                set stack [lreplace $stack end end [V obj]]
+            }
+            listIn - listNotIn {
+                needStr $P $pc $top "in/ni"; needStr $P $pc [lindex $stack end-1] "in/ni"
+                set stack [lreplace $stack end-1 end [V int]]
+            }
+            foreach_start {
+                set d [dict get $fe $pc]
+                set nl [llength [dict get $d lists]]
+                foreach x [lrange $stack end-[expr {$nl-1}] end] { needStr $P $pc $x "foreach list" }
+                lappend stack [V fe] [V fe]
+                set succ [list [dict get $d stepPc]]
+                dict set targets [dict get $d stepPc] 1
+            }
+            foreach_step {
+                set d [dict get $fe [dict get $stepOf $pc]]
+                set vars [concat {*}[dict get $d lists]]
+                foreach v $vars {
+                    SetVar $P $pc localT changed $v obj
+                    set stack [unalias $stack $v]
+                    dict set ucache $v 1
+                }
+                set body [dict get $d bodyPc]
+                dict set targets $body 1
+                set bassigned $assigned
+                foreach v $vars { dict set bassigned $v 1 }
+                set extra [list $body $bassigned]
+                lappend succ $body
+            }
+            foreach_end {
+                set spc [dict get $stepOf [expr {$pc - 1}]]
+                set nl [llength [dict get $fe $spc lists]]
+                set stack [lrange $stack 0 end-[expr {$nl + 2}]]
+            }
             invokeStk {
                 set n [lindex $a 0]
                 set words [lrange $stack end-[expr {$n-1}] end]
                 set stack [lrange $stack 0 end-$n]
                 set cmd [lindex $words 0]
-                if {[lindex $cmd 0] ne "lit"} { Err $P $pc "command name must be a literal" }
-                set res [resolve $P $pc [lindex $cmd 1] $registry]
+                if {[K $cmd] ne "obj" || ![HasA $cmd text]} { Err $P $pc "command name must be a literal" }
+                set res [resolve $P $pc [A $cmd text] $registry]
                 dict set calls $pc $res
                 if {[lindex $res 0] eq "mathfunc"} {
                     lappend stack [mathfunc $P $pc [lindex $res 1] [lrange $words 1 end]]
@@ -280,37 +524,68 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 if {$op in $intOnly} {
                     set ta [needInt $P $pc $x "operator [OpName $op]"]
                     set tb [needInt $P $pc $b "operator [OpName $op]"]
-                    lappend stack [expr {"none" in [list $ta $tb] ? {none} : {int}}]
+                    lappend stack [V [expr {"none" in [list $ta $tb] ? "none" : "int"}]]
                 } elseif {$op in $arith} {
                     set ta [needNum $P $pc $x "operator [OpName $op]"]
                     set tb [needNum $P $pc $b "operator [OpName $op]"]
-                    if {"none" in [list $ta $tb]} { lappend stack {none} } \
-                    elseif {$ta eq "int" && $tb eq "int"} { lappend stack {int} } \
-                    else { lappend stack {double} }
+                    if {"none" in [list $ta $tb]} { lappend stack [V none] } \
+                    elseif {$ta eq "int" && $tb eq "int"} { lappend stack [V int] } \
+                    else { lappend stack [V double] }
                 } elseif {$op in $compare} {
-                    needNum $P $pc $x "operator [OpName $op]"; needNum $P $pc $b "operator [OpName $op]"
-                    lappend stack {int}
+                    CompareKinds $P $pc $op $x $b
+                    lappend stack [V int]
                 } else {
                     Err $P $pc "bytecode operation \"$op\" is not handled"
                 }
             }
         }
+        dict set outs $pc $stack
         foreach s $succ {
+            set sassigned $assigned
+            if {[llength $extra] && $s == [lindex $extra 0]} { set sassigned [lindex $extra 1] }
             if {![dict exists $states $s]} {
-                dict set states $s [list $stack $assigned]; lappend work $s; continue
+                dict set states $s [list $stack $sassigned]; lappend work $s; continue
             }
             lassign [dict get $states $s] ostack oassigned
             if {[llength $ostack] != [llength $stack]} { Err $P $s "inconsistent stack depth at merge" }
             set nstack [lmap p $ostack q $stack {join $P $s $p $q "value"}]
-            set nassigned [dict filter $oassigned script {k v} {dict exists $assigned $k}]
+            set nassigned [dict filter $oassigned script {k v} {dict exists $sassigned $k}]
             if {$nstack ne $ostack || [dict size $nassigned] != [dict size $oassigned]} {
                 dict set states $s [list $nstack $nassigned]
                 if {$s ni $work} { lappend work $s }
             }
         }
     }
-    dict create localT $localT states $states calls $calls incrInit $incrInit \
-        rets $rets targets $targets changed $changed
+    dict create localT $localT states $states outs $outs calls $calls incrInit $incrInit \
+        rets $rets targets $targets changed $changed ucache $ucache fe $fe
+}
+
+proc ::jitc::tcl::analyze::SetVar {P pc localTVar changedVar v t} {
+    upvar 1 $localTVar localT $changedVar changed
+    set old [dict get $localT $v]
+    set new [joinVar $P $pc $old $t [VarName $P $v]]
+    if {$new ne $old} { dict set localT $v $new; set changed 1 }
+}
+
+proc ::jitc::tcl::analyze::MarkU {ucacheVar v} {
+    upvar 1 $ucacheVar ucache
+    if {[K $v] eq "obj" && [HasA $v src]} { dict set ucache [A $v src] 1 }
+}
+
+# Which comparisons are statically typable (see docs/design.md §15)
+proc ::jitc::tcl::analyze::CompareKinds {P pc op x b} {
+    set kx [K $x]; set kb [K $b]
+    if {$kx in {int double none} && $kb in {int double none}} return
+    foreach {u w} [list $x $b $b $x] {
+        set ku [K $u]; set kw [K $w]
+        # char vs char: codepoint order equals Tcl's order for single characters
+        if {$ku eq "char" && $kw in {char none}} return
+        # char vs a constant of at most one character (digits: same order either way)
+        if {$ku eq "char" && [HasA $w text] && [string length [A $w text]] <= 1} return
+        # string vs non-numeric constant: always a string comparison in Tcl
+        if {$ku in {char obj} && $kw eq "obj" && [HasA $w text] && ![string is double -strict [A $w text]]} return
+    }
+    Err $P $pc "operator [OpName $op] between [Show $x] and [Show $b]: Tcl decides between numeric and string comparison at run time; use eq/ne/string compare, or convert with int()/double()"
 }
 
 proc ::jitc::tcl::analyze::CallType {P pc target argv registry retTypes} {
@@ -323,13 +598,22 @@ proc ::jitc::tcl::analyze::CallType {P pc target argv registry retTypes} {
     }
     foreach v $argv p $params {
         if {$v eq ""} break
-        set t [needNum $P $pc $v "argument \"[dict get $p name]\" of $target"]
-        if {[dict get $p type] eq "int" && $t eq "double"} {
-            Err $P $pc "argument \"[dict get $p name]\" of $target is int, got double"
+        set pt [vtype [dict get $p type]]
+        set what "argument \"[dict get $p name]\" of $target"
+        switch -- $pt {
+            int { if {[needNum $P $pc $v $what] eq "double"} { Err $P $pc "$what is int, got double" } }
+            double { needNum $P $pc $v $what }
+            char { if {[K $v] ni {char none}} { Err $P $pc "$what is char, got [Show $v]" } }
+            obj { needStr $P $pc $v $what }
         }
     }
     set rt [dict get $retTypes $target]
-    switch -- $rt { void { return [list lit ""] } bool { return {int} } default { return [list $rt] } }
+    switch -- $rt {
+        void { return [V obj text ""] }
+        bool { return [V int] }
+        string - list - dict { return [V obj] }
+        default { return [V $rt] }
+    }
 }
 
 proc ::jitc::tcl::analyze::VarName {P idx} {
@@ -341,7 +625,6 @@ proc ::jitc::tcl::analyze::OpName {op} {
         lshift << rshift >> lt < gt > le <= ge >= eq == neq !=} $op $op
 }
 
-# Check what only needs to be checked once per proc
 proc ::jitc::tcl::analyze::precheck {P} {
     set bc [dict get $P bc]
     foreach e [dict get $bc exceptions] {
@@ -349,27 +632,23 @@ proc ::jitc::tcl::analyze::precheck {P} {
             Err $P [list [dict get $e from] enclosing] "catch/try is not supported yet"
         }
     }
-    set i 0
     foreach v [dict get $bc vars] {
         if {"scalar" ni [dict get $v flags]} {
             Err $P -1 "variable \"[dict get $v name]\" is not a scalar (arrays are not supported)"
         }
-        incr i
     }
-    if {[dict get $P sig variadic]} { Err $P -1 "\"args\" is not supported in phase 1" }
+    if {[dict get $P sig variadic]} { Err $P -1 "\"args\" is not supported yet" }
     foreach p [dict get $P sig params] {
-        if {[dict get $p type] ni {int double bool}} {
-            Err $P -1 "parameter \"[dict get $p name]\" needs a type: int, double or bool (got [dict get $p type])"
+        set t [dict get $p type]
+        if {$t eq "obj"} {
+            Err $P -1 "parameter \"[dict get $p name]\" needs a type: int, double, bool, char, string or list (got obj)"
         }
+        if {$t eq "bytes"} { Err $P -1 "parameter type bytes is not supported yet" }
     }
-    if {[dict get $P sig ret] ni {int double bool void obj}} {
-        Err $P -1 "return type [dict get $P sig ret] is not supported in phase 1 (int, double, bool, void)"
-    }
+    if {[dict get $P sig ret] eq "bytes"} { Err $P -1 "return type bytes is not supported yet" }
 }
 
-# Analyse all procs of a module.
-#   procs: fq -> P (dict with fq sig bc ns module)
-# Returns fq -> info (once's dict plus localT final, ret)
+# Analyse all procs of a module.  procs: fq -> P.  Returns fq -> info.
 proc ::jitc::tcl::analyze::module {procs registry} {
     set retTypes {}
     dict for {fq P} $procs {
@@ -381,15 +660,13 @@ proc ::jitc::tcl::analyze::module {procs registry} {
     dict for {fq P} $procs {
         set lt {}
         set i 0
+        set params [dict get $P sig params]
         foreach v [dict get $P bc vars] {
-            if {$i < [llength [dict get $P sig params]]} {
-                dict set lt $i [vtype [dict get [lindex [dict get $P sig params] $i] type]]
-            } else { dict set lt $i none }
+            dict set lt $i [expr {$i < [llength $params] ? [vtype [dict get [lindex $params $i] type]] : "none"}]
             incr i
         }
         dict set localTs $fq $lt
     }
-    # fixpoint over local types (per proc) and inferred return types (module)
     for {set iter 0} {$iter < 50} {incr iter} {
         set moduleChanged 0
         set infos {}
@@ -406,20 +683,24 @@ proc ::jitc::tcl::analyze::module {procs registry} {
                 set r none
                 foreach t [dict get $info rets] {
                     if {$t eq "none"} continue
+                    if {$t eq "junk"} { Err $P -1 "returns values of different kinds on different paths; declare the return type" }
                     if {$r eq "none"} { set r $t; continue }
-                    if {$r ne $t} {
-                        if {"void" in [list $r $t]} {
-                            Err $P -1 "returns a value on some paths and nothing on others; declare the return type"
-                        }
+                    if {$r eq $t} continue
+                    set pair [lsort [list $r $t]]
+                    if {$pair in {{char obj} {obj void} {char void}}} { set r obj; continue }
+                    if {"void" in $pair} {
+                        Err $P -1 "returns a value on some paths and nothing on others; declare the return type"
+                    }
+                    if {$pair eq {double int}} {
                         Err $P -1 "returns both int and double; declare the return type as double (-> double)"
                     }
+                    Err $P -1 "returns both numbers and strings; declare the return type"
                 }
                 if {$r ne [dict get $retTypes $fq]} { dict set retTypes $fq $r; set moduleChanged 1 }
             }
         }
         if {!$moduleChanged} break
     }
-    # final validation
     dict for {fq P} $procs {
         set info [dict get $infos $fq]
         set ret [dict get $retTypes $fq]
@@ -429,11 +710,14 @@ proc ::jitc::tcl::analyze::module {procs registry} {
                 Err $P -1 "cannot infer the type of variable \"[VarName $P $v]\""
             }
         }
+        set rk [vtype $ret]
         foreach t [dict get $info rets] {
             if {$t eq "none"} continue
-            switch -- $ret {
-                int { if {$t ne "int"} { Err $P -1 "declared to return int but returns $t" } }
-                double - bool { if {$t eq "void"} { Err $P -1 "declared to return $ret but returns nothing on some path" } }
+            if {$t eq "junk" && $rk ne "void"} { Err $P -1 "returns values of different kinds on different paths" }
+            switch -- $rk {
+                int { if {$t ne "int"} { Err $P -1 "declared to return $ret but returns $t" } }
+                double { if {$t ni {int double}} { Err $P -1 "declared to return $ret but returns $t" } }
+                char { if {$t ne "char"} { Err $P -1 "declared to return char but returns $t" } }
             }
         }
         dict set info ret $ret

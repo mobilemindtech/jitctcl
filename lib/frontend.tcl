@@ -8,14 +8,19 @@
 #   args : literal / local indexes as integers, jump targets as absolute pcs
 
 namespace eval ::jitc::tcl::frontend {
-    # Opcodes understood by the phase 1 analyser on Tcl 9.0.  Anything else is
+    # Opcodes understood by the analyser on Tcl 9.0.  Anything else is
     # reported as outside the subset.
     variable supported90 {
-        push loadScalar storeScalar incrScalarImm incrScalar pop dup nop
-        startCommand jump jumpTrue jumpFalse done invokeStk
+        push loadScalar storeScalar incrScalarImm incrScalar pop dup over reverse nop
+        startCommand jump jumpTrue jumpFalse jumpTable done returnImm invokeStk
         add sub mult div mod expon uminus uplus not bitnot
         bitand bitor bitxor lshift rshift
         lt gt le ge eq neq tryCvtToNumeric
+        streq strneq strcmp strlen strindex strrange strrangeImm strcat strclass
+        strfind strrfind strmatch strcaseLower strcaseUpper strcaseTitle
+        appendScalar lappendScalar lappendList
+        list listLength listIndex listIndexImm listRangeImm listIn listNotIn
+        foreach_start foreach_step foreach_end
     }
 }
 
@@ -57,7 +62,8 @@ proc ::jitc::tcl::frontend::load {arglist body ns} {
             [dict get $c scriptfrom] [dict get $c script]]
     }
     dict create ins $ins lits [dict get $d literals] vars $vars \
-        exceptions [dict get $d exception] cmds $cmds body $body
+        exceptions [dict get $d exception] cmds $cmds body $body \
+        aux [dict get $d auxiliary]
 }
 
 # Source context of a pc: {line script} (line is 1-based within the body)

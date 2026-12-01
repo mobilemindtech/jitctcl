@@ -20,62 +20,62 @@
 /* ---- checked integer arithmetic: dst = a op b, or goto L on overflow ---- */
 
 #define JT_ADD(dst, a, b, L) do { \
-    Tcl_WideInt _a = (a), _b = (b); \
-    Tcl_WideInt _r = (Tcl_WideInt)((Tcl_WideUInt)_a + (Tcl_WideUInt)_b); \
-    if (((_a ^ _r) & (_b ^ _r)) < 0) goto L; \
-    (dst) = _r; } while (0)
+    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
+    Tcl_WideInt _jt_r = (Tcl_WideInt)((Tcl_WideUInt)_jt_a + (Tcl_WideUInt)_jt_b); \
+    if (((_jt_a ^ _jt_r) & (_jt_b ^ _jt_r)) < 0) goto L; \
+    (dst) = _jt_r; } while (0)
 
 #define JT_SUB(dst, a, b, L) do { \
-    Tcl_WideInt _a = (a), _b = (b); \
-    Tcl_WideInt _r = (Tcl_WideInt)((Tcl_WideUInt)_a - (Tcl_WideUInt)_b); \
-    if (((_a ^ _b) & (_a ^ _r)) < 0) goto L; \
-    (dst) = _r; } while (0)
+    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
+    Tcl_WideInt _jt_r = (Tcl_WideInt)((Tcl_WideUInt)_jt_a - (Tcl_WideUInt)_jt_b); \
+    if (((_jt_a ^ _jt_b) & (_jt_a ^ _jt_r)) < 0) goto L; \
+    (dst) = _jt_r; } while (0)
 
 /* fast path when both operands fit in 32 bits (product can't overflow);
  * otherwise verify by division, ordered so -1 * MIN never reaches the idiv */
 #define JT_MUL(dst, a, b, L) do { \
-    Tcl_WideInt _a = (a), _b = (b); \
-    if (JT_FITS32(_a) && JT_FITS32(_b)) { (dst) = _a * _b; } else { \
-        Tcl_WideInt _r = (Tcl_WideInt)((Tcl_WideUInt)_a * (Tcl_WideUInt)_b); \
-        if (_a != 0 && ((_a == -1 && _b == JT_WMIN) || (_b == -1 && _a == JT_WMIN) || _r / _a != _b)) goto L; \
-        (dst) = _r; } } while (0)
+    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
+    if (JT_FITS32(_jt_a) && JT_FITS32(_jt_b)) { (dst) = _jt_a * _jt_b; } else { \
+        Tcl_WideInt _jt_r = (Tcl_WideInt)((Tcl_WideUInt)_jt_a * (Tcl_WideUInt)_jt_b); \
+        if (_jt_a != 0 && ((_jt_a == -1 && _jt_b == JT_WMIN) || (_jt_b == -1 && _jt_a == JT_WMIN) || _jt_r / _jt_a != _jt_b)) goto L; \
+        (dst) = _jt_r; } } while (0)
 
 /* Tcl integer division floors toward -infinity */
 #define JT_IDIV(dst, a, b, Lzero, Lovf) do { \
-    Tcl_WideInt _a = (a), _b = (b); \
-    if (_b == 0) goto Lzero; \
-    if (_b == -1) { if (_a == JT_WMIN) goto Lovf; (dst) = -_a; } else { \
-        Tcl_WideInt _q = _a / _b; \
-        if ((_a % _b != 0) && ((_a < 0) != (_b < 0))) _q--; \
-        (dst) = _q; } } while (0)
+    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
+    if (_jt_b == 0) goto Lzero; \
+    if (_jt_b == -1) { if (_jt_a == JT_WMIN) goto Lovf; (dst) = -_jt_a; } else { \
+        Tcl_WideInt _jt_q = _jt_a / _jt_b; \
+        if ((_jt_a % _jt_b != 0) && ((_jt_a < 0) != (_jt_b < 0))) _jt_q--; \
+        (dst) = _jt_q; } } while (0)
 
 /* Tcl modulo takes the sign of the divisor */
 #define JT_IMOD(dst, a, b, Lzero) do { \
-    Tcl_WideInt _a = (a), _b = (b); \
-    if (_b == 0) goto Lzero; \
-    if (_b == -1) { (dst) = 0; } else { \
-        Tcl_WideInt _r = _a % _b; \
-        if (_r != 0 && ((_r < 0) != (_b < 0))) _r += _b; \
-        (dst) = _r; } } while (0)
+    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
+    if (_jt_b == 0) goto Lzero; \
+    if (_jt_b == -1) { (dst) = 0; } else { \
+        Tcl_WideInt _jt_r = _jt_a % _jt_b; \
+        if (_jt_r != 0 && ((_jt_r < 0) != (_jt_b < 0))) _jt_r += _jt_b; \
+        (dst) = _jt_r; } } while (0)
 
 #define JT_NEG(dst, a, L) do { \
-    Tcl_WideInt _a = (a); if (_a == JT_WMIN) goto L; (dst) = -_a; } while (0)
+    Tcl_WideInt _jt_a = (a); if (_jt_a == JT_WMIN) goto L; (dst) = -_jt_a; } while (0)
 
 #define JT_LSHIFT(dst, a, b, Lneg, Lovf) do { \
-    Tcl_WideInt _a = (a), _b = (b); \
-    if (_b < 0) goto Lneg; \
-    if (_b >= 64) { if (_a != 0) goto Lovf; (dst) = 0; } else { \
-        Tcl_WideInt _r = (Tcl_WideInt)((Tcl_WideUInt)_a << _b); \
-        if ((_r >> _b) != _a) goto Lovf; \
-        (dst) = _r; } } while (0)
+    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
+    if (_jt_b < 0) goto Lneg; \
+    if (_jt_b >= 64) { if (_jt_a != 0) goto Lovf; (dst) = 0; } else { \
+        Tcl_WideInt _jt_r = (Tcl_WideInt)((Tcl_WideUInt)_jt_a << _jt_b); \
+        if ((_jt_r >> _jt_b) != _jt_a) goto Lovf; \
+        (dst) = _jt_r; } } while (0)
 
 #define JT_RSHIFT(dst, a, b, Lneg) do { \
-    Tcl_WideInt _a = (a), _b = (b); \
-    if (_b < 0) goto Lneg; \
-    (dst) = (_b >= 64) ? (_a < 0 ? -1 : 0) : (_a >> _b); } while (0)
+    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
+    if (_jt_b < 0) goto Lneg; \
+    (dst) = (_jt_b >= 64) ? (_jt_a < 0 ? -1 : 0) : (_jt_a >> _jt_b); } while (0)
 
 /* double result check: Tcl allows +-Inf but turns NaN into a domain error */
-#define JT_DCHK(dst, expr, L) do { double _r = (expr); if (JT_ISNAN(_r)) goto L; (dst) = _r; } while (0)
+#define JT_DCHK(dst, expr, L) do { double _jt_r = (expr); if (JT_ISNAN(_jt_r)) goto L; (dst) = _jt_r; } while (0)
 
 /* integer power; status 0 ok, 1 overflow, 2 zero to negative power */
 static Tcl_WideInt jt_ipow(Tcl_WideInt a, Tcl_WideInt b, int *st) {
@@ -166,3 +166,206 @@ static int jt_err_depth(Tcl_Interp *interp) {
 
 #define JT_MAX_DEPTH 10000
 static int jt_depth;
+
+/* ======================================================================
+ * Phase 2: strings and lists
+ *
+ * Ownership rule of the generated code: every Tcl_Obj* C variable (locals
+ * and owned stack slots) holds exactly one reference, or NULL.
+ * Literals live in the module's jt_lit[] table (one reference held forever).
+ * NOTE: these tables make a compiled module usable from one thread only.
+ * ====================================================================== */
+#include <string.h>
+#include <stdio.h>
+
+#define JT_DROP(x) do { if (x) { Tcl_DecrRefCount(x); (x) = NULL; } } while (0)
+/* dst = src, taking a new reference (safe when dst == src) */
+#define JT_OSET(dst, src) do { Tcl_Obj *_jt_n = (src); Tcl_IncrRefCount(_jt_n); \
+    if (dst) { Tcl_DecrRefCount(dst); } (dst) = _jt_n; } while (0)
+#define JT_UREFRESH(v, u, n) do { if (v) (u) = Tcl_GetUnicodeFromObj((v), &(n)); } while (0)
+
+static Tcl_Obj *jt_empty_o;
+static Tcl_Obj *jt_chr[128];
+
+static Tcl_Obj *jt_empty(void) {
+    if (!jt_empty_o) { jt_empty_o = Tcl_NewObj(); Tcl_IncrRefCount(jt_empty_o); }
+    return jt_empty_o;
+}
+
+/* The returned object may be shared (cached) or fresh with refCount 0: a
+ * caller that keeps it must take a reference. */
+static Tcl_Obj *jt_box_char(Tcl_WideInt c) {
+    Tcl_UniChar u;
+    if (c < 0) return jt_empty();
+    u = (Tcl_UniChar)c;
+    if (c < 128) {
+        if (!jt_chr[c]) { jt_chr[c] = Tcl_NewUnicodeObj(&u, 1); Tcl_IncrRefCount(jt_chr[c]); }
+        return jt_chr[c];
+    }
+    return Tcl_NewUnicodeObj(&u, 1);
+}
+
+static int jt_streq(Tcl_Obj *a, Tcl_Obj *b) {
+    Tcl_Size la, lb;
+    const char *sa, *sb;
+    if (a == b) return 1;
+    sa = Tcl_GetStringFromObj(a, &la);
+    sb = Tcl_GetStringFromObj(b, &lb);
+    return la == lb && memcmp(sa, sb, (size_t)la) == 0;
+}
+
+static int jt_streq_c(Tcl_Obj *o, Tcl_WideInt c) {
+    Tcl_Size n; char buf[8]; Tcl_Size k;
+    const char *s = Tcl_GetStringFromObj(o, &n);
+    if (c < 0) return n == 0;
+    k = Tcl_UniCharToUtf((int)c, buf);
+    return n == k && memcmp(s, buf, (size_t)k) == 0;
+}
+
+/* string compare: -1, 0, 1 by code point */
+static int jt_strcmp(Tcl_Obj *a, Tcl_Obj *b) {
+    Tcl_Size la, lb, i, m;
+    const Tcl_UniChar *ua, *ub;
+    if (a == b) return 0;
+    ua = Tcl_GetUnicodeFromObj(a, &la);
+    ub = Tcl_GetUnicodeFromObj(b, &lb);
+    if (a == b) return 0;
+    m = la < lb ? la : lb;
+    for (i = 0; i < m; i++) {
+        if (ua[i] != ub[i]) return ua[i] < ub[i] ? -1 : 1;
+    }
+    return la < lb ? -1 : (la > lb ? 1 : 0);
+}
+
+/* string range on a unicode array: Tcl clamping rules */
+static Tcl_Obj *jt_range(const Tcl_UniChar *u, Tcl_Size n, Tcl_WideInt f, Tcl_WideInt l) {
+    if (f < 0) f = 0;
+    if (l >= n) l = n - 1;
+    if (f > l) return Tcl_NewObj();
+    return Tcl_NewUnicodeObj(u + f, (Tcl_Size)(l - f + 1));
+}
+
+static Tcl_WideInt jt_find(const Tcl_UniChar *nu, Tcl_Size nn, const Tcl_UniChar *hu, Tcl_Size hn) {
+    Tcl_Size i, j;
+    if (nn == 0 || nn > hn) return -1;
+    for (i = 0; i + nn <= hn; i++) {
+        if (hu[i] != nu[0]) continue;
+        for (j = 1; j < nn && hu[i + j] == nu[j]; j++) ;
+        if (j == nn) return i;
+    }
+    return -1;
+}
+
+static Tcl_WideInt jt_find_last(const Tcl_UniChar *nu, Tcl_Size nn, const Tcl_UniChar *hu, Tcl_Size hn) {
+    Tcl_Size i, j;
+    if (nn == 0 || nn > hn) return -1;
+    for (i = hn - nn; i >= 0; i--) {
+        for (j = 0; j < nn && hu[i + j] == nu[j]; j++) ;
+        if (j == nn) return i;
+    }
+    return -1;
+}
+
+/* string is <class>, per character (class codes from codegen.tcl) */
+static inline int jt_isclass(int cls, Tcl_WideInt c) {
+    int ch = (int)c;
+    switch (cls) {
+    case 0:  return Tcl_UniCharIsAlnum(ch);
+    case 1:  return Tcl_UniCharIsAlpha(ch);
+    case 2:  return ch >= 0 && ch < 128;
+    case 3:  return Tcl_UniCharIsControl(ch);
+    case 4:  return (ch >= '0' && ch <= '9') || (ch >= 128 && Tcl_UniCharIsDigit(ch));
+    case 5:  return Tcl_UniCharIsGraph(ch);
+    case 6:  return Tcl_UniCharIsLower(ch);
+    case 7:  return Tcl_UniCharIsPrint(ch);
+    case 8:  return Tcl_UniCharIsPunct(ch);
+    case 9:  return Tcl_UniCharIsSpace(ch);
+    case 10: return Tcl_UniCharIsUpper(ch);
+    case 11: return Tcl_UniCharIsWordChar(ch);
+    case 12: return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+    }
+    return 0;
+}
+/* whole string (non-strict: the empty string satisfies every class) */
+static int jt_isclass_s(int cls, const Tcl_UniChar *u, Tcl_Size n) {
+    Tcl_Size i;
+    for (i = 0; i < n; i++) if (!jt_isclass(cls, u[i])) return 0;
+    return 1;
+}
+
+static void jt_append_char(Tcl_Obj *r, Tcl_WideInt c) {
+    Tcl_UniChar u;
+    if (c < 0) return;
+    u = (Tcl_UniChar)c;
+    Tcl_AppendUnicodeToObj(r, &u, 1);
+}
+static void jt_append_int(Tcl_Obj *r, Tcl_WideInt w) {
+    char buf[32];
+    int n = snprintf(buf, sizeof buf, "%lld", (long long)w);
+    Tcl_AppendToObj(r, buf, n);
+}
+static void jt_append_dbl(Tcl_Obj *r, double d) {
+    Tcl_Obj *t = Tcl_NewDoubleObj(d);
+    Tcl_IncrRefCount(t);
+    Tcl_AppendObjToObj(r, t);
+    Tcl_DecrRefCount(t);
+}
+
+/* string tolower/toupper/totitle: mode 0, 1, 2 */
+static Tcl_Obj *jt_case(Tcl_Obj *o, int mode) {
+    Tcl_Size n, k;
+    const char *s = Tcl_GetStringFromObj(o, &n);
+    Tcl_Obj *r = Tcl_NewStringObj(s, n);
+    char *b = Tcl_GetString(r);
+    k = mode == 0 ? Tcl_UtfToLower(b) : mode == 1 ? Tcl_UtfToUpper(b) : Tcl_UtfToTitle(b);
+    Tcl_SetObjLength(r, k);
+    return r;
+}
+
+/* value in list (string equality) */
+static int jt_lin(Tcl_Interp *interp, Tcl_Obj *v, Tcl_Obj *l, Tcl_WideInt *res) {
+    Tcl_Size n, i; Tcl_Obj **e;
+    if (Tcl_ListObjGetElements(interp, l, &n, &e) != TCL_OK) return TCL_ERROR;
+    *res = 0;
+    for (i = 0; i < n; i++) if (jt_streq(v, e[i])) { *res = 1; break; }
+    return TCL_OK;
+}
+
+/* a char parameter: a string of at most one character */
+static int jt_get_char(Tcl_Interp *interp, Tcl_Obj *o, Tcl_WideInt *c) {
+    Tcl_Size n;
+    const Tcl_UniChar *u = Tcl_GetUnicodeFromObj(o, &n);
+    if (n > 1) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("expected a single character but got \"%s\"", Tcl_GetString(o)));
+        Tcl_SetErrorCode(interp, "TCL", "VALUE", "CHAR", (char *)NULL);
+        return TCL_ERROR;
+    }
+    *c = n ? u[0] : -1;
+    return TCL_OK;
+}
+
+/* int() / double() of a string, with Tcl's rules: integers stay exact,
+ * other numbers go through double; bignums are out of range here */
+static int jt_obj_num(Tcl_Interp *interp, Tcl_Obj *o, int *isInt, Tcl_WideInt *w, double *d) {
+    if (Tcl_GetWideIntFromObj(NULL, o, w) == TCL_OK) { *isInt = 1; return TCL_OK; }
+    if (Tcl_GetDoubleFromObj(NULL, o, d) == TCL_OK) { *isInt = 0; return TCL_OK; }
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("expected number but got \"%s\"", Tcl_GetString(o)));
+    Tcl_SetErrorCode(interp, "TCL", "VALUE", "NUMBER", (char *)NULL);
+    return TCL_ERROR;
+}
+
+/* error with return options (error msg info code / return -code error ...) */
+static int jt_return_opts(Tcl_Interp *interp, Tcl_Obj *msg, Tcl_Obj *opts) {
+    Tcl_Obj *d = Tcl_DuplicateObj(opts);
+    int code;
+    Tcl_IncrRefCount(d);
+    if (Tcl_DictObjPut(interp, d, Tcl_NewStringObj("-code", -1), Tcl_NewWideIntObj(1)) != TCL_OK
+        || Tcl_DictObjPut(interp, d, Tcl_NewStringObj("-level", -1), Tcl_NewWideIntObj(0)) != TCL_OK) {
+        Tcl_DecrRefCount(d);
+        return TCL_ERROR;
+    }
+    code = Tcl_SetReturnOptions(interp, d);
+    Tcl_DecrRefCount(d);
+    Tcl_SetObjResult(interp, msg);
+    return code;
+}

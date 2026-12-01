@@ -1,6 +1,6 @@
 # jitc-tcl — Design
 
-> Status: fase 1 implementada (2026-12-01); ver §14. Nome do pacote
+> Status: fases 1 e 2 implementadas (2026-12-01); ver §14 e §15. Nome do pacote
 > provisório: `jitc::tcl`. Comando principal: `jit::proc`.
 
 ## 1. Objetivo
@@ -340,9 +340,10 @@ inline):
 1. **Fundação** ✅ (§14): `signature.tcl`, front-end 9.0, verificador do
    subconjunto, inferência de tipos para `int`/`bool`/`double`, codegen +
    jitc, portas Tcl e tipadas, chamadas diretas dentro do módulo.
-2. **Strings**: `string`/`char`/`bytes`, `jit::chars`, `string is`,
-   `switch`. **Fatia vertical**: um tokenizador JSON em Tcl puro, medido
-   contra o interpretado, `rl_json` e `jitclib::json_check` (re2c em C).
+2. **Strings e listas** ✅ (§15): `string`/`char`/`list`, `string is`,
+   `switch`, `foreach`, `lappend`/`append`, `error`. **Fatia vertical**:
+   tokenizador JSON em Tcl puro, medido contra o interpretado e contra
+   `jitclib::json_check` (re2c em C). `bytes` e `dict` ficaram para depois.
 3. **Módulos e chamadas**: chamadas diretas, invalidação por trace,
    inline nível A, saídas com avisos e `-strict`.
 4. **Ferramentas**: `#line`/`-g`, `jit::dump`, `jit::report`, modo
@@ -428,3 +429,108 @@ Compilar o módulo com as 5 procs (análise em Tcl + codegen + MIR) leva
   compilado (fase 4).
 - O front-end só foi validado no Tcl 9.0; o 9.1 é recusado com mensagem
   clara até ganhar sua tabela de opcodes.
+
+## 15. Fase 2 — strings, chars e listas
+
+### Modelo de valores
+
+- **`char`**: um codepoint em `Tcl_WideInt`, com `-1` representando `""`
+  (o `string index` fora do intervalo). É o tipo de `string index`.
+  Comparações de char com char ou com constantes de até 1 caractere viram
+  comparações de inteiros. Para um caractere só, a ordem numérica do Tcl e
+  a de codepoint coincidem, inclusive para dígitos.
+- **`obj`**: um `Tcl_Obj*`. Cobre `string`, `list` e `dict` da assinatura,
+  porque em Tcl uma lista *é* uma string. Variáveis podem misturar `char`
+  e `obj` (vira `obj`, com boxing do char), mas nunca números com strings.
+- **Constantes** guardam o texto original. Ao virar string, `0x10`
+  continua `0x10`.
+
+### Contagem de referências
+
+- Variáveis e slots **próprios** da pilha têm exatamente uma referência,
+  ou `NULL`. Toda saída, normal ou de erro, passa por uma limpeza única
+  (`Q_ok`/`E_out`).
+- Carregar uma variável `obj` na pilha é **emprestado**: não gera código
+  nem refcount, o valor é um alias da variável (atributo `src`). O mesmo
+  vale para literais (`jt_lit[]`). Isso mantém `lappend toks …` sem cópia:
+  o objeto continua não compartilhado.
+- O empréstimo vira referência própria ("materialização") em dois casos:
+  quando a variável vai mudar enquanto o alias ainda está na pilha, ou numa
+  aresta para um ponto de junção onde o valor é próprio. As duas decisões
+  vêm da análise; o gerador só compara o estado de entrada com o de saída
+  de cada instrução e de cada aresta.
+
+### Cache de Unicode
+
+- Uma variável usada em `string index/length/range/is/first` ganha
+  `vNu`/`vNn` (o ponteiro e o tamanho). Assim, `string index $s $i` vira
+  `vNu[i]`, com teste de limites.
+- O cache é atualizado depois de cada store na variável. Depois de uma
+  operação que pode alterar a representação interna de um objeto (lista,
+  conversão numérica ou booleana, chamada), ele só é atualizado para as
+  variáveis cujo objeto **é** um dos operandos, com uma comparação de
+  ponteiro em tempo de execução.
+- Constantes viram arrays `static const Tcl_UniChar` no C. Medido: no Tcl
+  9.0.2, `Tcl_GetUnicodeFromObj` custa microssegundos por chamada mesmo
+  com a representação pronta. Chamá-lo de forma conservadora após cada
+  `lappend` era o principal custo, até isso ser corrigido.
+
+### Operações suportadas
+
+- **Strings**: `string length/index/range` (índices inteiros, `end`,
+  `end-N`), `eq`/`ne`, `string compare/equal`, `<`/`>` contra constante
+  não numérica, `string is` com as classes de caractere,
+  `string first/last` (2 argumentos), `string match ?-nocase?`,
+  `tolower/toupper/totitle`, concatenação (`"a$x[...]"`), `append`.
+- **Listas**: `list`, `llength`, `lindex`, `lrange` (índices constantes),
+  `lappend`, `in`/`ni`, `foreach` (N variáveis, N listas, `break` e
+  `continue`).
+- **`switch`** compilado pelo Tcl (`jumpTable`): vira `switch` de C sobre
+  codepoints quando o valor é char.
+- **Erros**: `error msg ?info? ?code?` e `return -code error ?-errorcode …?`.
+- **Conversões**: `int()`/`double()` de strings, `incr` com quantidade ou
+  variável string, string como condição (`if {$s}`), todos com as
+  mensagens do Tcl.
+- **Assinatura**: parâmetros `char`, `string` e `list`, com valores padrão;
+  retorno `char`, `string` ou `list`.
+
+### Peepholes
+
+- `string first $char "constante"` vira um `switch` de C com o índice
+  resolvido em tempo de compilação.
+- `$x in {a b c}` com lista constante vira comparações contra os
+  elementos.
+
+### Resultados (`bench/json.tcl`, documento JSON de 1 MB, Ryzen 7 3700U)
+
+| | interpretado | jit::proc | ganho |
+|---|---|---|---|
+| tokenizar (304 mil tokens numa lista) | 538 ms | 62 ms | 8,6× |
+| contar tokens (só varredura) | 455 ms | 11 ms | 41× |
+| `jitclib::json_check` (re2c em C, referência) | — | 2,5 ms | jit::proc 4,5× mais lento que C escrito à mão |
+
+O perfil do `tokenize` compilado mostra que o custo está na alocação de
+`Tcl_Obj` e no crescimento da lista (alocador do Tcl, dados por thread).
+O código gerado aparece na faixa de 1%. É o custo inerente de produzir
+objetos Tcl, que o interpretador também paga.
+
+### Ferramenta: lint com gcc
+
+`JT_LINT=1 tclsh9.0 tests/….test` compila cada módulo gerado com
+`gcc -Wall -Wextra`. Foi assim que se achou uma captura de variável em
+macro (`_n` do `JT_OSET` sombreando o `_n` do código gerado) que o
+slimcc/MIR aceitava em silêncio. As macros de `runtime.h` agora usam o
+prefixo `_jt_`.
+
+### Limitações conhecidas
+
+- **`switch` com padrões escapados não é compilado pelo Tcl**: `"\t"`,
+  `"\{"`, `"\""`, `"\\"`, nem na forma de palavras separadas. O erro
+  sugere `if/elseif` com `eq`, que gera comparações de codepoint
+  equivalentes. As formas `{"}`, `{[}`, `:` e `,` funcionam.
+- **Thread**: as tabelas de literais e de chars de um módulo (`jt_lit`,
+  `jt_chr`) são `Tcl_Obj` estáticos. Um módulo compilado só pode ser usado
+  pela thread que o criou.
+- **Fora desta fase**: `dict`, `string map/trim/repeat`, `string is
+  integer`, `lset`, `concat`, `join`/`split`, `string first` com índice
+  inicial, `bytes`. Chamadas a comandos Tcl comuns continuam na fase 3.

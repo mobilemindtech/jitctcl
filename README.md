@@ -23,10 +23,12 @@ jit::proc collatz {limit:int} {
 Todo `jit::proc` também é uma `proc` Tcl válida. Sem o jitc, ele roda
 interpretado.
 
-**Status**: fase 1 implementada. Inteiros, doubles e bool, controle de
-fluxo, funções matemáticas e chamadas entre `jit::proc` do mesmo módulo.
-Ganho de 25–86× sobre o interpretador nos benchmarks numéricos (ver
-[docs/design.md §14](docs/design.md)). Strings e listas chegam na fase 2.
+**Status**: fases 1 e 2 implementadas. Inteiros, doubles e bool, strings,
+chars e listas, `foreach`, `switch`, `string is`, `lappend`/`append`,
+`error`, e chamadas entre `jit::proc` do mesmo módulo. Ganho de 25–82× em
+código numérico; num tokenizador JSON em Tcl puro, 8,6× ao gerar a lista de
+tokens e 41× na varredura (a 4,5× de um validador re2c em C). Ver
+[docs/design.md §14–15](docs/design.md).
 
 ```tcl
 jit::proc fib {n:int} {
@@ -49,5 +51,8 @@ Requer o jitc ≥ 0.9 no `auto_path`. Sem ele, `jit::proc` vira `proc`.
 Os testes procuram o jitc em `$JITC_PATH` ou em `../jitc/build09`.
 
     tclsh9.0 tests/signature.test
-    tclsh9.0 tests/compile.test     # diferencial: compilado × interpretado
+    tclsh9.0 tests/compile.test     # fase 1, diferencial: compilado × interpretado
+    tclsh9.0 tests/strings.test     # fase 2: strings, listas, tokenizador JSON
+    JT_LINT=1 tclsh9.0 tests/strings.test   # + compila o C gerado com gcc -Wall
     tclsh9.0 bench/numeric.tcl
+    tclsh9.0 bench/json.tcl ?KB?

@@ -1,24 +1,54 @@
-# codegen.tcl -- C generation for a module (phase 1)
+# codegen.tcl -- C generation for a module (phases 1-2)
 #
 # Each jit::proc gets two entry points:
 #   static int JT<i>(Tcl_Interp*, RT *rv, PT p0, ...)   typed, used by other jit::procs
 #   int JTC<i>(void*, Tcl_Interp*, int, Tcl_Obj *const[]) Tcl_ObjCmdProc, bound with jitc::bind
 #
-# Operand stack slots become scalar C variables named by depth and type
-# (s0i, s1d, ...).  The analyser guarantees that a given depth has the same
-# type on every path into a merge point, so no copies are needed at joins and
-# MIR can keep everything in registers.
+# Value representation in C:
+#   int, char (codepoint, -1 = "")  Tcl_WideInt      double  double
+#   obj (strings/lists)             Tcl_Obj*
+# Operand stack slots are scalar C variables named by depth and kind
+# (s0i, s1d, s2c, s3o).  The analyser guarantees a given depth has the same
+# kind on every path into a merge, so merges need no copies.
+#
+# Reference counting (obj):
+#   - locals and *owned* slots hold one reference each, or NULL;
+#   - a *borrowed* stack value has no slot: it is an alias of a local
+#     (attr src) or of a literal in jt_lit[] (attr text).  Loading an obj
+#     variable therefore costs nothing;
+#   - a borrowed value is materialized into its owned slot when the local
+#     it aliases is about to change, or on a control-flow edge into a merge
+#     where the value is owned;
+#   - every exit (normal or error) drops all locals and slots.
+#
+# Unicode cache: a local used by string index/length/range/is/first gets
+# companion variables v<N>u / v<N>n, refreshed after every store to it and
+# after every operation that may change an object's internal representation
+# (list operations, numeric/boolean conversion, calls).
 
 namespace eval ::jitc::tcl::codegen {
     variable float1C {sqrt sqrt exp exp log log log10 log10 sin sin cos cos tan tan
         asin asin acos acos atan atan sinh sinh cosh cosh tanh tanh floor floor ceil ceil}
     variable float2C {pow pow atan2 atan2 fmod fmod hypot hypot}
+    variable classCode {alnum 0 alpha 1 ascii 2 control 3 digit 4 graph 5 lower 6
+        print 7 punct 8 space 9 upper 10 wordchar 11 word 11 xdigit 12}
+    variable lits {}      ;# module literal table: text -> index
+    variable ulits {}     ;# constant unicode arrays: text -> index
+}
+
+namespace eval ::jitc::tcl::codegen {
+    namespace import ::jitc::tcl::analyze::K ::jitc::tcl::analyze::A ::jitc::tcl::analyze::HasA
 }
 
 proc ::jitc::tcl::codegen::ctype {t} {
-    switch -- $t { int - bool { return Tcl_WideInt } double { return double } }
+    switch -- $t {
+        int - bool - char { return Tcl_WideInt }
+        double { return double }
+        obj - string - list - dict { return "Tcl_Obj *" }
+    }
     error "no C type for $t"
 }
+proc ::jitc::tcl::codegen::vk {t} { ::jitc::tcl::analyze::vtype $t }
 
 proc ::jitc::tcl::codegen::clit {t v} {
     if {$t eq "int"} {
@@ -34,7 +64,30 @@ proc ::jitc::tcl::codegen::clit {t v} {
     return "($s)"
 }
 
-# convert C expression $e of value type $from to $to
+# C string literal for arbitrary text (UTF-8, octal escapes)
+proc ::jitc::tcl::codegen::cstr {s} {
+    set b [encoding convertto utf-8 $s]
+    set r "\""
+    foreach ch [split $b ""] {
+        scan $ch %c c
+        if {$c >= 32 && $c < 127 && $ch ni {\" \\ ?}} { append r $ch } else { append r [format "\\%03o" $c] }
+    }
+    return "$r\""
+}
+
+proc ::jitc::tcl::codegen::lit {text} {
+    variable lits
+    if {![dict exists $lits $text]} { dict set lits $text [dict size $lits] }
+    return "jt_lit\[[dict get $lits $text]\]"
+}
+
+# static Tcl_UniChar array for a constant string: {name length}
+proc ::jitc::tcl::codegen::ulit {text} {
+    variable ulits
+    if {![dict exists $ulits $text]} { dict set ulits $text [dict size $ulits] }
+    list "jt_u[dict get $ulits $text]" [string length $text]
+}
+
 proc ::jitc::tcl::codegen::coerce {e from to} {
     if {$from eq $to} { return $e }
     switch -- $from/$to {
@@ -45,140 +98,800 @@ proc ::jitc::tcl::codegen::coerce {e from to} {
     error "cannot coerce $from to $to"
 }
 
+# ---------------------------------------------------------------- slots
 proc ::jitc::tcl::codegen::slot {d t} {
     variable used
-    set n "s$d[string index $t 0]"
+    set suffix [dict get {int i double d char c obj o} $t]
+    set n "s$d$suffix"
     dict set used $n $t
     return $n
 }
-
 proc ::jitc::tcl::codegen::label {name} {
     variable labels
     dict set labels $name 1
     return $name
 }
 
+proc ::jitc::tcl::codegen::borrowed {v} {
+    expr {[K $v] eq "obj" && ([HasA $v src] || [HasA $v text])}
+}
+proc ::jitc::tcl::codegen::owned {v} {
+    expr {[K $v] eq "obj" && ![HasA $v src] && ![HasA $v text]}
+}
+
+# C expression of the value at stack depth k
+proc ::jitc::tcl::codegen::E {k v} {
+    switch -- [K $v] {
+        int - double - char { return [slot $k [K $v]] }
+        obj {
+            if {[HasA $v src]} { return "v[A $v src]" }
+            if {[HasA $v text]} { return [lit [A $v text]] }
+            return [slot $k obj]
+        }
+    }
+    error "codegen: no value of kind [K $v] at depth $k"
+}
+
+# Tcl_Obj* view of a value: {pre expr post}
+proc ::jitc::tcl::codegen::Obj {k v} {
+    switch -- [K $v] {
+        obj { return [list "" [E $k $v] ""] }
+        char {
+            set t "_b$k"
+            return [list "Tcl_Obj *$t = jt_box_char([E $k $v]); Tcl_IncrRefCount($t); " $t " Tcl_DecrRefCount($t);"]
+        }
+        int - double {
+            set t "_b$k"
+            if {[HasA $v text]} { return [list "" [lit [A $v text]] ""] }
+            set mk [expr {[K $v] eq "int" ? "Tcl_NewWideIntObj" : "Tcl_NewDoubleObj"}]
+            return [list "Tcl_Obj *$t = $mk\([E $k $v]); Tcl_IncrRefCount($t); " $t " Tcl_DecrRefCount($t);"]
+        }
+    }
+    error "codegen: no object for kind [K $v]"
+}
+
+# unicode view of a value: {pre u n post}
+proc ::jitc::tcl::codegen::Uni {k v} {
+    variable ucache
+    if {[K $v] eq "obj" && [HasA $v src] && [dict exists $ucache [A $v src]]} {
+        set s [A $v src]
+        return [list "" "v${s}u" "v${s}n" ""]
+    }
+    if {[K $v] eq "char"} {
+        set c [E $k $v]
+        return [list "Tcl_UniChar _u${k}\[1\]; Tcl_Size _n$k = ($c) < 0 ? 0 : 1; _u${k}\[0\] = (Tcl_UniChar)($c); " "_u$k" "_n$k" ""]
+    }
+    if {[K $v] eq "obj" && ![HasA $v src] && [HasA $v text]} {
+        lassign [ulit [A $v text]] name len
+        return [list "" $name "((Tcl_Size)$len)" ""]
+    }
+    lassign [Obj $k $v] pre o post
+    return [list "${pre}Tcl_Size _n$k; const Tcl_UniChar *_u$k = Tcl_GetUnicodeFromObj($o, &_n$k); " "_u$k" "_n$k" $post]
+}
+
+# drop the owned values among stack positions (dict k -> value)
+proc ::jitc::tcl::codegen::Drops {pairs} {
+    set c ""
+    foreach {k v} $pairs {
+        if {[owned $v]} { append c " JT_DROP([slot $k obj]);" }
+        if {[K $v] eq "junk"} { append c " JT_DROP([slot $k obj]);" }
+    }
+    return $c
+}
+
+# the last n entries of stack as a k v ... list
+proc ::jitc::tcl::codegen::Top {stack n} {
+    set r {}
+    set base [expr {[llength $stack] - $n}]
+    for {set k $base} {$k < [llength $stack]} {incr k} { lappend r $k [lindex $stack $k] }
+    return $r
+}
+
+# code materializing borrowed values where the next state wants them owned
+proc ::jitc::tcl::codegen::Materialize {from to} {
+    set c ""
+    set n [expr {min([llength $from], [llength $to])}]
+    for {set k 0} {$k < $n} {incr k} {
+        set f [lindex $from $k]; set t [lindex $to $k]
+        if {[borrowed $f] && [owned $t]} {
+            set s [slot $k obj]
+            append c "  $s = [E $k $f]; Tcl_IncrRefCount($s);\n"
+        }
+    }
+    return $c
+}
+
+proc ::jitc::tcl::codegen::Edge {out target} {
+    variable states
+    Materialize $out [lindex [dict get $states $target] 0]
+}
+
+# jump to target with edge fix-ups
+proc ::jitc::tcl::codegen::Goto {out target} {
+    set e [Edge $out $target]
+    if {$e eq ""} { return "goto L$target;" }
+    return "{\n$e  goto L$target; }"
+}
+
+# Hazard handling.  An operation that may change an object's internal
+# representation (list ops, numeric/boolean parsing, calls) can only change
+# its own operands, and cached variables always hold String objects with a
+# unicode rep.  So after such an operation only the caches whose object IS
+# one of the operands are refreshed (a pointer comparison at run time).
+# Hz captures the operand pointers before the operation (owned operands may
+# be dropped by it); RefreshFor emits the comparisons afterwards.
+proc ::jitc::tcl::codegen::Hz {pc exprs} {
+    variable ucache; variable hz
+    set hz {}
+    if {![dict size $ucache]} { return "" }
+    set c ""; set j 0
+    foreach e $exprs {
+        if {$e eq ""} continue
+        if {[regexp {^v(\d+)$} $e -> w] && [dict exists $ucache $w]} {
+            # the operand is a cached variable itself: refresh it directly
+            lappend hz [list var $w]; continue
+        }
+        if {[string match jt_lit* $e]} continue
+        set name "_hz${pc}_$j"; incr j
+        append c "  Tcl_Obj *$name = $e;\n"
+        lappend hz [list ptr $name]
+    }
+    return $c
+}
+proc ::jitc::tcl::codegen::RefreshFor {} {
+    variable ucache; variable hz
+    set c ""
+    set ptrs {}
+    foreach h $hz {
+        lassign $h kind x
+        if {$kind eq "var"} { append c "  JT_UREFRESH(v$x, v${x}u, v${x}n);\n" } else { lappend ptrs $x }
+    }
+    if {[llength $ptrs]} {
+        foreach v [dict keys $ucache] {
+            set cond [::join [lmap p $ptrs {set _ "v$v == $p"}] " || "]
+            append c "  if (v$v && ($cond)) JT_UREFRESH(v$v, v${v}u, v${v}n);\n"
+        }
+    }
+    set hz {}
+    return $c
+}
+# operand pointer expression of a stack value ("" if it is not an object)
+proc ::jitc::tcl::codegen::OE {k v} {
+    if {[K $v] eq "obj"} { return [E $k $v] }
+    return ""
+}
+proc ::jitc::tcl::codegen::RefreshVar {v} {
+    variable ucache
+    if {[dict exists $ucache $v]} { return "  JT_UREFRESH(v$v, v${v}u, v${v}n);\n" }
+    return ""
+}
+
+# index expression for an index operand: int value or constant spec
+proc ::jitc::tcl::codegen::Index {k v n} {
+    if {[K $v] eq "int" && ![HasA $v text]} { return [E $k $v] }
+    set spec [::jitc::tcl::analyze::parseIndex [A $v text]]
+    lassign $spec kind x
+    if {$kind eq "abs"} { return "((Tcl_WideInt)$x)" }
+    return "((Tcl_WideInt)($n) - 1 + ($x))"
+}
+proc ::jitc::tcl::codegen::IndexSpec {spec n} {
+    lassign [::jitc::tcl::analyze::parseIndex $spec] kind x
+    if {$kind eq "abs"} { return "((Tcl_WideInt)$x)" }
+    return "((Tcl_WideInt)($n) - 1 + ($x))"
+}
+
 proc ::jitc::tcl::codegen::typedProto {i P ret} {
     set ps [list "Tcl_Interp *interp"]
-    if {$ret ne "void"} { lappend ps "[ctype $ret] *rv" }
+    if {$ret ne "void"} { lappend ps "[ctype [vk $ret]] *rv" }
     set k 0
     foreach p [dict get $P sig params] {
-        lappend ps "[ctype [dict get $p type]] p$k"; incr k
+        lappend ps "[ctype [vk [dict get $p type]]] p$k"; incr k
     }
     return "static int JT$i\([::join $ps {, }])"
 }
 
-# Generate one typed function
+# ---------------------------------------------------------------- one proc
 proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
-    variable used {}; variable labels {}
-    variable float1C; variable float2C
+    variable used {}; variable labels {}; variable ucache; variable states; variable hz {}
     set bc [dict get $P bc]
-    set lits [dict get $bc lits]
+    set lits_ [dict get $bc lits]
     set ret [dict get $info ret]
+    set rk [vk $ret]
     set localT [dict get $info localT]
     set states [dict get $info states]
+    set outs [dict get $info outs]
     set targets [dict get $info targets]
     set calls [dict get $info calls]
+    set ucache [dict get $info ucache]
+    set fe [dict get $info fe]
+    set stepOf {}
+    dict for {spc d} $fe { dict set stepOf [dict get $d stepPc] $spc }
     set body ""
+    set lastConst {}
 
-    set lastConst {}    ;# {depth value} of an int literal pushed by the previous instruction
+    set pcs {}
+    foreach {pc op a} [dict get $bc ins] { lappend pcs $pc }
+    set nextOf {}
+    foreach p $pcs q [lrange $pcs 1 end] { if {$q ne ""} { dict set nextOf $p $q } }
+
     foreach {pc op a} [dict get $bc ins] {
         if {![dict exists $states $pc]} continue      ;# unreachable
         set konst $lastConst; set lastConst {}
-        if {[dict exists $targets $pc]} { set konst {} } ;# operand may come from another path
+        if {[dict exists $targets $pc]} { set konst {} }
         set stack [lindex [dict get $states $pc] 0]
+        set out [dict get $outs $pc]
         set n [llength $stack]
-        set T [lmap v $stack {lindex $v 0}]
+        set T [lmap v $stack {K $v}]
         if {[dict exists $targets $pc]} { append body "L$pc:\n" }
         append body "  /* $pc: $op $a */\n"
-        set t1 [lindex $T end]; set t2 [lindex $T end-1]
-        set s1 [expr {$n >= 1 && $t1 in {int double} ? [slot [expr {$n-1}] $t1] : ""}]
-        set s2 [expr {$n >= 2 && $t2 in {int double} ? [slot [expr {$n-2}] $t2] : ""}]
+        set nx [dict getdef $nextOf $pc ""]
+        set top [lindex $stack end]; set k1 [expr {$n-1}]
+        set sec [lindex $stack end-1]; set k2 [expr {$n-2}]
+
+        # values that alias a variable about to change are materialized first
+        set keep [expr {$n - [Pops $op $a $stack $fe $stepOf $pc]}]
+        append body [Materialize [lrange $stack 0 $keep-1] [lrange $out 0 $keep-1]]
+
+        set fall 1          ;# instruction falls through to the next one
+        set c ""
         switch -- $op {
             push {
-                set l [lindex $lits [lindex $a 0]]
-                set c [::jitc::tcl::analyze::classify $l]
-                if {[lindex $c 0] in {int double}} {
-                    append body "  [slot $n [lindex $c 0]] = [clit [lindex $c 0] $l];\n"
+                set l [lindex $lits_ [lindex $a 0]]
+                set cv [::jitc::tcl::analyze::classify $l]
+                if {[K $cv] in {int double}} {
+                    append c "  [slot $n [K $cv]] = [clit [K $cv] $l];\n"
+                    if {[K $cv] eq "int"} { set lastConst [list $n [expr {$l + 0}]] }
                 }
-                if {[lindex $c 0] eq "int"} { set lastConst [list $n [expr {$l + 0}]] }
             }
             loadScalar {
                 set v [lindex $a 0]
-                append body "  [slot $n [dict get $localT $v]] = v$v;\n"
+                set t [dict get $localT $v]
+                if {$t ne "obj"} { append c "  [slot $n $t] = v$v;\n" }
             }
-            storeScalar { append body "  v[lindex $a 0] = $s1;\n" }
-            incrScalarImm {
-                lassign $a v k
-                if {[dict exists $info incrInit $pc]} { append body "  v$v = 0;\n" }
-                append body "  JT_ADD(v$v, v$v, [clit int $k], [label E_ovf]);\n  [slot $n int] = v$v;\n"
-            }
-            incrScalar {
+            storeScalar {
                 set v [lindex $a 0]
-                if {[dict exists $info incrInit $pc]} { append body "  v$v = 0;\n" }
-                append body "  JT_ADD(v$v, v$v, $s1, [label E_ovf]);\n  $s1 = v$v;\n"
-            }
-            pop - nop - startCommand - tryCvtToNumeric - uplus { }
-            dup { append body "  [slot $n $t1] = $s1;\n" }
-            jump { append body "  goto L[lindex $a 0];\n" }
-            jumpTrue - jumpFalse {
-                set c [expr {$t1 eq "int" ? "$s1 != 0" : "$s1 != 0.0"}]
-                if {$op eq "jumpFalse"} { set c "!($c)" }
-                append body "  if ($c) goto L[lindex $a 0];\n"
-            }
-            done {
-                if {$ret eq "void" || $t1 ni {int double}} {
-                    append body "  return TCL_OK;\n"
+                set vt [dict get $localT $v]
+                set x [E $k1 $top]
+                if {$vt eq "obj"} {
+                    if {[K $top] eq "char"} { append c "  JT_OSET(v$v, jt_box_char($x));\n" } \
+                    else { append c "  JT_OSET(v$v, $x);\n" }
+                    append c [RefreshVar $v]
                 } else {
-                    append body "  *rv = [coerce $s1 $t1 $ret];\n  return TCL_OK;\n"
+                    append c "  v$v = $x;\n"
                 }
             }
+            incrScalarImm - incrScalar {
+                set v [lindex $a 0]
+                set vt [dict get $localT $v]
+                if {$op eq "incrScalar"} { append c [Hz $pc [list [OE $k1 $top]]] }
+                if {$op eq "incrScalarImm"} {
+                    set amt [clit int [lindex $a 1]]; set dst $n; set pre ""; set post ""
+                } else {
+                    set dst $k1
+                    if {[K $top] eq "obj"} {
+                        set amt "_amt"
+                        set pre "  Tcl_WideInt _amt; if (Tcl_GetWideIntFromObj(interp, [E $k1 $top], &_amt) != TCL_OK) goto [label E_out];\n"
+                        set post "  [string trim [Drops [list $k1 $top]]]\n"
+                    } else { set amt [E $k1 $top]; set pre ""; set post "" }
+                }
+                append c "  {\n$pre"
+                if {$vt eq "obj"} {
+                    if {[dict exists $info incrInit $pc]} {
+                        append c "  Tcl_WideInt _w = 0;\n"
+                    } else {
+                        append c "  Tcl_WideInt _w; if (Tcl_GetWideIntFromObj(interp, v$v, &_w) != TCL_OK) goto [label E_out];\n"
+                    }
+                    append c "  JT_ADD(_w, _w, $amt, [label E_ovf]);\n  JT_OSET(v$v, Tcl_NewWideIntObj(_w));\n"
+                    append c [RefreshVar $v] $post "  [slot $dst int] = _w;\n"
+                } else {
+                    if {[dict exists $info incrInit $pc]} { append c "  v$v = 0;\n" }
+                    append c "  JT_ADD(v$v, v$v, $amt, [label E_ovf]);\n$post  [slot $dst int] = v$v;\n"
+                }
+                append c "  }\n"
+                if {$op eq "incrScalar" && [K $top] eq "obj"} { append c [RefreshFor] }
+            }
+            appendScalar - lappendScalar - lappendList {
+                set v [lindex $a 0]
+                if {$op eq "lappendList"} { append c [Hz $pc [list [OE $k1 $top]]] }
+                lassign [Obj $k1 $top] pre o post
+                append c "  { ${pre}Tcl_Obj *_a = $o; Tcl_IncrRefCount(_a);\n"
+                append c "    if (!v$v) { v$v = Tcl_NewObj(); Tcl_IncrRefCount(v$v); }\n"
+                append c "    else if (Tcl_IsShared(v$v)) { Tcl_Obj *_d = Tcl_DuplicateObj(v$v); Tcl_IncrRefCount(_d); Tcl_DecrRefCount(v$v); v$v = _d; }\n"
+                switch -- $op {
+                    appendScalar  { append c "    Tcl_AppendObjToObj(v$v, _a);\n" }
+                    lappendScalar { append c "    if (Tcl_ListObjAppendElement(interp, v$v, _a) != TCL_OK) { Tcl_DecrRefCount(_a);$post goto [label E_out]; }\n" }
+                    lappendList   { append c "    if (Tcl_ListObjAppendList(interp, v$v, _a) != TCL_OK) { Tcl_DecrRefCount(_a);$post goto [label E_out]; }\n" }
+                }
+                append c "    Tcl_DecrRefCount(_a);$post[Drops [list $k1 $top]] }\n"
+                append c [RefreshVar $v]
+                if {$op eq "lappendList"} { append c [RefreshFor] }
+            }
+            pop { append c "  [string trim [Drops [list $k1 $top]]]\n" }
+            dup - over {
+                set from [expr {$op eq "dup" ? $k1 : $n - 1 - [lindex $a 0]}]
+                set v [lindex $stack $from]
+                if {[owned $v]} {
+                    append c "  [slot $n obj] = [slot $from obj]; Tcl_IncrRefCount([slot $n obj]);\n"
+                } elseif {[K $v] in {int double char}} {
+                    append c "  [slot $n [K $v]] = [slot $from [K $v]];\n"
+                }
+            }
+            reverse {
+                set cnt [lindex $a 0]
+                set base [expr {$n - $cnt}]
+                append c "  {"
+                for {set j 0} {$j < $cnt} {incr j} {
+                    set kk [expr {$base + $j}]; set v [lindex $stack $kk]
+                    if {[K $v] in {int double char} || [owned $v]} {
+                        append c " [ctype [K $v]] _r$j = [slot $kk [K $v]];"
+                        if {[owned $v]} { append c " [slot $kk obj] = NULL;" }
+                    }
+                }
+                for {set j 0} {$j < $cnt} {incr j} {
+                    set kk [expr {$base + $j}]; set v [lindex $stack $kk]
+                    set dst [expr {$base + $cnt - 1 - $j}]
+                    if {[K $v] in {int double char} || [owned $v]} {
+                        append c " [slot $dst [K $v]] = _r$j;"
+                    }
+                }
+                append c " }\n"
+            }
+            nop - startCommand - tryCvtToNumeric - uplus { }
+            jump {
+                append c "  [Goto $out [lindex $a 0]]\n"
+                set fall 0
+            }
+            jumpTrue - jumpFalse {
+                set target [lindex $a 0]
+                switch -- [K $top] {
+                    int    { set cond "[E $k1 $top] != 0" }
+                    double { set cond "[E $k1 $top] != 0.0" }
+                    obj {
+                        append c [Hz $pc [list [OE $k1 $top]]]
+                        append c "  int _b$pc; if (Tcl_GetBooleanFromObj(interp, [E $k1 $top], &_b$pc) != TCL_OK) goto [label E_out];\n"
+                        append c "  [string trim [Drops [list $k1 $top]]]\n"
+                        append c [RefreshFor]
+                        set cond "_b$pc"
+                    }
+                }
+                if {$op eq "jumpFalse"} { set cond "!($cond)" }
+                append c "  if ($cond) [Goto $out $target]\n"
+            }
+            jumpTable {
+                set aux [lindex [dict get $bc aux] [lindex $a 0]]
+                set mapping [dict get $aux mapping]
+                append c [JumpTable $pc $k1 $top $mapping $out]
+            }
+            done {
+                append c [Done $k1 $top $rk]
+                set fall 0
+            }
+            returnImm {
+                lassign [Obj $k2 $sec] pre mo post
+                if {[HasA $top text] && [A $top text] eq ""} {
+                    append c "  { $pre Tcl_SetObjResult(interp, $mo);$post }\n"
+                } else {
+                    lassign [Obj $k1 $top] pre2 oo post2
+                    append c "  { $pre$pre2 jt_return_opts(interp, $mo, $oo);$post$post2 }\n"
+                }
+                append c "  goto [label E_out];\n"
+                set fall 0
+            }
             uminus {
-                if {$t1 eq "int"} { append body "  JT_NEG($s1, $s1, [label E_ovf]);\n" } \
-                else { append body "  $s1 = -$s1;\n" }
+                if {[K $top] eq "int"} { append c "  JT_NEG([E $k1 $top], [E $k1 $top], [label E_ovf]);\n" } \
+                else { append c "  [E $k1 $top] = -[E $k1 $top];\n" }
             }
             not {
-                set d [slot [expr {$n-1}] int]
-                append body [expr {$t1 eq "int" ? "  $d = !$s1;\n" : "  $d = ($s1 == 0.0);\n"}]
+                set d [slot $k1 int]
+                switch -- [K $top] {
+                    int    { append c "  $d = ![E $k1 $top];\n" }
+                    double { append c "  $d = ([E $k1 $top] == 0.0);\n" }
+                    obj {
+                        append c [Hz $pc [list [OE $k1 $top]]]
+                        append c "  { int _b; if (Tcl_GetBooleanFromObj(interp, [E $k1 $top], &_b) != TCL_OK) goto [label E_out];[Drops [list $k1 $top]] $d = !_b; }\n"
+                        append c [RefreshFor]
+                    }
+                }
             }
-            bitnot { append body "  $s1 = ~$s1;\n" }
+            bitnot { append c "  [E $k1 $top] = ~[E $k1 $top];\n" }
+            streq - strneq - strcmp { append c [StrCompare $op $k2 $sec $k1 $top] }
+            strlen {
+                set d [slot $k1 int]
+                if {[K $top] eq "char"} {
+                    append c "  $d = [E $k1 $top] < 0 ? 0 : 1;\n"
+                } elseif {[K $top] eq "obj" && [HasA $top src] && [dict exists $ucache [A $top src]]} {
+                    append c "  $d = v[A $top src]n;\n"
+                } else {
+                    lassign [Obj $k1 $top] pre o post
+                    append c "  { ${pre}Tcl_WideInt _r = Tcl_GetCharLength($o);$post[Drops [list $k1 $top]] $d = _r; }\n"
+                }
+            }
+            strindex {
+                lassign [Uni $k2 $sec] pre u nn post
+                set ix [Index $k1 $top $nn]
+                append c "  { ${pre}Tcl_WideInt _i = $ix; Tcl_WideInt _r = (_i >= 0 && _i < $nn) ? (Tcl_WideInt)$u\[_i\] : -1;$post[Drops [list $k2 $sec]] [slot $k2 char] = _r; }\n"
+            }
+            strrange {
+                set k3 [expr {$n-3}]; set third [lindex $stack end-2]
+                lassign [Uni $k3 $third] pre u nn post
+                set f [Index $k2 $sec $nn]; set l [Index $k1 $top $nn]
+                append c "  { ${pre}Tcl_Obj *_r = jt_range($u, $nn, $f, $l); Tcl_IncrRefCount(_r);$post[Drops [list $k3 $third]] [slot $k3 obj] = _r; }\n"
+            }
+            strrangeImm {
+                lassign [Uni $k1 $top] pre u nn post
+                lassign $a fspec lspec
+                append c "  { ${pre}Tcl_Obj *_r = jt_range($u, $nn, [IndexSpec $fspec $nn], [IndexSpec $lspec $nn]); Tcl_IncrRefCount(_r);$post[Drops [list $k1 $top]] [slot $k1 obj] = _r; }\n"
+            }
+            strcat {
+                set cnt [lindex $a 0]
+                set base [expr {$n - $cnt}]
+                append c "  { Tcl_Obj *_r = Tcl_NewObj();"
+                foreach {kk v} [Top $stack $cnt] {
+                    switch -- [K $v] {
+                        obj    { append c " Tcl_AppendObjToObj(_r, [E $kk $v]);" }
+                        char   { append c " jt_append_char(_r, [E $kk $v]);" }
+                        int    { append c [expr {[HasA $v text] ? " Tcl_AppendObjToObj(_r, [lit [A $v text]]);" : " jt_append_int(_r, [E $kk $v]);"}] }
+                        double { append c [expr {[HasA $v text] ? " Tcl_AppendObjToObj(_r, [lit [A $v text]]);" : " jt_append_dbl(_r, [E $kk $v]);"}] }
+                    }
+                }
+                append c " Tcl_IncrRefCount(_r);[Drops [Top $stack $cnt]] [slot $base obj] = _r; }\n"
+            }
+            strclass {
+                variable classCode
+                set cls [dict get $classCode [string trimleft [lindex $a 0] =]]
+                set d [slot $k1 int]
+                if {[K $top] eq "char"} {
+                    append c "  $d = [E $k1 $top] < 0 ? 1 : jt_isclass($cls, [E $k1 $top]);\n"
+                } else {
+                    lassign [Uni $k1 $top] pre u nn post
+                    append c "  { ${pre}Tcl_WideInt _r = jt_isclass_s($cls, $u, $nn);$post[Drops [list $k1 $top]] $d = _r; }\n"
+                }
+            }
+            strfind - strrfind {
+                if {[K $sec] eq "char" && [HasA $top text] && ![HasA $top src]} {
+                    set hay [A $top text]
+                    set seen {}; set cases ""
+                    set idxs [expr {$op eq "strfind" ? [lseq [string length $hay]] : [lreverse [lseq [string length $hay]]]}]
+                    foreach ix $idxs {
+                        set cp [scan [string index $hay $ix] %c]
+                        if {[dict exists $seen $cp]} continue
+                        dict set seen $cp 1
+                        append cases " case $cp: _r = $ix; break;"
+                    }
+                    append c "  { Tcl_WideInt _r = -1; switch ([E $k2 $sec]) {$cases default: break; } [slot $k2 int] = _r; }\n"
+                } else {
+                    lassign [Uni $k2 $sec] pre1 u1 n1 post1
+                    lassign [Uni $k1 $top] pre2 u2 n2 post2
+                    set fn [expr {$op eq "strfind" ? "jt_find" : "jt_find_last"}]
+                    append c "  { $pre1$pre2 Tcl_WideInt _r = $fn\($u1, $n1, $u2, $n2);$post1$post2[Drops [Top $stack 2]] [slot $k2 int] = _r; }\n"
+
+                }
+            }
+            strmatch {
+                lassign [Obj $k2 $sec] pre1 p post1
+                lassign [Obj $k1 $top] pre2 s post2
+                append c "  { $pre1$pre2 Tcl_WideInt _r = Tcl_StringCaseMatch(Tcl_GetString($s), Tcl_GetString($p), [lindex $a 0]);$post1$post2[Drops [Top $stack 2]] [slot $k2 int] = _r; }\n"
+            }
+            strcaseLower - strcaseUpper - strcaseTitle {
+                set mode [dict get {strcaseLower 0 strcaseUpper 1 strcaseTitle 2} $op]
+                lassign [Obj $k1 $top] pre o post
+                append c "  { ${pre}Tcl_Obj *_r = jt_case($o, $mode); Tcl_IncrRefCount(_r);$post[Drops [list $k1 $top]] [slot $k1 obj] = _r; }\n"
+            }
+            list {
+                set cnt [lindex $a 0]
+                if {$cnt == 0} {
+                    append c "  [slot $n obj] = Tcl_NewObj(); Tcl_IncrRefCount([slot $n obj]);\n"
+                } else {
+                    set base [expr {$n - $cnt}]
+                    append c "  { Tcl_Obj *_v\[$cnt\]; Tcl_Obj *_r;"
+                    set j 0; set posts ""
+                    foreach {kk v} [Top $stack $cnt] {
+                        lassign [Obj $kk $v] pre o post
+                        append c " ${pre}_v\[$j\] = $o;"
+                        append posts $post
+                        incr j
+                    }
+                    append c " _r = Tcl_NewListObj($cnt, _v); Tcl_IncrRefCount(_r);$posts[Drops [Top $stack $cnt]] [slot $base obj] = _r; }\n"
+                }
+            }
+            listLength {
+                append c [Hz $pc [list [OE $k1 $top]]]
+                lassign [Obj $k1 $top] pre o post
+                append c "  { ${pre}Tcl_Size _n; int _rc = Tcl_ListObjLength(interp, $o, &_n);$post if (_rc != TCL_OK) goto [label E_out];[Drops [list $k1 $top]] [slot $k1 int] = _n; }\n"
+                append c [RefreshFor]
+            }
+            listIndex - listIndexImm {
+                if {$op eq "listIndex"} {
+                    set lk $k2; set lv $sec; set ix [Index $k1 $top _n]; set dropped [Top $stack 2]
+                } else {
+                    set lk $k1; set lv $top; set ix [IndexSpec [lindex $a 0] _n]; set dropped [Top $stack 1]
+                }
+                append c [Hz $pc [list [OE $lk $lv]]]
+                lassign [Obj $lk $lv] pre o post
+                append c "  { ${pre}Tcl_Size _n; Tcl_Obj **_e; Tcl_Obj *_r; int _rc = Tcl_ListObjGetElements(interp, $o, &_n, &_e);"
+                append c " if (_rc != TCL_OK) {$post goto [label E_out]; }"
+                append c " { Tcl_WideInt _i = $ix; _r = (_i >= 0 && _i < _n) ? _e\[_i\] : jt_empty(); } Tcl_IncrRefCount(_r);$post[Drops $dropped] [slot $lk obj] = _r; }\n"
+                append c [RefreshFor]
+            }
+            listRangeImm {
+                append c [Hz $pc [list [OE $k1 $top]]]
+                lassign [Obj $k1 $top] pre o post
+                lassign $a fspec lspec
+                append c "  { ${pre}Tcl_Size _n; Tcl_Obj **_e; Tcl_Obj *_r; int _rc = Tcl_ListObjGetElements(interp, $o, &_n, &_e);"
+                append c " if (_rc != TCL_OK) {$post goto [label E_out]; }"
+                append c " { Tcl_WideInt _f = [IndexSpec $fspec _n], _l = [IndexSpec $lspec _n]; if (_f < 0) _f = 0; if (_l >= _n) _l = _n - 1;"
+                append c " _r = (_f > _l) ? Tcl_NewObj() : Tcl_NewListObj((Tcl_Size)(_l - _f + 1), _e + _f); }"
+                append c " Tcl_IncrRefCount(_r);$post[Drops [list $k1 $top]] [slot $k1 obj] = _r; }\n"
+                append c [RefreshFor]
+            }
+            listIn - listNotIn {
+                if {[HasA $top text] && ![HasA $top src] && [string is list [A $top text]]} {
+                    set elems [A $top text]
+                    set ca [CharLike $k2 $sec]
+                    set terms {}
+                    if {$ca ne ""} {
+                        foreach e $elems {
+                            if {[string length $e] <= 1} { lappend terms "($ca) == [expr {$e eq "" ? -1 : [scan $e %c]}]" }
+                        }
+                    } else {
+                        lassign [Obj $k2 $sec] pre1 vo post1
+                        foreach e $elems { lappend terms "jt_streq($vo, [lit $e])" }
+                    }
+                    if {![llength $terms]} { set terms 0 }
+                    set e "([::join $terms { || }])"
+                    if {$op eq "listNotIn"} { set e "!$e" }
+                    if {$ca ne ""} {
+                        append c "  { Tcl_WideInt _r = $e; [slot $k2 int] = _r; }\n"
+                    } else {
+                        append c "  { ${pre1}Tcl_WideInt _r = $e;$post1[Drops [list $k2 $sec]] [slot $k2 int] = _r; }\n"
+                    }
+                } else {
+                    append c [Hz $pc [list [OE $k1 $top]]]
+                    lassign [Obj $k2 $sec] pre1 vo post1
+                    lassign [Obj $k1 $top] pre2 lo post2
+                    set neg [expr {$op eq "listNotIn" ? "!" : ""}]
+                    append c "  { $pre1$pre2 Tcl_WideInt _r; int _rc = jt_lin(interp, $vo, $lo, &_r);$post1$post2 if (_rc != TCL_OK) goto [label E_out];[Drops [Top $stack 2]] [slot $k2 int] = ${neg}_r; }\n"
+                    append c [RefreshFor]
+
+                }
+            }
+            foreach_start {
+                set d [dict get $fe $pc]
+                set lists [dict get $d lists]
+                set nl [llength $lists]
+                append c [Hz $pc [lmap {kk v} [Top $stack $nl] {OE $kk $v}]]
+                append c "  fi$pc = 0; fm$pc = 0;\n"
+                set j 0
+                foreach {kk v} [Top $stack $nl] {
+                    set nv [llength [lindex $lists $j]]
+                    lassign [Obj $kk $v] pre o post
+                    append c "  { ${pre}Tcl_Size _n; int _rc = Tcl_ListObjLength(interp, $o, &_n);$post if (_rc != TCL_OK) goto [label E_out];"
+                    append c " if ((_n + $nv - 1) / $nv > fm$pc) fm$pc = (_n + $nv - 1) / $nv; }\n"
+                    incr j
+                }
+                append c [RefreshFor]
+                append c "  [Goto $out [dict get $d stepPc]]\n"
+                set fall 0
+            }
+            foreach_step {
+                set spc [dict get $stepOf $pc]
+                set d [dict get $fe $spc]
+                set lists [dict get $d lists]
+                set nl [llength $lists]
+                set base [expr {$n - 2 - $nl}]
+                append c "  if (fi$spc < fm$spc) {\n"
+                set j 0
+                foreach vl $lists {
+                    set kk [expr {$base + $j}]; set v [lindex $stack $kk]
+                    lassign [Obj $kk $v] pre o post
+                    set nv [llength $vl]
+                    append c "    { ${pre}Tcl_Size _n; Tcl_Obj **_e; int _rc = Tcl_ListObjGetElements(interp, $o, &_n, &_e);"
+                    append c " if (_rc != TCL_OK) {$post goto [label E_out]; }\n"
+                    set m 0
+                    foreach var $vl {
+                        append c "      { Tcl_WideInt _x = (Tcl_WideInt)fi$spc * $nv + $m; JT_OSET(v$var, _x < _n ? _e\[_x\] : jt_empty()); }\n"
+                        incr m
+                    }
+                    append c "    $post }\n"
+                    incr j
+                }
+                append c "    fi$spc++;\n[::join [lmap var [concat {*}$lists] {RefreshVar $var}] {}]    [Goto $out [dict get $d bodyPc]]\n  }\n"
+            }
+            foreach_end {
+                set spc [dict get $stepOf [expr {$pc - 1}]]
+                set nl [llength [dict get $fe $spc lists]]
+                append c "  [string trim [Drops [Top $stack [expr {$nl + 2}]]]]\n"
+            }
             invokeStk {
                 set cnt [lindex $a 0]
                 set base [expr {$n - $cnt}]
                 set argv {}
-                for {set k [expr {$base+1}]} {$k < $n} {incr k} {
-                    lappend argv [list [slot $k [lindex $T $k]] [lindex $T $k]]
+                for {set kk [expr {$base+1}]} {$kk < $n} {incr kk} {
+                    lappend argv [list $kk [lindex $stack $kk]]
                 }
                 set res [dict get $calls $pc]
+                append c [Hz $pc [lmap av $argv {OE {*}$av}]]
                 if {[lindex $res 0] eq "mathfunc"} {
-                    append body [Mathfunc [lindex $res 1] $argv $base]
+                    append c [Mathfunc [lindex $res 1] $argv $base]
                 } else {
-                    append body [Call [lindex $res 1] $argv $base $infos $procs]
+                    append c [Call [lindex $res 1] $argv $base $infos $procs]
                 }
+                append c [RefreshFor]
             }
             default {
-                set bconst [expr {[llength $konst] && [lindex $konst 0] == $n-1 ? [lindex $konst 1] : ""}]
-                append body [Binary $op $s2 $t2 $s1 $t1 [expr {$n-2}] $bconst]
+                if {$op in {lt gt le ge eq neq} && ([K $top] in {char obj} || [K $sec] in {char obj})} {
+                    append c [StrCompare $op $k2 $sec $k1 $top]
+                } else {
+                    set bconst [expr {[llength $konst] && [lindex $konst 0] == $n-1 ? [lindex $konst 1] : ""}]
+                    append c [Binary $op [E $k2 $sec] [K $sec] [E $k1 $top] [K $top] $k2 $bconst]
+                }
             }
+        }
+        append body $c
+        # fall-through edge into a merge point
+        if {$fall && $nx ne "" && [dict exists $states $nx]} {
+            append body [Edge $out $nx]
         }
     }
 
-    # assemble
-    set c "[typedProto $i $P $ret] {\n"
+    # ---- assemble
+    set cc "[typedProto $i $P $ret] {\n"
     set np [llength [dict get $P sig params]]
+    set objvars {}
     dict for {v t} $localT {
         if {$t eq "none"} continue
-        append c "  [ctype $t] v$v;\n"
+        if {$t eq "obj"} {
+            append cc "  Tcl_Obj *v$v = NULL;\n"; lappend objvars v$v
+            if {[dict exists $ucache $v]} { append cc "  const Tcl_UniChar *v${v}u = NULL; Tcl_Size v${v}n = 0;\n" }
+        } else {
+            append cc "  [ctype $t] v$v;\n"
+        }
     }
-    for {set k 0} {$k < $np} {incr k} { append c "  v$k = p$k;\n" }
-    dict for {name t} $used { append c "  [ctype $t] $name;\n" }
-    append c $body
+    dict for {spc d} $fe { append cc "  Tcl_Size fi$spc = 0, fm$spc = 0;\n" }
+    dict for {name t} $used {
+        if {$t eq "obj"} { append cc "  Tcl_Obj *$name = NULL;\n"; lappend objvars $name } \
+        else { append cc "  [ctype $t] $name;\n" }
+    }
+    for {set k 0} {$k < $np} {incr k} {
+        if {[dict get $localT $k] eq "obj"} {
+            append cc "  v$k = p$k; Tcl_IncrRefCount(v$k);\n"
+            append cc [RefreshVar $k]
+        } else {
+            append cc "  v$k = p$k;\n"
+        }
+    }
+    append cc $body
+    set cleanup [::join [lmap o $objvars {set _ "JT_DROP($o);"}] " "]
     foreach {lab fn} {E_ovf jt_err_overflow E_div0 jt_err_divzero E_dom jt_err_domain
                       E_nshift jt_err_negshift E_zpow jt_err_zeropow} {
-        if {[dict exists $labels $lab]} { append c "$lab: return $fn\(interp);\n" }
+        if {[dict exists $labels $lab]} { append cc "$lab: $fn\(interp); goto E_out;\n"; dict set labels E_out 1 }
     }
-    append c "}\n\n"
+    if {[dict exists $labels Q_ok]} { append cc "Q_ok: $cleanup return TCL_OK;\n" }
+    if {[dict exists $labels E_out]} { append cc "E_out: $cleanup return TCL_ERROR;\n" }
+    append cc "}\n\n"
+    return $cc
+}
+
+# number of stack values consumed by an instruction (for materialization)
+proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc} {
+    switch -- $op {
+        push - loadScalar - storeScalar - incrScalarImm - dup - over - nop - startCommand
+            - tryCvtToNumeric - uplus - jump - foreach_start - foreach_step { return 0 }
+        reverse { return [lindex $a 0] }
+        incrScalar - appendScalar - lappendScalar - lappendList - pop - jumpTrue - jumpFalse
+            - jumpTable - done - uminus - not - bitnot - strlen - strrangeImm - strclass
+            - strcaseLower - strcaseUpper - strcaseTitle - listLength - listIndexImm
+            - listRangeImm { return 1 }
+        returnImm - streq - strneq - strcmp - strindex - strfind - strrfind - strmatch
+            - listIndex - listIn - listNotIn { return 2 }
+        strrange { return 3 }
+        strcat - list - invokeStk { return [lindex $a 0] }
+        foreach_end {
+            set spc [dict get $stepOf [expr {$pc - 1}]]
+            return [expr {[llength [dict get $fe $spc lists]] + 2}]
+        }
+        default { return 2 }
+    }
+}
+
+proc ::jitc::tcl::codegen::Done {k v rk} {
+    if {$rk eq "void"} {
+        label Q_ok
+        return "  [string trim [Drops [list $k $v]]] goto Q_ok;\n"
+    }
+    label Q_ok
+    switch -- $rk {
+        obj {
+            switch -- [K $v] {
+                obj {
+                    if {[owned $v]} { return "  *rv = [E $k $v]; [E $k $v] = NULL; goto Q_ok;\n" }
+                    return "  *rv = [E $k $v]; Tcl_IncrRefCount(*rv); goto Q_ok;\n"
+                }
+                char { return "  *rv = jt_box_char([E $k $v]); Tcl_IncrRefCount(*rv); goto Q_ok;\n" }
+                int - double {
+                    lassign [Obj $k $v] pre o post
+                    if {$pre eq ""} { return "  *rv = $o; Tcl_IncrRefCount(*rv); goto Q_ok;\n" }
+                    set mk [expr {[K $v] eq "int" ? "Tcl_NewWideIntObj" : "Tcl_NewDoubleObj"}]
+                    return "  *rv = $mk\([E $k $v]); Tcl_IncrRefCount(*rv); goto Q_ok;\n"
+                }
+            }
+        }
+        char { return "  *rv = [E $k $v]; goto Q_ok;\n" }
+        default { return "  *rv = [coerce [E $k $v] [K $v] $rk]; goto Q_ok;\n" }
+    }
+}
+
+proc ::jitc::tcl::codegen::JumpTable {pc k v mapping out} {
+    set c ""
+    set cases {}
+    switch -- [K $v] {
+        char {
+            append c "  switch ([E $k $v]) {\n"
+            foreach {key off} $mapping {
+                set t [expr {$pc + $off}]
+                if {[string length $key] > 1} continue
+                set cp [expr {$key eq "" ? -1 : [scan $key %c]}]
+                append c "  case $cp: [Goto $out $t]\n"
+            }
+            append c "  }\n"
+        }
+        int {
+            foreach {key off} $mapping {
+                set t [expr {$pc + $off}]
+                if {![string is wideinteger -strict $key] || $key ne [expr {$key + 0}]} continue
+                append c "  if ([E $k $v] == [clit int $key]) [Goto $out $t]\n"
+            }
+        }
+        default {
+            lassign [::jitc::tcl::codegen::Obj $k $v] pre o post
+            append c "  { int _j = -1; ${pre}"
+            set j 0; set gotos ""
+            foreach {key off} $mapping {
+                set t [expr {$pc + $off}]
+                append c "[expr {$j ? " else " : ""}]if (jt_streq($o, [lit $key])) _j = $j;"
+                append gotos "    case $j: [Goto $out $t]\n"
+                incr j
+            }
+            append c "$post[Drops [list $k $v]]\n    switch (_j) {\n$gotos    }\n  }\n"
+        }
+    }
     return $c
+}
+
+# eq/ne/lt/... and streq/strneq/strcmp on strings and chars
+proc ::jitc::tcl::codegen::StrCompare {op ka a kb b} {
+    set cmp [dict getdef {lt < gt > le <= ge >= eq == neq != streq == strneq !=} $op ""]
+    set dst [slot $ka int]
+    set drops [Drops [list $ka $a $kb $b]]
+    # char vs char, char vs constant of at most one character
+    set ca [CharLike $ka $a]; set cb [CharLike $kb $b]
+    if {$ca ne "" && $cb ne ""} {
+        if {$op eq "strcmp"} { return "  { Tcl_WideInt _x = $ca, _y = $cb;$drops $dst = (_x > _y) - (_x < _y); }\n" }
+        return "  { Tcl_WideInt _r = ($ca $cmp $cb);$drops $dst = _r; }\n"
+    }
+    lassign [Obj $ka $a] pre1 oa post1
+    lassign [Obj $kb $b] pre2 ob post2
+    if {$op in {eq neq streq strneq}} {
+        if {[K $a] eq "char" && [K $b] eq "obj"} { set e "jt_streq_c($ob, [E $ka $a])"; set pre1 ""; set post1 "" } \
+        elseif {[K $b] eq "char" && [K $a] eq "obj"} { set e "jt_streq_c($oa, [E $kb $b])"; set pre2 ""; set post2 "" } \
+        else { set e "jt_streq($oa, $ob)" }
+        if {$cmp eq "!="} { set e "!$e" }
+        return "  { $pre1$pre2 Tcl_WideInt _r = $e;$post1$post2$drops $dst = _r; }\n"
+    }
+    if {$op eq "strcmp"} {
+        return "  { $pre1$pre2 Tcl_WideInt _r = jt_strcmp($oa, $ob);$post1$post2$drops $dst = _r; }\n"
+    }
+    return "  { $pre1$pre2 Tcl_WideInt _r = (jt_strcmp($oa, $ob) $cmp 0);$post1$post2$drops $dst = _r; }\n"
+}
+
+# C expression for a char-like value (char, or constant of <= 1 character), else ""
+proc ::jitc::tcl::codegen::CharLike {k v} {
+    if {[K $v] eq "char"} { return [E $k $v] }
+    if {[HasA $v text] && [string length [A $v text]] <= 1} {
+        set t [A $v text]
+        return [expr {$t eq "" ? "-1" : [scan $t %c]}]
+    }
+    return ""
 }
 
 # k > 0 and a power of two -> log2(k), else -1
@@ -192,7 +905,6 @@ proc ::jitc::tcl::codegen::Log2 {k} {
 proc ::jitc::tcl::codegen::Binary {op a ta b tb d {bconst ""}} {
     set rint [expr {$ta eq "int" && $tb eq "int"}]
     if {$rint && $op in {div mod} && [set lg [Log2 $bconst]] >= 0} {
-        # floor division / modulo by 2^k: exact with arithmetic shift / mask
         set dst [slot $d int]
         if {$op eq "div"} { return "  $dst = $a >> $lg;\n" }
         return "  $dst = $a & [expr {$bconst - 1}]LL;\n"
@@ -234,7 +946,19 @@ proc ::jitc::tcl::codegen::Binary {op a ta b tb d {bconst ""}} {
 
 proc ::jitc::tcl::codegen::Mathfunc {fn argv base} {
     variable float1C; variable float2C
-    lassign [lindex $argv 0] x tx
+    lassign [lindex $argv 0] kx vx
+    set tx [K $vx]
+    if {$fn in {int double} && $tx in {obj char}} {
+        lassign [Obj $kx $vx] pre o post
+        set c "  \{ ${pre}int _ii; Tcl_WideInt _w = 0; double _d = 0.0; int _rc = jt_obj_num(interp, $o, &_ii, &_w, &_d);$post if (_rc != TCL_OK) goto [label E_out];[Drops [list $kx $vx]]"
+        if {$fn eq "int"} {
+            append c " if (!_ii) { if (!jt_d2w_ok(_d)) goto [label E_ovf]; _w = (Tcl_WideInt)trunc(_d); } [slot $base int] = _w; \}\n"
+        } else {
+            append c " [slot $base double] = _ii ? (double)_w : _d; \}\n"
+        }
+        return $c
+    }
+    set x [E $kx $vx]
     switch -- $fn {
         double { return "  [slot $base double] = [coerce $x $tx double];\n" }
         int - entier {
@@ -259,14 +983,13 @@ proc ::jitc::tcl::codegen::Mathfunc {fn argv base} {
             return "  $d = fabs($x);\n"
         }
         min - max {
-            set t [lindex $argv 0 1]
+            set t $tx
             set d [slot $base $t]
             set op [expr {$fn eq "min" ? "<" : ">"}]
-            # evaluate into a temporary: dst slot may alias an argument
             set c "  { [ctype $t] _m = $x;"
             foreach av [lrange $argv 1 end] {
-                lassign $av y
-                append c " if ($y $op _m) _m = $y;"
+                lassign $av ky vy
+                append c " if ([E $ky $vy] $op _m) _m = [E $ky $vy];"
             }
             return "$c $d = _m; }\n"
         }
@@ -275,8 +998,8 @@ proc ::jitc::tcl::codegen::Mathfunc {fn argv base} {
         return "  JT_DCHK([slot $base double], [dict get $float1C $fn]([coerce $x $tx double]), [label E_dom]);\n"
     }
     if {[dict exists $float2C $fn]} {
-        lassign [lindex $argv 1] y ty
-        return "  JT_DCHK([slot $base double], [dict get $float2C $fn]([coerce $x $tx double], [coerce $y $ty double]), [label E_dom]);\n"
+        lassign [lindex $argv 1] ky vy
+        return "  JT_DCHK([slot $base double], [dict get $float2C $fn]([coerce $x $tx double], [coerce [E $ky $vy] [K $vy] double]), [label E_dom]);\n"
     }
     error "codegen: math function $fn"
 }
@@ -285,27 +1008,51 @@ proc ::jitc::tcl::codegen::Call {target argv base infos procs} {
     set TP [dict get $procs $target]
     set ti [dict get $TP idx]
     set ret [dict get $infos $target ret]
+    set rk [vk $ret]
     set cargs [list interp]
-    if {$ret ne "void"} { lappend cargs &_r }
+    if {$rk ne "void"} { lappend cargs &_r }
+    set pre ""; set post ""
     set k 0
     foreach p [dict get $TP sig params] {
-        set pt [dict get $p type]
+        set pt [vk [dict get $p type]]
         if {$k < [llength $argv]} {
-            lassign [lindex $argv $k] e t
-            lappend cargs [coerce $e $t [expr {$pt eq "bool" ? "bool" : $pt}]]
+            lassign [lindex $argv $k] kk v
+            switch -- $pt {
+                obj {
+                    lassign [Obj $kk $v] p1 o p2
+                    append pre $p1; append post $p2
+                    lappend cargs $o
+                }
+                char { lappend cargs [E $kk $v] }
+                default {
+                    set dt [expr {[dict get $p type] eq "bool" ? "bool" : $pt}]
+                    lappend cargs [coerce [E $kk $v] [K $v] $dt]
+                }
+            }
         } else {
             lappend cargs [DefaultC $p]
         }
         incr k
     }
     set c "  { int _rc;"
-    if {$ret ne "void"} { append c " [ctype $ret] _r;" }
-    append c "\n    if (++jt_depth > JT_MAX_DEPTH) { jt_depth--; return jt_err_depth(interp); }\n"
-    append c "    _rc = JT$ti\([::join $cargs {, }]); jt_depth--;\n"
-    append c "    if (_rc != TCL_OK) return TCL_ERROR;\n"
-    if {$ret ne "void"} {
-        set vt [expr {$ret eq "bool" ? "int" : $ret}]
-        append c "    [slot $base $vt] = _r;\n"
+    if {$rk ne "void"} {
+        append c " [ctype $rk] _r[expr {$rk eq "obj" ? " = NULL" : ""}];"
+    }
+    append c " $pre\n    if (++jt_depth > JT_MAX_DEPTH) { jt_depth--;$post jt_err_depth(interp); goto [label E_out]; }\n"
+    append c "    _rc = JT$ti\([::join $cargs {, }]); jt_depth--;$post\n"
+    append c "    if (_rc != TCL_OK) goto [label E_out];\n"
+    # drop owned argument values
+    set dl {}
+    foreach av $argv { lappend dl {*}$av }
+    append c "   [Drops $dl]\n"
+    switch -- $rk {
+        void { }
+        obj  { append c "    [slot $base obj] = _r;\n" }
+        char { append c "    [slot $base char] = _r;\n" }
+        default {
+            set vt [expr {$ret eq "bool" ? "int" : $rk}]
+            append c "    [slot $base $vt] = _r;\n"
+        }
     }
     append c "  }\n"
     return $c
@@ -313,15 +1060,17 @@ proc ::jitc::tcl::codegen::Call {target argv base infos procs} {
 
 proc ::jitc::tcl::codegen::DefaultC {p} {
     set d [dict get $p default]
-    switch -- [dict get $p type] {
-        int    { return [clit int $d] }
+    switch -- [vk [dict get $p type]] {
+        int    { return [expr {[dict get $p type] eq "bool" ? ($d ? "1LL" : "0LL") : [clit int $d]}] }
         double { return [clit double $d] }
-        bool   { return [expr {$d ? "1LL" : "0LL"}] }
+        char   { return [expr {$d eq "" ? "-1" : [scan $d %c]}] }
+        obj    { return [lit $d] }
     }
 }
 
 # Tcl_ObjCmdProc wrapper
 proc ::jitc::tcl::codegen::entry {i P ret} {
+    set rk [vk $ret]
     set params [dict get $P sig params]
     set np [llength $params]
     set req 0; set usage {}
@@ -329,17 +1078,20 @@ proc ::jitc::tcl::codegen::entry {i P ret} {
         if {[dict get $p hasDefault]} { lappend usage "?[dict get $p name]?" } else { incr req; lappend usage [dict get $p name] }
     }
     set c "int JTC$i\(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]) {\n  (void)cd;\n"
-    append c "  if (objc < [expr {$req+1}] || objc > [expr {$np+1}]) { Tcl_WrongNumArgs(interp, 1, objv, \"[::join $usage { }]\"); return TCL_ERROR; }\n"
+    append c "  if (!jt_inited) jt_init();\n"
+    append c "  if (objc < [expr {$req+1}] || objc > [expr {$np+1}]) { Tcl_WrongNumArgs(interp, 1, objv, [cstr [::join $usage { }]]); return TCL_ERROR; }\n"
     set k 0; set cargs [list interp]
-    if {$ret ne "void"} { append c "  [ctype $ret] r;\n"; lappend cargs &r }
+    if {$rk ne "void"} { append c "  [ctype $rk] r[expr {$rk eq "obj" ? " = NULL" : ""}];\n"; lappend cargs &r }
     foreach p $params {
         set t [dict get $p type]
         set o "objv\[[expr {$k+1}]\]"
-        append c "  [ctype $t] a$k;\n"
+        append c "  [ctype [vk $t]] a$k;\n"
         set conv [switch -- $t {
             int    { format {if (Tcl_GetWideIntFromObj(interp, %s, &a%d) != TCL_OK) return TCL_ERROR;} $o $k }
             double { format {if (Tcl_GetDoubleFromObj(interp, %s, &a%d) != TCL_OK) return TCL_ERROR;} $o $k }
             bool   { format {{ int _b; if (Tcl_GetBooleanFromObj(interp, %s, &_b) != TCL_OK) return TCL_ERROR; a%d = _b; }} $o $k }
+            char   { format {if (jt_get_char(interp, %s, &a%d) != TCL_OK) return TCL_ERROR;} $o $k }
+            default { format {a%d = %s;} $k $o }
         }]
         if {[dict get $p hasDefault]} {
             append c "  if (objc > [expr {$k+1}]) { $conv } else { a$k = [DefaultC $p]; }\n"
@@ -354,7 +1106,9 @@ proc ::jitc::tcl::codegen::entry {i P ret} {
         void   { append c "  Tcl_ResetResult(interp);\n" }
         double { append c "  Tcl_SetObjResult(interp, Tcl_NewDoubleObj(r));\n" }
         bool   { append c "  Tcl_SetObjResult(interp, Tcl_NewWideIntObj(r != 0));\n" }
-        default { append c "  Tcl_SetObjResult(interp, Tcl_NewWideIntObj(r));\n" }
+        char   { append c "  Tcl_SetObjResult(interp, jt_box_char(r));\n" }
+        int    { append c "  Tcl_SetObjResult(interp, Tcl_NewWideIntObj(r));\n" }
+        default { append c "  Tcl_SetObjResult(interp, r); Tcl_DecrRefCount(r);\n" }
     }
     append c "  return TCL_OK;\n}\n\n"
     return $c
@@ -362,16 +1116,31 @@ proc ::jitc::tcl::codegen::entry {i P ret} {
 
 # procs: fq -> P (with idx); infos: fq -> analysis
 proc ::jitc::tcl::codegen::module {procs infos} {
-    set c "/* generated by jitc::tcl */\n"
+    variable lits {}; variable ulits {}
+    set c ""
     dict for {fq P} $procs {
         append c "/* $fq */\n[typedProto [dict get $P idx] $P [dict get $infos $fq ret]];\n"
     }
     append c "\n"
+    set bodies ""
     dict for {fq P} $procs {
         set i [dict get $P idx]
-        append c "/* ---- $fq ---- */\n"
-        append c [proc1 $i $P [dict get $infos $fq] $infos $procs]
-        append c [entry $i $P [dict get $infos $fq ret]]
+        append bodies "/* ---- $fq ---- */\n"
+        append bodies [proc1 $i $P [dict get $infos $fq] $infos $procs]
+        append bodies [entry $i $P [dict get $infos $fq ret]]
     }
-    return $c
+    # literal table (filled while generating the bodies)
+    set nl [dict size $lits]
+    set h "/* generated by jitc::tcl */\nstatic Tcl_Obj *jt_lit\[[expr {max($nl,1)}]\];\nstatic int jt_inited;\n"
+    append h "static void jt_init(void) {\n"
+    dict for {text idx} $lits {
+        append h "  jt_lit\[$idx\] = Tcl_NewStringObj([cstr $text], [string length [encoding convertto utf-8 $text]]); Tcl_IncrRefCount(jt_lit\[$idx\]);\n"
+    }
+    append h "  jt_inited = 1;\n}\n\n"
+    dict for {text idx} $ulits {
+        set cps [lmap ch [split $text ""] {scan $ch %c}]
+        if {![llength $cps]} { set cps 0 }
+        append h "static const Tcl_UniChar jt_u$idx\[\] = {[::join $cps {, }]};\n"
+    }
+    return "$h$c$bodies"
 }

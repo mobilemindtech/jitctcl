@@ -6,3 +6,4 @@
 build/
 *.so
 *.o
+jt_lint/

@@ -50,3 +50,25 @@ proc compileError {name arglist args} {
     }
     return "compiled OK"
 }
+
+# JT_LINT=1: also compile every generated module with gcc -Wall (catches C
+# bugs such as macro variable capture that MIR silently accepts)
+if {[info exists ::env(JT_LINT)] && $::env(JT_LINT)} {
+    set ::jt_lint_n 0
+    trace add execution ::jitc::tcl::CompileModule leave {apply {{cmd code res op} {
+        if {$code != 0} return
+        set m [lindex $cmd 1]
+        set csrc [dict get $::jitc::tcl::modules $m csrc]
+        if {![info exists ::jt_lint_dir]} { set ::jt_lint_dir [file tempdir jt_lint] }
+        set dir $::jt_lint_dir
+        set f [file join $dir m[incr ::jt_lint_n].c]
+        set rf [open [file join $::jt_here .. lib runtime.h]]; set rt [read $rf]; close $rf
+        set fh [open $f w]; puts $fh "#include <tcl.h>\n$rt\n$csrc"; close $fh
+        set flags {-fsyntax-only -Wall -Wextra -Wno-unused-function -Wno-unused-parameter
+                   -Wno-unused-variable -Wno-unused-label -Wno-unused-but-set-variable
+                   -Wno-misleading-indentation -Wno-sign-compare}
+        if {[catch {exec gcc {*}$flags -DUSE_TCL_STUBS $f 2>@1} out] || [string match *warning* $out]} {
+            puts stderr "JT_LINT: module $m ($f):\n$out"
+        }
+    }}}
+}
