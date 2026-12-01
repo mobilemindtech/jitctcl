@@ -7,3 +7,4 @@ build/
 *.so
 *.o
 jt_lint/
+research/tcllib-survey/out/

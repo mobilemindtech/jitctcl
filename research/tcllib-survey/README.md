@@ -1,0 +1,122 @@
+# Levantamento: tcllib como `jit::proc`
+
+Quanto do tcllib compila com o jitc::tcl, e o que bloqueia o resto.
+Levantamento feito em 2026-12-01, sobre o commit `72fed9a` (fase 3 +
+fallback de opcodes), com Tcl 9.0.2.
+
+## Método
+
+    tclsh9.0 survey.tcl TCLLIB/modules pkg ?pkg ...? > out/pkg.txt
+    tclsh9.0 aggregate.tcl out/*.txt      # status, motivos, saídas mais comuns
+    tclsh9.0 groups.tcl out/*.txt         # recusas por causa raiz
+
+Para cada proc que o pacote define, o script cria uma cópia **sem tipos**
+como `jit::proc`. A cópia fica no mesmo namespace (a resolução de comandos
+não muda) e num módulo próprio. Depois o script compila e registra o
+resultado. Cada pacote roda num processo separado.
+
+Ressalvas:
+
+- O analisador para no **primeiro** motivo de recusa. Um proc pode ter
+  vários bloqueios, e os números abaixo contam só o primeiro de cada.
+- Os parâmetros não têm tipo, então valem `string`. Isso infla o grupo
+  "números dinâmicos": com `n:int` na assinatura, parte dessas recusas
+  some. Outra parte é real, porque valores vindos de `lindex`, `dict get`
+  etc. também são strings.
+- Entram procs de "cola" (I/O, configuração, OO), que nunca seriam
+  candidatos a jit. A taxa geral é um piso, não uma meta.
+
+Pacotes (79 carregados): json, json::write, base32, base64, uuencode,
+yencode, ascii85, csv, md5, md4, sha1, sha256, crc32, cksum, sum, crc16,
+uuid, uri, textutil (e subpacotes), struct::list, struct::set, math (e 10
+subpacotes), soundex, rc4, blowfish, des, aes, ncgi, html, yaml, inifile,
+cmdline, bibtex, htmlparse, fileutil, string::token, ripemd160, ripemd128,
+otp, asn, md5crypt, tar, units, mime, nmea, png, jpeg, valtype::luhn,
+stringprep, unicode::data, javascript, map::slippy, pt::rde, lambda,
+term::ansi::code::ctrl, rcs.
+
+## Resultados
+
+| | procs | % |
+|---|---:|---:|
+| total | 3611 | |
+| compilam | 818 | 22,7% |
+| … sem nenhuma saída para o Tcl | 237 | 6,6% |
+| recusados | 2793 | 77,3% |
+| C gerado não compilou (bug do compilador) | **0** | |
+
+### Recusas por causa raiz (primeiro bloqueio)
+
+| causa | procs | % das recusas |
+|---|---:|---:|
+| variáveis que vivem no Tcl: `variable`, `global`, `upvar`, `namespace upvar`, arrays | 1236 | 44,3% |
+| números dinâmicos: string usada como número, comparação ambígua | 640 | 22,9% |
+| `args` | 407 | 14,6% |
+| `catch`/`try` | 189 | 6,8% |
+| comandos que escrevem variáveis: `binary scan`, `regexp`/`regsub`/`scan`/`gets` com variáveis | 139 | 5,0% |
+| variável possivelmente não definida | 78 | 2,8% |
+| `eval`, nomes de variável calculados, `namespace current` | 47 | 1,7% |
+| outros (`lindex` com índice string, `switch` com escapes, `{*}`…) | 57 | 2,0% |
+
+Números dinâmicos por operador: `*` 81, `-` 48, `+` 43, `&` 26, menos
+unário 24, `abs()` 21, `<<` 19, `^` 15, `/` 10, `%` 7, `~` 6, `>>` 5.
+Comparações ambíguas: `<` 101, `==` 62, `>` 55, `<=` 46, `>=` 23, `!=`
+18. Os operadores só de inteiros são minoria (~80). O grosso é aritmética
+e comparação, onde o Tcl decide entre int e double em tempo de execução.
+
+No código-fonte do tcllib: `variable` 5416 ocorrências, `global` 356,
+`upvar #0` 442, `upvar` relativo (`1`, `2`, `$nivel`) 1144.
+
+### Código quente (cripto, checksums, codificação)
+
+É onde o jit mais rende, e é onde menos compila:
+
+| pacote | compilam | bloqueios típicos |
+|---|---:|---|
+| md5, md4 | 1/20, 1/19 | `variable` (tabelas), `upvar #0 $token state` (array de estado), `args` |
+| sha1, sha256 | 3/24, 3/35 | idem; `&`, `^`, `<<` sobre valores sem tipo |
+| crc32, cksum, sum, crc16 | 0/58 | `variable` com a tabela de CRC; `binary scan` |
+| aes, des, blowfish, rc4 | 7/82 | `upvar #0` de estado; bit ops sem tipo |
+| base32, ascii85, uuencode, yencode | 4/33 | `variable`, `binary scan` |
+| json, csv | 7/34 | `upvar` (parser recursivo), `regsub` com variável, `regexp` compilado |
+| math::bigfloat, math::numtheory | 11/91 | números dinâmicos |
+
+O padrão é sempre o mesmo. A rotina quente lê uma **tabela de namespace**
+(`variable tbl` e depois `lindex $tbl …`) e mantém **estado num array
+global** (`upvar #0 $token state`; `set state(A) …`). Além disso, faz
+aritmética de bits sobre valores que vêm de listas. Nenhum proc de hash
+ou CRC compila hoje.
+
+### Saídas mais comuns nos procs que compilam
+
+Procs do próprio pacote (chamadas entre módulos diferentes no
+levantamento), `join`, `split`, `lsort`, `::tcl::namespace::*`,
+`::tcl::file::*`, `string repeat`, `string map`/`trim` (fallback),
+`binary format`, `open`/`close`.
+
+## Ordem proposta
+
+1. **`args`** (14,6%). Barato: `args` vira um parâmetro `list` com o
+   resto dos argumentos.
+2. **Variáveis que vivem no Tcl** (44,3%, e é o que bloqueia todo o
+   código quente). `variable`, `global`, `upvar #0` e arrays acessados
+   pela API (`Tcl_ObjGetVar2`/`Tcl_ObjSetVar2`), por nome resolvido uma
+   vez. O `upvar` relativo também funciona quando o `jit::proc` é chamado
+   do Tcl, porque o quadro corrente é o de quem chamou. Chamado direto de
+   outro `jit::proc`, não funciona, já que quem chama não tem quadro. Esse
+   caso precisa virar erro de compilação ou forçar a chamada pelo Tcl.
+3. **Números dinâmicos** (22,9%). Um tipo `num` (int ou double decidido
+   em tempo de execução, com as regras do Tcl). Resolve também a
+   consequência descrita em design.md §16: trocar um `jit::proc` por
+   `proc` deixa de quebrar quem usa o resultado como número. Os
+   operadores só de inteiros (`& | ^ << >> % ~`) podem converter direto
+   com `Tcl_GetWideIntFromObj`, sem ambiguidade.
+4. **`catch`/`try`** (6,8%).
+5. **Comandos que escrevem variáveis** (5%). Rodar o comando num quadro
+   descartável e devolver os valores das variáveis como lista, que o C
+   atribui às variáveis locais.
+
+Com 1–3 resolvidos, um re-levantamento deve mostrar a maior parte das
+rotinas de hash e CRC compilando. Aí dá para medir o ganho real contra o
+Tcl interpretado e contra os aceleradores em C (critcl) do próprio
+tcllib.
