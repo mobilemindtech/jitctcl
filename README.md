@@ -29,10 +29,12 @@ chars e listas, `foreach`, `switch`, `string is`, `lappend`/`append`,
 saídas para qualquer comando Tcl, com invalidação quando um `jit::proc` é
 redefinido, renomeado ou apagado. Comandos que o Tcl compila em opcodes
 ainda sem C próprio (`string map/trim`, `dict get`, `lset`, `lreplace`…)
-rodam pelo comando Tcl equivalente. Ganho de 25–82× em
+rodam pelo comando Tcl equivalente. Variáveis de namespace, globais e de
+quem chamou (`variable`, `global`, `upvar`, arrays, `$::ns::x`) são
+acessadas pela API do Tcl. Ganho de 25–82× em
 código numérico; num tokenizador JSON em Tcl puro, 8,6× ao gerar a lista de
 tokens e 41× na varredura (a 4,5× de um validador re2c em C). Ver
-[docs/design.md §14–16](docs/design.md).
+[docs/design.md §14–17](docs/design.md).
 
 ```tcl
 jit::proc fib {n:int} {
@@ -59,6 +61,7 @@ Os testes procuram o jitc em `$JITC_PATH` ou em `../jitc/build09`.
     tclsh9.0 tests/compile.test     # fase 1, diferencial: compilado × interpretado
     tclsh9.0 tests/strings.test     # fase 2: strings, listas, tokenizador JSON
     tclsh9.0 tests/calls.test       # fase 3: saídas, fallback de opcodes, módulos, invalidação
+    tclsh9.0 tests/vars.test        # variable/global/upvar, arrays, nomes qualificados
     JT_LINT=1 tclsh9.0 tests/strings.test   # + compila o C gerado com gcc -Wall
     tclsh9.0 bench/numeric.tcl
     tclsh9.0 bench/json.tcl ?KB?

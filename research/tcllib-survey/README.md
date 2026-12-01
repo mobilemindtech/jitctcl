@@ -128,3 +128,27 @@ Com `args` suportado, os procs que compilam passaram de 818 para **879**
 `args`, só 61 compilaram. Os demais pararam no bloqueio seguinte,
 principalmente variáveis que vivem no Tcl, que subiram de 1236 para 1407
 (51,5% das recusas). Isso confirma a prioridade do próximo passo.
+
+## Re-levantamento após variáveis que vivem no Tcl
+
+`variable`, `global`, `upvar` (1, #0, sem nível), `namespace upvar`,
+arrays em variáveis ligadas, nomes qualificados literais, `namespace
+current/origin`:
+
+| | antes | depois |
+|---|---:|---:|
+| compilam | 879 (24,3%) | **1320 (36,6%)** |
+| … sem saída para o Tcl | — | 336 |
+| recusas por variáveis do Tcl | 1407 | 226 |
+| bugs de compilador | 0 | 0 |
+
+Recusas agora (primeiro bloqueio): números dinâmicos **1036 (45,2%)**,
+variável possivelmente não definida 224, variáveis 226 (arrays locais
+119, `uplevel` 46, `variable` como comando 35), comandos que escrevem
+variáveis 204 (`binary scan` à frente), `catch`/`try` 189, `eval` e nomes
+calculados 179.
+
+Nos pacotes quentes (hash, CRC, cifras), o bloqueio agora é quase sempre
+aritmética de bits sobre valores sem tipo (`lindex $tbl …` e `^`, `<<`,
+`&`), além de `binary scan`. O próximo passo são os **números
+dinâmicos**.

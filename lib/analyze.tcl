@@ -32,13 +32,6 @@ namespace eval ::jitc::tcl::analyze {
         beginCatch "catch/try"
         break "break outside a loop"
         continue "continue outside a loop"
-        loadStk "variable access by computed name"
-        storeStk "variable access by computed name"
-        loadArray "arrays"
-        storeArray "arrays"
-        upvar "upvar"
-        nsupvar "namespace upvar"
-        variable "variable"
         yield "yield"
         verifyDict "dict operations (planned)"
         dictDone "dict operations (planned)"
@@ -47,7 +40,6 @@ namespace eval ::jitc::tcl::analyze {
         dictAppend "dict append on a variable (planned)"
         dictLappend "dict lappend on a variable (planned)"
         dictFirst "dict for / dict map (planned)"
-        existScalar "info exists"
         lmap_collect "lmap (planned; use foreach and lappend)"
         expandStart "argument expansion {*} (planned)"
     }
@@ -85,6 +77,100 @@ proc ::jitc::tcl::analyze::Fallback {op a} {
         }
         default { return "" }
     }
+}
+
+# ---------------------------------------------------------------- linked variables
+#
+# variable/global/upvar/namespace upvar turn a local into a link to a Tcl
+# variable (localT "link"); every access then goes through Tcl's variable
+# API (runtime.h, jt_tv_*).  Arrays are supported on linked variables only.
+# Accesses to Tcl variables: op -> {kind nameOnStack key value}
+#   kind: get set incrImm incr append lappend lappendList exists unset
+#         arrexists arrmake
+# The *Stk forms carry the variable name on the stack (`$::ns::x`); a
+# jit::proc supports them when the name is a qualified literal.
+variable ::jitc::tcl::analyze::access {
+    loadScalar {get 0 0 0}     storeScalar {set 0 0 1}     incrScalarImm {incrImm 0 0 0}
+    incrScalar {incr 0 0 1}    appendScalar {append 0 0 1} lappendScalar {lappend 0 0 1}
+    lappendList {lappendList 0 0 1}
+    loadArray {get 0 1 0}      storeArray {set 0 1 1}      incrArrayImm {incrImm 0 1 0}
+    incrArray {incr 0 1 1}     appendArray {append 0 1 1}  lappendArray {lappend 0 1 1}
+    existScalar {exists 0 0 0} existArray {exists 0 1 0}
+    unsetScalar {unset 0 0 0}  unsetArray {unset 0 1 0}
+    arrayExistsImm {arrexists 0 0 0} arrayMakeImm {arrmake 0 0 0}
+    loadStk {get 1 0 0}        storeStk {set 1 0 1}        incrStkImm {incrImm 1 0 0}
+    incrStk {incr 1 0 1}       appendStk {append 1 0 1}    lappendStk {lappend 1 0 1}
+    loadArrayStk {get 1 1 0}   storeArrayStk {set 1 1 1}   incrArrayStkImm {incrImm 1 1 0}
+    incrArrayStk {incr 1 1 1}  appendArrayStk {append 1 1 1} lappendArrayStk {lappend 1 1 1}
+    existStk {exists 1 0 0}    existArrayStk {exists 1 1 0}
+    unsetStk {unset 1 0 0}     unsetArrayStk {unset 1 1 0}
+}
+# local variable index an instruction works on ("" if none)
+proc ::jitc::tcl::analyze::LinkVarOf {op a} {
+    variable access
+    if {![dict exists $access $op] || [lindex [dict get $access $op] 1]} { return "" }
+    if {$op in {unsetScalar unsetArray}} { return [lindex $a 1] }
+    return [lindex $a 0]
+}
+proc ::jitc::tcl::analyze::IsStkAccess {op} {
+    variable access
+    expr {[dict exists $access $op] && [lindex [dict get $access $op] 1]}
+}
+# stack effect of an access: number of operands, and the result kind
+# (value: the stored value itself; "" nothing)
+proc ::jitc::tcl::analyze::AccessShape {op} {
+    variable access
+    lassign [dict get $access $op] kind stk key val
+    set m [expr {$stk + $key + $val}]
+    set r [dict get {get obj set value incrImm int incr int append obj lappend obj lappendList obj
+                     exists int unset "" arrexists int arrmake ""} $kind]
+    list $m $r
+}
+# `array SUB name ...` (compiled as ::tcl::array::SUB name ...) works on a
+# variable by name.  On a linked local, call it with the link's name; on a
+# qualified literal name, as is.  Called directly (no throwaway frame), so
+# frame-relative links (upvar 1) resolve in the caller's frame.
+# Returns a builtin call entry, or "" (then the frame check refuses it).
+proc ::jitc::tcl::analyze::ArrayCmd {P localT cmd argv} {
+    if {![regexp {^(?:::)?tcl::array::(\w+)$} $cmd -> sub]} { return "" }
+    set nm [lindex $argv 0]
+    if {$nm eq "" || ![HasA $nm text]} { return "" }
+    set name [A $nm text]
+    set subst {}
+    if {[string first :: $name] >= 0} {
+        # qualified literal: absolute name, no substitution needed
+        set abs [NsVarName [dict get $P ns] $name]
+        if {$abs ne $name} { return "" }
+    } else {
+        set v [lsearch -exact [lmap x [dict get $P bc vars] {dict get $x name}] $name]
+        if {$v < 0 || [dict get $localT $v] ne "link"} { return "" }
+        dict set subst 0 $v
+    }
+    list builtin ::tcl::array::$sub obj [expr {[llength $argv] + 1}] $subst
+}
+
+# absolute name of a namespace variable named in proc namespace ns
+proc ::jitc::tcl::analyze::NsVarName {ns name} {
+    if {[string match ::* $name]} { return $name }
+    if {$ns eq "::"} { return ::$name }
+    # relative qualified names (a::b) are relative to the proc's namespace
+    # only (Tcl 9 does not fall back to the global namespace for variables)
+    return ${ns}::$name
+}
+# does a proc body use upvar into its caller's frame (level 1, or no level)?
+proc ::jitc::tcl::analyze::FrameRel {body} {
+    regexp {(?:^|[\s;\[\{])upvar\s+(?!#)} $body
+}
+# link local v at pc: {mode data} (see codegen::LinkC)
+proc ::jitc::tcl::analyze::Link {P pc localTVar changedVar assignedVar callsVar v how} {
+    upvar 1 $localTVar localT $changedVar changed $assignedVar assigned $callsVar calls
+    set old [dict get $localT $v]
+    if {$old ni {none link}} {
+        Err $P $pc "variable \"[VarName $P $v]\" is used as a local variable before being linked (variable/global/upvar)"
+    }
+    if {$old eq "none"} { dict set localT $v link; set changed 1 }
+    dict set assigned $v 1
+    dict set calls $pc [list link $v {*}$how]
 }
 
 # ---------------------------------------------------------------- values
@@ -149,6 +235,9 @@ proc ::jitc::tcl::analyze::join {P pc a b what} {
 # merge of variable kinds
 proc ::jitc::tcl::analyze::joinVar {P pc old new name} {
     if {$old eq $new || $new eq "none"} { return $old }
+    if {"link" in [list $old $new] && $old ne "none"} {
+        Err $P $pc "variable \"$name\" is linked to a Tcl variable (variable/global/upvar): only set, incr, append, lappend, unset, info exists and array elements work on it"
+    }
     if {$old eq "none"} { return $new }
     set pair [lsort [list $old $new]]
     if {$pair eq {char obj}} { return obj }
@@ -223,6 +312,9 @@ proc ::jitc::tcl::analyze::resolve {P pc name registry argv} {
     }
     foreach c $cands {
         if {[dict exists $registry $c]} {
+            if {[FrameRel [dict get $registry $c sig body]]} {
+                Err $P $pc "$c uses upvar into its caller's frame, and a jit::proc has no Tcl frame to give it (its variables live in C); call it from Tcl code, or pass and return values"
+            }
             if {[dict get $registry $c module] eq [dict get $P module]} { return [list call $c] }
             Strict $P $pc "call to jit::proc $c of another module"
             return [list xcall $c]
@@ -367,6 +459,7 @@ proc ::jitc::tcl::analyze::foreaches {bc} {
 #   fe       foreach descriptors (see foreaches)
 proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
     variable intOnly; variable arith; variable compare; variable friendly; variable classes
+    variable access
     set bc [dict get $P bc]
     set ops [::jitc::tcl::frontend::supported]
     set lits [dict get $bc lits]
@@ -409,11 +502,82 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             }
             Err $P $pc "bytecode operation \"$op\" is outside the supported subset"
         }
+        set top [lindex $stack end]
+        set lv [LinkVarOf $op $a]
+        if {$op in {variable upvar nsupvar}} {
+            set v [lindex $a 0]
+            set name $top
+            needStr $P $pc $name "$op name"
+            switch -- $op {
+                variable {
+                    if {![HasA $name text]} { Err $P $pc "variable with a computed name" }
+                    set how [list abs [NsVarName [dict get $P ns] [A $name text]]]
+                }
+                upvar {
+                    set lev [lindex $stack end-1]
+                    set lt [expr {[HasA $lev text] ? [A $lev text] : "?"}]
+                    if {$lt ni {1 #0}} {
+                        Err $P $pc "upvar level $lt: a jit::proc supports levels 1 and #0 only"
+                    }
+                    set how [expr {$lt eq "#0" ? "global" : "frame"}]
+                }
+                nsupvar {
+                    set nsv [lindex $stack end-1]
+                    if {[HasA $nsv text] && [HasA $name text]} {
+                        set how [list abs [NsVarName [NsVarName [dict get $P ns] [A $nsv text]] [A $name text]]]
+                    } else {
+                        set how ns
+                    }
+                }
+            }
+            Link $P $pc localT changed assigned calls $v $how
+            set stack [lrange $stack 0 end-1]
+            set op linked
+        } elseif {($lv ne "" && [dict get $localT $lv] eq "link") || [IsStkAccess $op]} {
+            variable access
+            lassign [dict get $access $op] kind stk key val
+            lassign [AccessShape $op] m rk
+            set ops_ [lrange $stack end-[expr {$m-1}] end]
+            if {$m == 0} { set ops_ {} }
+            if {$stk} {
+                set nm [lindex $ops_ 0]
+                if {![HasA $nm text] || [string first :: [A $nm text]] < 0} {
+                    Err $P $pc "variable access by computed name is not supported (jit::proc variables live in C); use a qualified literal name such as \$::ns::var"
+                }
+                dict set calls $pc [list qvar [NsVarName [dict get $P ns] [A $nm text]]]
+            } elseif {![dict exists $assigned $lv]} {
+                Err $P $pc "\"[VarName $P $lv]\" is used before variable/global/upvar links it"
+            }
+            set i 0
+            foreach w $ops_ {
+                set role [expr {$stk && $i == 0 ? "name" : ($key && $i == $stk ? "key" : "value")}]
+                if {$role eq "value" && $kind in {incr}} {
+                    if {[K $w] ni {int none obj}} { needInt $P $pc $w "incr amount" }
+                } else {
+                    needStr $P $pc $w "[expr {$role eq "key" ? "array element name" : "value"}]"
+                }
+                incr i
+            }
+            set value [lindex $stack end]
+            if {$m > 0} { set stack [lrange $stack 0 end-$m] }
+            switch -- $rk {
+                obj - int { lappend stack [V $rk] }
+                value { lappend stack $value }
+            }
+            set op linked
+        } elseif {[dict exists $access $op] && [lindex [dict get $access $op] 2] || $op in {arrayExistsImm arrayMakeImm}} {
+            Err $P $pc "local arrays are not supported (link the array with variable/global/upvar, or use a dict)"
+        } elseif {$op eq "existScalar"} {
+            Err $P $pc "info exists on a local variable is not supported (jit::proc variables are always set before use)"
+        } elseif {$op eq "unsetScalar"} {
+            Err $P $pc "unset of a local variable is not supported"
+        }
         set nx [expr {[dict exists $next $pc] ? [dict get $next $pc] : ""}]
         set succ [expr {$nx ne "" ? [list $nx] : {}}]
         set top [lindex $stack end]
         set extra {}        ;# {pc assigned} for a successor with extra assignments
         switch -- $op {
+            linked { }
             push {
                 lappend stack [classify [lindex $lits [lindex $a 0]]]
             }
@@ -554,6 +718,16 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 set stack [lreplace $stack end-1 end [V int]]
             }
             fallback { }
+            currentNamespace {
+                # a jit::proc always runs in its own namespace
+                lappend stack [V obj text [dict get $P ns]]
+            }
+            originCmd {
+                # namespace origin: resolved in the proc's namespace
+                needStr $P $pc $top "namespace origin"
+                dict set calls $pc [list escape ::tcl::namespace::origin]
+                set stack [lreplace $stack end end [V obj]]
+            }
             numericType {
                 needStr $P $pc $top "string is"
                 set stack [lreplace $stack end end [V int]]
@@ -647,15 +821,51 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 set words [lrange $stack end-[expr {$n-1}] end]
                 set stack [lrange $stack 0 end-$n]
                 set cmd [lindex $words 0]
-                if {[K $cmd] eq "obj" && [HasA $cmd text]} {
+                if {[K $cmd] eq "obj" && [HasA $cmd text] && [A $cmd text] in {upvar ::upvar}} {
+                    # upvar ?level? other my ...: Tcl compiles it only with a literal level
+                    set argv [lrange $words 1 end]
+                    set off 1
+                    set lt 1
+                    if {[llength $argv] % 2} {
+                        set lev [lindex $argv 0]
+                        set lt [expr {[HasA $lev text] ? [A $lev text] : "?"}]
+                        if {$lt ni {1 #0}} { Err $P $pc "upvar level $lt: a jit::proc supports levels 1 and #0 only" }
+                        set argv [lrange $argv 1 end]
+                        set off 2
+                    }
+                    if {![llength $argv]} { Err $P $pc "wrong # args: upvar" }
+                    set names [lmap x [dict get $P bc vars] {dict get $x name}]
+                    set pairs {}
+                    foreach {other my} $argv {
+                        needStr $P $pc $other "upvar name"
+                        if {![HasA $my text]} { Err $P $pc "upvar with a computed local name" }
+                        set v [lsearch -exact $names [A $my text]]
+                        if {$v >= 0} {
+                            Link $P $pc localT changed assigned calls $v [expr {$lt eq "#0" ? "global" : "frame"}]
+                            lappend pairs $off $v
+                        }
+                        incr off 2
+                    }
+                    dict set calls $pc [list upvarStk [expr {$lt eq "#0" ? "global" : "frame"}] $pairs]
+                    lappend stack [V obj text ""]
+                } elseif {[K $cmd] eq "obj" && [HasA $cmd text]
+                          && [set ares [ArrayCmd $P $localT [A $cmd text] [lrange $words 1 end]]] ne ""} {
+                    # array SUB name ...: on a linked or qualified variable
+                    foreach w [lrange $words 1 end] { needStr $P $pc $w "argument of [A $cmd text]" }
+                    dict set calls $pc $ares
+                    lappend stack [V obj]
+                } elseif {[K $cmd] eq "obj" && [HasA $cmd text]} {
                     set res [resolve $P $pc [A $cmd text] $registry [lrange $words 1 end]]
                 } else {
                     needStr $P $pc $cmd "command name"
                     Strict $P $pc "call of a computed command"
                     set res [list escape ""]
                 }
-                dict set calls $pc $res
+                set ck [lindex [dict getdef $calls $pc {}] 0]
+                if {$ck in {upvarStk builtin}} { set res $ck } \
+                else { dict set calls $pc $res }
                 switch -- [lindex $res 0] {
+                    upvarStk - builtin { }
                     mathfunc { lappend stack [mathfunc $P $pc [lindex $res 1] [lrange $words 1 end]] }
                     call { lappend stack [CallType $P $pc [lindex $res 1] [lrange $words 1 end] $registry $retTypes] }
                     xcall - escape {
@@ -794,11 +1004,6 @@ proc ::jitc::tcl::analyze::precheck {P} {
     foreach e [dict get $bc exceptions] {
         if {[dict get $e type] ne "loop"} {
             Err $P [list [dict get $e from] enclosing] "catch/try is not supported yet"
-        }
-    }
-    foreach v [dict get $bc vars] {
-        if {"scalar" ni [dict get $v flags]} {
-            Err $P -1 "variable \"[dict get $v name]\" is not a scalar (arrays are not supported)"
         }
     }
     foreach p [dict get $P sig params] {

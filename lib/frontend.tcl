@@ -22,6 +22,11 @@ namespace eval ::jitc::tcl::frontend {
         list listLength listIndex listIndexImm listRangeImm listIn listNotIn
         foreach_start foreach_step foreach_end
         numericType tryCvtToBoolean invokeReplace jtBoolOr
+        variable upvar nsupvar loadArray storeArray incrArrayImm incrArray appendArray
+        lappendArray existScalar existArray unsetScalar unsetArray arrayExistsImm arrayMakeImm
+        loadStk storeStk incrStkImm incrStk appendStk lappendStk loadArrayStk storeArrayStk
+        incrArrayStkImm incrArrayStk appendArrayStk lappendArrayStk existStk existArrayStk
+        unsetStk unsetArrayStk currentNamespace originCmd
     }
 }
 

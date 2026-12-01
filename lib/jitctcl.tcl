@@ -233,7 +233,7 @@ proc ::jitc::tcl::Report {fq} {
     set calls {}
     dict for {pc res} [dict get $info calls] {
         lassign $res kind name
-        if {$kind eq "mathfunc"} continue
+        if {$kind ni {call xcall escape builtin}} continue   ;# math functions, variable links
         set line [lindex [frontend::where [dict get $P bc] $pc] 0]
         lappend calls [dict create line $line kind [dict get {call direct xcall module escape tcl builtin tcl} $kind] command $name]
     }

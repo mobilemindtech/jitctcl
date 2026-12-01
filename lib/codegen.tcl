@@ -255,6 +255,18 @@ proc ::jitc::tcl::codegen::RefreshFor {} {
     set hz {}
     return $c
 }
+# After anything that may run Tcl code (calls out, calls, linked variables:
+# traces), any object Tcl can see may have changed representation -- and the
+# objects of cached locals can be visible (parameters, values stored into or
+# loaded from Tcl variables).  Refresh every cache; cheap when the unicode
+# representation is still there.
+proc ::jitc::tcl::codegen::RefreshAll {} {
+    variable ucache; variable hz
+    set hz {}
+    set c ""
+    foreach v [dict keys $ucache] { append c "  JT_UREFRESH(v$v, v${v}u, v${v}n);\n" }
+    return $c
+}
 # operand pointer expression of a stack value ("" if it is not an object)
 proc ::jitc::tcl::codegen::OE {k v} {
     if {[K $v] eq "obj"} { return [E $k $v] }
@@ -330,12 +342,18 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
 
         # values that alias a variable about to change are materialized first
         set keep [expr {$n - [Pops $op $a $stack $fe $stepOf $pc $calls]}]
-        if {[dict exists $calls $pc] && [lindex [dict get $calls $pc] 0] eq "builtin"} { set op fallback }
+        if {$op ne "invokeStk" && [dict exists $calls $pc] && [lindex [dict get $calls $pc] 0] eq "builtin"} { set op fallback }
+        set lv [::jitc::tcl::analyze::LinkVarOf $op $a]
+        if {$op in {variable upvar nsupvar} || ($lv ne "" && [dict get $localT $lv] eq "link")
+                || [::jitc::tcl::analyze::IsStkAccess $op]} {
+            set linkOp $op; set op linked
+        }
         append body [Materialize [lrange $stack 0 $keep-1] [lrange $out 0 $keep-1]]
 
         set fall 1          ;# instruction falls through to the next one
         set c ""
         switch -- $op {
+            linked { append c [LinkC $linkOp $a $pc $stack $P $calls] }
             push {
                 set l [lindex $lits_ [lindex $a 0]]
                 set cv [::jitc::tcl::analyze::classify $l]
@@ -716,8 +734,12 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                     mathfunc { append c [Mathfunc [lindex $res 1] $argv $base] }
                     call { append c [Call [lindex $res 1] $argv $base $infos $procs] }
                     xcall - escape { append c [Escape $res $base [list $base [lindex $stack $base]] $argv [dict get $P ns]] }
+                    upvarStk { append c [UpvarStk $res $base $stack] }
+                    builtin {
+                        append c [Escape $res $base "" $argv [dict get $P ns] [list $base [lindex $stack $base]]]
+                    }
                 }
-                append c [RefreshFor]
+                append c [expr {[lindex $res 0] eq "mathfunc" ? [RefreshFor] : [RefreshAll]}]
             }
             invokeReplace {
                 # {word0 .. wordN-1 cmd}: the first M words are replaced by cmd
@@ -731,7 +753,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 lappend extra $k1 $top
                 append c [Hz $pc [lmap av $argv {OE {*}$av}]]
                 append c [Escape [dict get $calls $pc] $base "" $argv [dict get $P ns] $extra]
-                append c [RefreshFor]
+                append c [RefreshAll]
             }
             fallback {
                 set res [dict get $calls $pc]
@@ -740,7 +762,12 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 for {set kk $base} {$kk < $n} {incr kk} { lappend argv [list $kk [lindex $stack $kk]] }
                 append c [Hz $pc [lmap av $argv {OE {*}$av}]]
                 append c [Escape $res $base "" $argv [dict get $P ns]]
-                append c [RefreshFor]
+                append c [RefreshAll]
+            }
+            currentNamespace { }
+            originCmd {
+                append c [Escape [dict get $calls $pc] $k1 "" [list [list $k1 $top]] [dict get $P ns]]
+                append c [RefreshAll]
             }
             numericType {
                 append c [Hz $pc [list [OE $k1 $top]]]
@@ -780,6 +807,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     set objvars {}
     dict for {v t} $localT {
         if {$t eq "none"} continue
+        if {$t eq "link"} { append cc "  Tcl_Obj *v$v = NULL;\n"; lappend objvars v$v; continue }
         if {$t eq "obj"} {
             append cc "  Tcl_Obj *v$v = NULL;\n"; lappend objvars v$v
             if {[dict exists $ucache $v]} { append cc "  const Tcl_UniChar *v${v}u = NULL; Tcl_Size v${v}n = 0;\n" }
@@ -814,12 +842,18 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
 
 # number of stack values consumed by an instruction (for materialization)
 proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
-    if {[dict exists $calls $pc] && [lindex [dict get $calls $pc] 0] eq "builtin"} {
+    if {[dict exists $::jitc::tcl::analyze::access $op] && $op ni {loadScalar storeScalar incrScalarImm incrScalar appendScalar lappendScalar lappendList}} {
+        return [lindex [::jitc::tcl::analyze::AccessShape $op] 0]
+    }
+    if {$op ne "invokeStk" && [dict exists $calls $pc] && [lindex [dict get $calls $pc] 0] eq "builtin"} {
         return [lindex [dict get $calls $pc] 3]
     }
     switch -- $op {
-        tryCvtToBoolean { return 0 }
-        numericType - jtBoolOr { return 1 }
+        tryCvtToBoolean - existScalar - unsetScalar - arrayExistsImm - arrayMakeImm
+            - currentNamespace { return 0 }
+        numericType - jtBoolOr - variable - upvar - nsupvar - loadArray - incrArrayImm - originCmd
+            - existArray - unsetArray { return 1 }
+        storeArray - incrArray - appendArray - lappendArray { return 2 }
         invokeReplace { return [expr {[lindex $a 0] + 1}] }
         push - loadScalar - storeScalar - incrScalarImm - dup - over - nop - startCommand
             - tryCvtToNumeric - uplus - jump - foreach_start - foreach_step { return 0 }
@@ -1137,6 +1171,126 @@ proc ::jitc::tcl::codegen::Call {target argv base infos procs} {
     return $c
 }
 
+# ---------------------------------------------------------------- linked variables
+# v<i> holds the variable's name; see runtime.h (jt_tv_*) and analyze Link.
+
+# move the value at stack depth from to depth to
+proc ::jitc::tcl::codegen::Move {from to v} {
+    switch -- [K $v] {
+        obj { if {[owned $v]} { return " [slot $to obj] = [slot $from obj]; [slot $from obj] = NULL;" } }
+        int - double - char { return " [slot $to [K $v]] = [slot $from [K $v]];" }
+    }
+    return ""
+}
+# integer amount of incr: {pre cexpr}
+proc ::jitc::tcl::codegen::Amount {k v} {
+    if {[K $v] eq "obj"} {
+        return [list "Tcl_WideInt _amt; if (Tcl_GetWideIntFromObj(interp, [E $k $v], &_amt) != TCL_OK) goto [label E_out]; " _amt]
+    }
+    return [list "" [E $k $v]]
+}
+
+proc ::jitc::tcl::codegen::LinkC {op a pc stack P calls} {
+    set n [llength $stack]; set k1 [expr {$n-1}]; set k2 [expr {$n-2}]
+    set top [lindex $stack end]; set sec [lindex $stack end-1]
+    set E_out [label E_out]
+    if {$op in {variable upvar nsupvar}} {
+        lassign [dict get $calls $pc] - v mode data
+        switch -- $mode {
+            abs { return "  JT_OSET(v$v, [lit $data]);\n" }
+            global - frame {
+                lassign [Obj $k1 $top] pre o post
+                set e [expr {$mode eq "global" ? "jt_tv_abs($o)" : $o}]
+                return "  { ${pre}JT_OSET(v$v, $e);$post[Drops [list $k1 $top]] }\n"
+            }
+            ns {
+                lassign [Obj $k1 $top] pre o post
+                lassign [Obj $k2 $sec] pre2 o2 post2
+                return "  { $pre${pre2}JT_OSET(v$v, jt_tv_ns([cstr [dict get $P ns]], $o2, $o));$post$post2[Drops [list $k1 $top]] }\n"
+            }
+        }
+    }
+    lassign [dict get $::jitc::tcl::analyze::access $op] kind stk key val
+    lassign [::jitc::tcl::analyze::AccessShape $op] m rk
+    if {$stk} {
+        set qn [lindex [dict get $calls $pc] 1]
+        set N [lit $qn]
+        set L [cstr [::jitc::tcl::analyze::A [lindex $stack $n-$m] text]]
+    } else {
+        set v [::jitc::tcl::analyze::LinkVarOf $op $a]
+        set N v$v
+        set L [cstr [::jitc::tcl::analyze::VarName $P $v]]
+    }
+    # operand positions: [name] [key] [value]; the result goes to r
+    set r [expr {$n - $m}]
+    set p $r
+    if {$stk} { incr p }
+    set ko NULL; set pre ""; set post ""
+    if {$key} {
+        set pk $p; incr p
+        lassign [Obj $pk [lindex $stack $pk]] p1 ko p2
+        append pre $p1; append post $p2
+    }
+    set pv $p
+    set vv [lindex $stack $pv]
+    set dl {}
+    for {set k $r} {$k < $n} {incr k} {
+        if {$kind eq "set" && $k == $pv} continue
+        lappend dl $k [lindex $stack $k]
+    }
+    set imm [expr {$kind eq "incrImm" ? [clit int [lindex $a end]] : ""}]
+    set c "  \{ "
+    switch -- $kind {
+        get {
+            append c "${pre}Tcl_Obj *_r = jt_tv_get(interp, $N, $ko, $L);$post if (!_r) goto $E_out;[Drops $dl] [slot $r obj] = _r;"
+        }
+        set {
+            lassign [Obj $pv $vv] p1 o p2
+            append c "$pre${p1}if (!jt_tv_set(interp, $N, $ko, $o, 0, $L)) {$post$p2 goto $E_out; }$post$p2[Drops $dl][Move $pv $r $vv]"
+        }
+        incrImm - incr {
+            if {$kind eq "incr"} { lassign [Amount $pv $vv] p1 amt } else { set p1 ""; set amt $imm }
+            append c "$pre${p1}Tcl_WideInt _w; int _rc = jt_tv_incr(interp, $N, $ko, $amt, &_w, $L);$post if (_rc != TCL_OK) goto $E_out;[Drops $dl] [slot $r int] = _w;"
+        }
+        append - lappend - lappendList {
+            lassign [Obj $pv $vv] p1 o p2
+            set call [switch -- $kind {
+                append      { format {jt_tv_set(interp, %s, %s, %s, TCL_APPEND_VALUE, %s)} $N $ko $o $L }
+                lappend     { format {jt_tv_set(interp, %s, %s, %s, TCL_APPEND_VALUE | TCL_LIST_ELEMENT, %s)} $N $ko $o $L }
+                lappendList { format {jt_tv_lappendlist(interp, %s, %s, %s, %s)} $N $ko $o $L }
+            }]
+            append c "$pre${p1}Tcl_Obj *_r = $call;$post$p2 if (!_r) goto $E_out; Tcl_IncrRefCount(_r);[Drops $dl] [slot $r obj] = _r;"
+        }
+        exists {
+            append c "${pre}Tcl_WideInt _e = jt_tv_exists(interp, $N, $ko);$post[Drops $dl] [slot $r int] = _e;"
+        }
+        unset {
+            append c "${pre}int _rc = jt_tv_unset(interp, $N, $ko, [expr {[lindex $a 0] & 1}], $L);$post if (_rc != TCL_OK) goto $E_out;[Drops $dl]"
+        }
+        arrexists { append c "[slot $r int] = jt_tv_arrexists(interp, $N);" }
+        arrmake { append c "if (jt_tv_arrmake(interp, $N, $L) != TCL_OK) goto $E_out;" }
+    }
+    append c " \}\n"
+    append c [RefreshAll]
+    return $c
+}
+
+# upvar ?level? other my ... called as a command (no literal level)
+proc ::jitc::tcl::codegen::UpvarStk {res base stack} {
+    lassign $res - mode pairs
+    set c ""
+    foreach {off v} $pairs {
+        set k [expr {$base + $off}]
+        lassign [Obj $k [lindex $stack $k]] pre o post
+        set e [expr {$mode eq "global" ? "jt_tv_abs($o)" : $o}]
+        append c "  { ${pre}JT_OSET(v$v, $e);$post }\n"
+    }
+    set dl {}
+    for {set k $base} {$k < [llength $stack]} {incr k} { lappend dl $k [lindex $stack $k] }
+    append c "  [string trim [Drops $dl]]\n"
+    return $c
+}
+
 # Call out to Tcl.  kinds:
 #   escape   command named by a stack word (cmdkv = {k v}) or, from
 #            invokeReplace, by name (cmdkv = "")
@@ -1158,11 +1312,19 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}}} {
         append pre $p1; append post $p2
         lappend ov $cmd
     }
+    set subst [lindex $res 4]
+    set j 0
     foreach av $argv {
         lassign $av kk v
-        lassign [Obj $kk $v] p1 o p2
-        append pre $p1; append post $p2
-        lappend ov $o
+        if {[dict exists $subst $j]} {
+            # a linked local named as an argument: pass the link's name
+            lappend ov v[dict get $subst $j]
+        } else {
+            lassign [Obj $kk $v] p1 o p2
+            append pre $p1; append post $p2
+            lappend ov $o
+        }
+        incr j
     }
     set n [llength $ov]
     set set ""

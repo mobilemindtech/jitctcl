@@ -344,7 +344,7 @@ inline):
    `switch`, `foreach`, `lappend`/`append`, `error`. **Fatia vertical**:
    tokenizador JSON em Tcl puro, medido contra o interpretado e contra
    `jitclib::json_check` (re2c em C). `bytes` e `dict` ficaram para depois.
-3. **Módulos e chamadas** ✅ (§16): saídas para o Tcl, chamadas entre
+3. **Módulos e chamadas** ✅ (§16, §17 variáveis do Tcl): saídas para o Tcl, chamadas entre
    módulos, invalidação por trace, `-strict`, `jit::report`. Inline nível
    A e chamadas diretas em C entre módulos ficaram para depois.
 4. **Ferramentas**: `#line`/`-g`, `jit::dump`, `jit::report`, modo
@@ -675,3 +675,81 @@ no quadro: `dict set/incr/append/lappend`, `dict for/map`, `info exists`,
 - `yield` dentro do comando chamado falha ("cannot yield: C stack busy").
 - O aviso de compilação listando as saídas não foi implementado; o
   `jit::report` cumpre esse papel sob demanda.
+
+## 17. Variáveis que vivem no Tcl
+
+As variáveis de um `jit::proc` vivem em C. As de namespace, globais e as
+de quem chamou continuam no Tcl, e são acessadas pela API de variáveis.
+
+### Ligação
+
+`variable`, `global`, `upvar` e `namespace upvar` transformam um local
+numa **ligação** (`localT` `link`). A variável C guarda o **nome**:
+
+| forma | nome guardado | resolvido |
+|---|---|---|
+| `variable x`, `global x`, `namespace upvar ns x y` (literais) | absoluto, calculado na compilação (`::ns::x`) | em qualquer quadro |
+| `upvar #0 $tok state` | absoluto, calculado na execução (`::` + nome, se relativo) | em qualquer quadro |
+| `upvar 1 $name v`, `upvar $name v` | o nome dado | no **quadro corrente**, que é o de quem chamou, porque um `jit::proc` não empilha quadro |
+| `namespace upvar $ns …` (calculado) | `jt_tv_ns` na execução | em qualquer quadro |
+
+- `upvar` com nível 2 ou mais, `#N` com N > 0, ou nível calculado: erro
+  de compilação. Juntos são ~3% dos `upvar` do tcllib.
+- Um local não pode virar ligação depois de usado como local, nem o
+  contrário (por exemplo, ser variável de `foreach`).
+- Nomes qualificados literais no corpo (`$::ns::x`, `set ::g 1`,
+  `$::arr($k)`) usam o mesmo mecanismo: opcodes `*Stk` com o nome
+  literal. Nomes relativos qualificados (`a::b`) são relativos ao
+  namespace do proc; o Tcl 9 não cai no global. Nome calculado (`set $n
+  1`): erro.
+
+### Acessos
+
+Uma tabela única (`analyze::access`) descreve cada opcode de acesso:
+tipo (get, set, incr, append, lappend, exists, unset…), se o nome vem na
+pilha e se há elemento de array. Analisador e codegen derivam dela a forma
+da pilha. Em C:
+
+- `jt_tv_get`/`jt_tv_set` → `Tcl_ObjGetVar2`/`Tcl_ObjSetVar2` (traces
+  incluídos); `incr` lê, soma com checagem de overflow e grava;
+  `append`/`lappend` com `TCL_APPEND_VALUE`/`TCL_LIST_ELEMENT`;
+  `info exists`, `unset ?-nocomplain?`, `array set` (via `array
+  exists`/`array set name {}`).
+- **Arrays só em variáveis ligadas.** Arrays locais continuam recusados,
+  com sugestão de ligar ou usar dict.
+- `array get/names/size/…` (que o Tcl compila como chamada a
+  `::tcl::array::SUB nome`) sobre uma variável ligada é chamado direto,
+  sem o quadro descartável, com o nome da ligação no lugar do nome local.
+  Sobre um nome qualificado literal, também.
+- Mensagens de erro: o Tcl as escreve com o nome que recebeu, que é o
+  absoluto. `jt_tv_fixerr` troca esse nome pelo do local, no texto e no
+  `errorCode`. Quando o alvo não existe, o `errorCode` vira `{TCL READ
+  VARNAME}`, como no Tcl, em que a ligação já teria criado o alvo
+  indefinido.
+- `namespace current` vira a constante do namespace do proc, e
+  `namespace origin` é chamado no namespace do proc.
+
+### Chamadas e quadros
+
+- Um `jit::proc` cujo corpo usa `upvar` relativo (nível 1 ou sem nível)
+  **não pode ser chamado de outro `jit::proc`**, nem direto nem entre
+  módulos. Quem chama não tem quadro Tcl para oferecer. É erro de
+  compilação no chamador. Chamado do Tcl, funciona.
+- Variáveis ligadas são lidas a cada acesso: uma saída para o Tcl que
+  mude a variável é vista em seguida.
+
+### Cache de Unicode
+
+Objetos de locais podem ficar visíveis ao código Tcl: parâmetros, valores
+gravados em variáveis ligadas ou lidos delas. Por isso, depois de tudo que
+pode rodar código Tcl (saídas, chamadas, fallbacks, acessos a variáveis
+ligadas, que podem disparar traces), **todos** os caches são
+revalidados, não só os dos operandos. Isso custa uma checagem de tipo por
+variável em cache, porque a representação Unicode quase sempre continua lá.
+
+### Efeito no tcllib
+
+Procs que compilam: 879 → **1320** (36,6%), sem bugs de compilador. As
+recusas por variáveis caíram de 1407 para 226: arrays locais (119),
+`uplevel` (46) e `variable` chamado como comando (35). Ver
+`research/tcllib-survey/README.md`.

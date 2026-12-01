@@ -1,0 +1,169 @@
+# vars.test -- Tcl-resident variables: variable, global, upvar, namespace
+# upvar, arrays, qualified names; differential against Tcl
+source [file join [file dirname [file normalize [info script]]] common.tcl]
+
+# Run the same body as jit::proc (namespace ::vj) and as proc (::vp), each
+# with fresh state from setup; in the body and in the calls (scripts), %NS is
+# the namespace and %K is j or p.  Returns "" when both agree.
+proc both {setup arglist body calls} {
+    set out {}
+    foreach kind {j p} {
+        set ns ::v$kind
+        if {[namespace exists $ns]} { namespace delete $ns }
+        namespace eval $ns $setup
+        set b [string map [list %NS $ns %K $kind] $body]
+        if {$kind eq "j"} {
+            namespace eval $ns [list jit::proc f $arglist $b]
+        } else {
+            namespace eval $ns [list proc f [lmap a $arglist {regsub {:\w+} $a ""}] $b]
+        }
+        set r {}
+        foreach c $calls {
+            set rc [catch {uplevel #0 [string map [list %NS $ns %K $kind] $c]} res o]
+            lappend r [list $rc [string map [list $ns ::NS] $res] \
+                [expr {$rc ? [string map [list $ns ::NS] [dict get $o -errorcode]] : ""}]]
+        }
+        lappend out $r
+    }
+    lassign $out j p
+    if {$j eq $p} return
+    return "jit: $j\ntcl: $p"
+}
+
+test var-1.1 {variable: namespace scalars, incr, tables} {
+    both {variable count 0; variable tbl {10 20 30}} {i:int} {
+        variable count; variable tbl
+        incr count
+        return [list $count [lindex $tbl $i] $tbl]
+    } {{%NS::f 0} {%NS::f 2} {set %NS::count}}
+} {}
+test var-1.2 {variable with initial values; unset variable is a read error} {
+    both {} {} {
+        variable x 0 y
+        list $x [info exists y]
+    } {{%NS::f} {%NS::f}}
+} {}
+test var-1.3 {global, info exists, unset -nocomplain} {
+    both {} {} {
+        global g1%K g2%K
+        set g1%K [expr {[info exists g2%K] ? 1 : 0}]
+        unset -nocomplain g2%K
+        return $g1%K
+    } {{set ::g2%K 1; %NS::f} {%NS::f} {info exists ::g1%K}}
+} {}
+test var-1.4 {upvar #0 to an array of state (token)} {
+    both {} {tok k v} {
+        upvar #0 $tok state
+        set state($k) $v
+        incr state(n)
+        append state(s) $v
+        lappend state(l) $k
+        list $state($k) $state(n) $state(s) $state(l) [info exists state($k)] [info exists state(zz)] [info exists state]
+    } {{%NS::f %NS::tk a 1} {%NS::f %NS::tk b 2} {%NS::f tk%K c 3} {lsort -stride 2 [array get %NS::tk]} {lsort -stride 2 [array get ::tk%K]}}
+} {}
+test var-1.5 {upvar 1: the caller's variable, also when it does not exist} {
+    both {} {name} {
+        upvar 1 $name v
+        set v [list old $v]
+        return $v
+    } {{set ::gv5 5; %NS::f gv5} {set ::gv5} {%NS::f nosuch}}
+} {}
+test var-1.6 {upvar without a level, from a proc's frame} {
+    both {} {name} {
+        upvar $name v
+        lappend v x
+    } {{set ::gw {}; %NS::f gw; %NS::f gw} {proc ::caller%K {} { set loc 1; %NS::f loc; return $loc }; ::caller%K}}
+} {}
+test var-1.7 {namespace upvar} {
+    both {namespace eval sub { variable z 7 }} {} {
+        namespace upvar sub z zz
+        incr zz 3
+        return $zz
+    } {{%NS::f} {%NS::f}}
+} {}
+test var-1.8 {array set / element access / array names, size, get, exists} {
+    both {variable a} {} {
+        variable a
+        array set a {x 1 y 2}
+        set a(z) 3
+        list $a(x) $a(z) [info exists a(y)] [lsort [array names a]] [array size a] [array exists a] [lsort -stride 2 [array get a]]
+    } {{%NS::f}}
+} {}
+test var-1.9 {unset of a missing element is an error naming the local} {
+    both {variable arr; array set arr {k 1}} {} {
+        variable arr
+        unset arr(k)
+        unset arr(k)
+    } {{%NS::f}}
+} {}
+test var-1.10 {qualified names in the body} {
+    both {variable v 1; variable arr; array set arr {a 1}} {k} {
+        set x $%NS::v
+        set %NS::w [list $x $k]
+        incr %NS::cnt
+        append %NS::s $k
+        lappend %NS::l $k
+        set y $%NS::arr(a)
+        set %NS::arr($k) 2
+        incr %NS::arr(c)
+        list $x $y [info exists %NS::w] [info exists %NS::nope] [info exists %NS::arr($k)] $%NS::cnt $%NS::s $%NS::l [lsort -stride 2 [array get %NS::arr]]
+    } {{%NS::f z} {%NS::f y}}
+} {}
+test var-1.11 {array names on an upvar 1 array of the caller} {
+    both {} {name} {
+        upvar 1 $name arr
+        set arr(x) 1
+        lsort [array names arr]
+    } {{proc ::callr%K {} { array set loc {y 2}; %NS::f loc }; ::callr%K}}
+} {}
+test var-1.12 {reading a missing qualified variable} {
+    both {} {} { return $%NS::missing } {{%NS::f}}
+} {}
+
+test var-2.1 {unicode cache stays valid when Tcl code shimmers a shared value} -body {
+    namespace eval ::uc {
+        variable data "héllo wörld"
+        jit::proc scan {} {
+            variable data
+            set s $data
+            set r {}
+            for {set i 0} {$i < [string length $s]} {incr i} {
+                lappend r [string index $s $i]
+                if {$i == 3} { llength $::uc::data; lindex $::uc::data 0 }
+            }
+            return [join $r ""]
+        }
+    }
+    ::uc::scan
+} -result "héllo wörld"
+test var-2.2 {a proc that upvars into its caller cannot be called from a jit::proc} -body {
+    namespace eval ::fr {
+        jit::proc setv {name val} { upvar 1 $name v; set v $val }
+        jit::proc user {} { setv x 1; return 1 }
+    }
+    jit::compile ::fr
+} -returnCodes error -result {jit::proc ::fr::user: ::fr::setv uses upvar into its caller's frame, and a jit::proc has no Tcl frame to give it (its variables live in C); call it from Tcl code, or pass and return values
+    at line 1: setv x 1}
+test var-2.3 {... but works from Tcl} -body {
+    namespace eval ::fr { jit::proc user {} { return 1 } }
+    proc ::tfr {} { ::fr::setv y 42; return $y }
+    ::tfr
+} -result 42
+test var-2.4 {a local cannot become a link} {
+    compileError l2 {} { set x 1; variable x; return $x }
+} {{JITC TCL COMPILE} {jit::proc ::ce::l2::l2: variable "x" is used as a local variable before being linked (variable/global/upvar)
+    at line 1: variable x}}
+test var-2.5 {computed variable names are refused} {
+    compileError l3 {} { set n ::x; return [set $n] }
+} {{JITC TCL COMPILE} {jit::proc ::ce::l3::l3: variable access by computed name is not supported (jit::proc variables live in C); use a qualified literal name such as $::ns::var
+    at line 1: set $n}}
+test var-2.6 {upvar levels other than 1 and #0 are refused} {
+    compileError l4 {n} { upvar 2 $n v; return $v }
+} {{JITC TCL COMPILE} {jit::proc ::ce::l4::l4: upvar level 2: a jit::proc supports levels 1 and #0 only
+    at line 1: upvar 2 $n v}}
+
+test var-2.7 {namespace current and namespace origin} {
+    both {proc helper {} {}} {c} { list [namespace current] [namespace origin $c] } {{%NS::f helper} {%NS::f ::set}}
+} {}
+
+cleanupTests

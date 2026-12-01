@@ -432,3 +432,169 @@ static Tcl_WideInt jt_boolv(Tcl_Obj *o) {
     }
     return -1;
 }
+
+/* ======================================================================
+ * Tcl-resident variables: locals linked by variable/global/upvar/namespace
+ * upvar.  The C local holds the NAME: absolute ("::ns::x") for namespace
+ * and global variables, as given for `upvar 1`, which resolves in the
+ * current frame -- the caller's, since a jit::proc pushes no frame.  Every
+ * access goes through Tcl's variable API (traces and all).
+ * ====================================================================== */
+
+/* Tcl reports errors with the name it was given; make them name the local
+ * variable, as the interpreted proc would */
+static void jt_tv_fixerr(Tcl_Interp *interp, Tcl_Obj *name, const char *local) {
+    Tcl_Size nl, i, len;
+    const char *n = Tcl_GetStringFromObj(name, &nl);
+    const char *s, *p;
+    Tcl_Obj *opts, *key, *ec, **el;
+    if (strcmp(n, local) == 0) return;
+    s = Tcl_GetString(Tcl_GetObjResult(interp));
+    for (p = strchr(s, '"'); p; p = strchr(p + 1, '"')) {
+        if (strncmp(p + 1, n, (size_t)nl) == 0 && (p[1 + nl] == '"' || p[1 + nl] == '(')) break;
+    }
+    if (p) {
+        Tcl_Obj *m = Tcl_NewStringObj(s, (Tcl_Size)(p + 1 - s));
+        Tcl_AppendToObj(m, local, -1);
+        Tcl_AppendToObj(m, p + 1 + nl, -1);
+        Tcl_SetObjResult(interp, m);
+    }
+    opts = Tcl_GetReturnOptions(interp, TCL_ERROR);
+    Tcl_IncrRefCount(opts);
+    key = Tcl_NewStringObj("-errorcode", -1);
+    Tcl_IncrRefCount(key);
+    if (Tcl_DictObjGet(NULL, opts, key, &ec) == TCL_OK && ec
+            && Tcl_ListObjGetElements(NULL, ec, &len, &el) == TCL_OK && len > 0
+            && strcmp(Tcl_GetString(el[len - 1]), n) == 0) {
+        Tcl_Obj *nec;
+        if (len == 4 && strcmp(Tcl_GetString(el[1]), "LOOKUP") == 0) {
+            /* the target does not exist; in Tcl, the link (variable, upvar)
+             * would have created it undefined: a read error */
+            nec = Tcl_NewListObj(0, NULL);
+            Tcl_ListObjAppendElement(NULL, nec, el[0]);
+            Tcl_ListObjAppendElement(NULL, nec, Tcl_NewStringObj("READ", -1));
+            Tcl_ListObjAppendElement(NULL, nec, el[2]);
+        } else {
+            nec = Tcl_NewListObj(len - 1, el);
+            Tcl_ListObjAppendElement(NULL, nec, Tcl_NewStringObj(local, -1));
+        }
+        Tcl_SetObjErrorCode(interp, nec);
+    }
+    (void)i;
+    Tcl_DecrRefCount(key);
+    Tcl_DecrRefCount(opts);
+}
+
+/* value of name / name(elem): a new reference, or NULL with an error */
+static Tcl_Obj *jt_tv_get(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem, const char *local) {
+    Tcl_Obj *r = Tcl_ObjGetVar2(interp, name, elem, TCL_LEAVE_ERR_MSG);
+    if (!r) { jt_tv_fixerr(interp, name, local); return NULL; }
+    Tcl_IncrRefCount(r);
+    return r;
+}
+
+/* set (flags: TCL_APPEND_VALUE, TCL_LIST_ELEMENT): the new value
+ * (borrowed), or NULL with an error */
+static Tcl_Obj *jt_tv_set(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem, Tcl_Obj *v, int flags, const char *local) {
+    Tcl_Obj *r = Tcl_ObjSetVar2(interp, name, elem, v, flags | TCL_LEAVE_ERR_MSG);
+    if (!r) jt_tv_fixerr(interp, name, local);
+    return r;
+}
+
+/* lappend name {*}list */
+static Tcl_Obj *jt_tv_lappendlist(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem, Tcl_Obj *list, const char *local) {
+    Tcl_Size n, i;
+    Tcl_Obj **e, *r;
+    if (Tcl_ListObjGetElements(interp, list, &n, &e) != TCL_OK) return NULL;
+    if (n == 0) {
+        r = Tcl_ObjGetVar2(interp, name, elem, 0);
+        return r ? r : jt_tv_set(interp, name, elem, Tcl_NewObj(), 0, local);
+    }
+    r = NULL;
+    for (i = 0; i < n; i++) {
+        r = jt_tv_set(interp, name, elem, e[i], TCL_APPEND_VALUE | TCL_LIST_ELEMENT, local);
+        if (!r) return NULL;
+    }
+    return r;
+}
+
+/* incr (creates the variable with 0, like incr) */
+static int jt_tv_incr(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem, Tcl_WideInt amt, Tcl_WideInt *out, const char *local) {
+    Tcl_Obj *o = Tcl_ObjGetVar2(interp, name, elem, 0);
+    Tcl_WideInt w = 0, r;
+    if (o && Tcl_GetWideIntFromObj(interp, o, &w) != TCL_OK) return TCL_ERROR;
+    r = (Tcl_WideInt)((Tcl_WideUInt)w + (Tcl_WideUInt)amt);
+    if (((w ^ r) & (amt ^ r)) < 0) return jt_err_overflow(interp);
+    if (!jt_tv_set(interp, name, elem, Tcl_NewWideIntObj(r), 0, local)) return TCL_ERROR;
+    *out = r;
+    return TCL_OK;
+}
+
+/* {::array SUB name ?arg?} in the current frame */
+static int jt_tv_array(Tcl_Interp *interp, const char *sub, Tcl_Obj *name, Tcl_Obj *arg) {
+    Tcl_Obj *ov[4];
+    int rc, i, n = arg ? 4 : 3;
+    ov[0] = Tcl_NewStringObj("::array", -1);
+    ov[1] = Tcl_NewStringObj(sub, -1);
+    ov[2] = name;
+    ov[3] = arg;
+    Tcl_IncrRefCount(ov[0]); Tcl_IncrRefCount(ov[1]);
+    rc = Tcl_EvalObjv(interp, n, ov, 0);
+    Tcl_DecrRefCount(ov[0]); Tcl_DecrRefCount(ov[1]);
+    (void)i;
+    return rc;
+}
+static Tcl_WideInt jt_tv_arrexists(Tcl_Interp *interp, Tcl_Obj *name) {
+    int b = 0;
+    if (jt_tv_array(interp, "exists", name, NULL) == TCL_OK)
+        Tcl_GetBooleanFromObj(NULL, Tcl_GetObjResult(interp), &b);
+    Tcl_ResetResult(interp);
+    return b;
+}
+/* array set name {}: makes name an array if it is not one */
+static int jt_tv_arrmake(Tcl_Interp *interp, Tcl_Obj *name, const char *local) {
+    Tcl_Obj *e = Tcl_NewObj();
+    int rc;
+    Tcl_IncrRefCount(e);
+    rc = jt_tv_array(interp, "set", name, e);
+    Tcl_DecrRefCount(e);
+    if (rc != TCL_OK) { jt_tv_fixerr(interp, name, local); return TCL_ERROR; }
+    Tcl_ResetResult(interp);
+    return TCL_OK;
+}
+
+/* info exists name / name(elem) */
+static Tcl_WideInt jt_tv_exists(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem) {
+    if (Tcl_ObjGetVar2(interp, name, elem, 0)) return 1;
+    return elem ? 0 : jt_tv_arrexists(interp, name);
+}
+
+/* unset ?-nocomplain? */
+static int jt_tv_unset(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem, int report, const char *local) {
+    if (Tcl_UnsetVar2(interp, Tcl_GetString(name), elem ? Tcl_GetString(elem) : NULL,
+                      report ? TCL_LEAVE_ERR_MSG : 0) == TCL_OK) return TCL_OK;
+    if (!report) { Tcl_ResetResult(interp); return TCL_OK; }
+    jt_tv_fixerr(interp, name, local);
+    return TCL_ERROR;
+}
+
+/* names for upvar #0 (relative to the global namespace) and namespace upvar */
+static Tcl_Obj *jt_tv_abs(Tcl_Obj *n) {
+    const char *s = Tcl_GetString(n);
+    if (s[0] == ':' && s[1] == ':') return n;
+    return Tcl_ObjPrintf("::%s", s);
+}
+static Tcl_Obj *jt_tv_ns(const char *procNs, Tcl_Obj *ns, Tcl_Obj *name) {
+    const char *n = Tcl_GetString(name), *s = Tcl_GetString(ns);
+    Tcl_Obj *r;
+    Tcl_Size len;
+    const char *rs;
+    if (n[0] == ':' && n[1] == ':') return name;
+    if (s[0] == ':' && s[1] == ':') r = Tcl_NewStringObj(s, -1);
+    else if (strcmp(procNs, "::") == 0) r = Tcl_ObjPrintf("::%s", s);
+    else r = Tcl_ObjPrintf("%s::%s", procNs, s);
+    rs = Tcl_GetStringFromObj(r, &len);
+    if (!(len >= 2 && rs[len - 1] == ':' && rs[len - 2] == ':')) Tcl_AppendToObj(r, "::", 2);
+    Tcl_AppendToObj(r, n, -1);
+    return r;
+}
