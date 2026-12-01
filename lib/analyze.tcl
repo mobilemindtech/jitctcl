@@ -746,9 +746,19 @@ proc ::jitc::tcl::analyze::CallType {P pc target argv registry retTypes} {
     set T [dict get $registry $target]
     set params [dict get $T sig params]
     set n [llength $argv]
-    set req [llength [lmap p $params {if {[dict get $p hasDefault]} continue; set p}]]
-    if {$n < $req || $n > [llength $params]} {
-        Err $P $pc "wrong # args in call to $target (expected [expr {$req == [llength $params] ? $req : "$req..[llength $params]"}], got $n)"
+    set variadic [dict get $T sig variadic]
+    set req [llength [lmap p $params {if {[dict get $p hasDefault] || [dict get $p name] eq "args"} continue; set p}]]
+    set max [expr {$variadic ? "inf" : [llength $params]}]
+    if {$n < $req || $n > $max} {
+        set exp [expr {$req == $max ? $req : "$req..[expr {$variadic ? "" : $max}]"}]
+        Err $P $pc "wrong # args in call to $target (expected $exp, got $n)"
+    }
+    if {$variadic} {
+        # the words for args are packed into a list: any value goes
+        set fixed [expr {[llength $params] - 1}]
+        foreach v [lrange $argv $fixed end] { needStr $P $pc $v "argument of $target" }
+        set argv [lrange $argv 0 $fixed-1]
+        set params [lrange $params 0 end-1]
     }
     foreach v $argv p $params {
         if {$v eq ""} break
@@ -791,7 +801,6 @@ proc ::jitc::tcl::analyze::precheck {P} {
             Err $P -1 "variable \"[dict get $v name]\" is not a scalar (arrays are not supported)"
         }
     }
-    if {[dict get $P sig variadic]} { Err $P -1 "\"args\" is not supported yet" }
     foreach p [dict get $P sig params] {
         set t [dict get $p type]
         if {$t eq "bytes"} { Err $P -1 "parameter type bytes is not supported yet" }

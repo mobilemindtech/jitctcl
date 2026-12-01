@@ -120,3 +120,11 @@ Com 1–3 resolvidos, um re-levantamento deve mostrar a maior parte das
 rotinas de hash e CRC compilando. Aí dá para medir o ganho real contra o
 Tcl interpretado e contra os aceleradores em C (critcl) do próprio
 tcllib.
+
+## Re-levantamento após `args`
+
+Com `args` suportado, os procs que compilam passaram de 818 para **879**
+(24,3%), sem nenhum bug de compilador. Dos 407 procs que paravam em
+`args`, só 61 compilaram. Os demais pararam no bloqueio seguinte,
+principalmente variáveis que vivem no Tcl, que subiram de 1236 para 1407
+(51,5% das recusas). Isso confirma a prioridade do próximo passo.

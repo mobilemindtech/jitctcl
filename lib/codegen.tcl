@@ -1059,7 +1059,34 @@ proc ::jitc::tcl::codegen::Call {target argv base infos procs} {
     if {$rk ne "void"} { lappend cargs &_r }
     set pre ""; set post ""
     set k 0
-    foreach p [dict get $TP sig params] {
+    set params [dict get $TP sig params]
+    if {[dict get $TP sig variadic]} {
+        # pack the words for args into a list
+        set fixed [expr {[llength $params] - 1}]
+        set rest [lrange $argv $fixed end]
+        set argv [lrange $argv 0 $fixed-1]
+        set params [lrange $params 0 end-1]
+        set m [llength $rest]
+        set vpre "Tcl_Obj *_va; "
+        if {$m} {
+            append vpre "{ Tcl_Obj *_ve\[$m\]; "
+            set j 0; set vfree ""
+            foreach av $rest {
+                lassign $av kk v
+                lassign [Obj $kk $v] p1 o p2
+                append vpre "${p1}_ve\[$j\] = $o; "
+                append vfree $p2
+                incr j
+            }
+            # the list holds its own references: boxed temporaries can go
+            append vpre "_va = Tcl_NewListObj($m, _ve);$vfree } "
+        } else {
+            append vpre "_va = Tcl_NewObj(); "
+        }
+        append vpre "Tcl_IncrRefCount(_va); "
+        set vargs $rest
+    }
+    foreach p $params {
         set pt [vk [dict get $p type]]
         if {$k < [llength $argv]} {
             lassign [lindex $argv $k] kk v
@@ -1079,6 +1106,12 @@ proc ::jitc::tcl::codegen::Call {target argv base infos procs} {
             lappend cargs [DefaultC $p]
         }
         incr k
+    }
+    if {[info exists vpre]} {
+        append pre $vpre
+        append post " Tcl_DecrRefCount(_va);"
+        lappend cargs _va
+        set argv [concat $argv $vargs]
     }
     set c "  { int _rc;"
     if {$rk ne "void"} {
@@ -1179,19 +1212,30 @@ proc ::jitc::tcl::codegen::entry {i P ret} {
     set rk [vk $ret]
     set params [dict get $P sig params]
     set np [llength $params]
+    set variadic [dict get $P sig variadic]
     set req 0; set usage {}
     foreach p $params {
-        if {[dict get $p hasDefault]} { lappend usage "?[dict get $p name]?" } else { incr req; lappend usage [dict get $p name] }
+        if {$variadic && [dict get $p name] eq "args"} { lappend usage "?arg ...?" } \
+        elseif {[dict get $p hasDefault]} { lappend usage "?[dict get $p name]?" } else { incr req; lappend usage [dict get $p name] }
     }
     set c "int JTC$i\(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]) {\n  (void)cd;\n"
     append c "  if (!jt_inited) jt_init();\n"
-    append c "  if (objc < [expr {$req+1}] || objc > [expr {$np+1}]) { Tcl_WrongNumArgs(interp, 1, objv, [cstr [::join $usage { }]]); return TCL_ERROR; }\n"
+    set tooMany [expr {$variadic ? "" : " || objc > [expr {$np+1}]"}]
+    append c "  if (objc < [expr {$req+1}]$tooMany) { Tcl_WrongNumArgs(interp, 1, objv, [cstr [::join $usage { }]]); return TCL_ERROR; }\n"
     set k 0; set cargs [list interp]
     if {$rk ne "void"} { append c "  [ctype $rk] r[expr {$rk eq "obj" ? " = NULL" : ""}];\n"; lappend cargs &r }
     foreach p $params {
         set t [dict get $p type]
         set o "objv\[[expr {$k+1}]\]"
         append c "  [ctype [vk $t]] a$k;\n"
+        if {$variadic && $k == $np - 1} {
+            # args: the remaining words as a fresh list (the typed function
+            # takes its own reference)
+            append c "  a$k = Tcl_NewListObj(objc > [expr {$k+1}] ? objc - [expr {$k+1}] : 0, objv + [expr {$k+1}]);\n"
+            lappend cargs a$k
+            incr k
+            continue
+        }
         set conv [switch -- $t {
             int    { format {if (Tcl_GetWideIntFromObj(interp, %s, &a%d) != TCL_OK) return TCL_ERROR;} $o $k }
             double { format {if (Tcl_GetDoubleFromObj(interp, %s, &a%d) != TCL_OK) return TCL_ERROR;} $o $k }

@@ -216,4 +216,35 @@ test fb-1.10 {operations on variables still need C code} {
 jit::proc ::ce::fbv1::fbv1: lmap (planned; use foreach and lappend) is not supported yet
 jit::proc ::ce::fbv2::fbv2: info exists is not supported yet}
 
+# ---------------------------------------------------------------- args
+test args-1.1 {args collects the remaining words as a list} {
+    difftest va1 {a:int args} - { list $a [llength $args] $args } {{1} {1 x} {1 x y z} {1 {a b} ""}}
+} {}
+test args-1.2 {args after optional parameters} {
+    difftest va2 {a {b:int 5} args} - { list $a $b $args } {{q} {q 7} {q 7 8 9}}
+} {}
+test args-1.3 {args alone, iterated} {
+    difftest va3 {args} - { set s 0; foreach x $args { incr s [string length $x] }; return $s } {{} {a} {a bb ccc}}
+} {}
+test args-1.4 {wrong # args message like Tcl's} -body {
+    namespace eval ::dt::va4 { jit::proc va4 {a {b 1} args} { return $a } }
+    ::dt::va4::va4
+} -returnCodes error -result {wrong # args: should be "::dt::va4::va4 a ?b? ?arg ...?"}
+test args-1.5 {direct calls pack the extra words into a list} -body {
+    namespace eval ::dt::va5 {
+        jit::proc sum {args} int { set s 0; foreach x $args { set s [expr {$s + int($x)}] }; return $s }
+        jit::proc echo {args} { return $args }
+        jit::proc use {n:int d:double c:char} { list [sum] [sum $n] [sum 1 2 $n] [echo $d $c "a b"] }
+    }
+    list [::dt::va5::use 4 1.5 z] [lsort -unique [lmap c [dict get [jit::report ::dt::va5::use] calls] {dict get $c kind}]]
+} -result {{0 4 7 {1.5 z {a b}}} direct}
+test args-1.6 {too few words in a direct call to a variadic proc} -body {
+    namespace eval ::ce::va6 {
+        jit::proc f {a b args} { return $a }
+        jit::proc g {} { f 1 }
+    }
+    jit::compile ::ce::va6
+} -returnCodes error -result {jit::proc ::ce::va6::g: wrong # args in call to ::ce::va6::f (expected 2.., got 1)
+    at line 1: f 1}
+
 cleanupTests

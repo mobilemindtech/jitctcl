@@ -573,6 +573,12 @@ compilação:
   produz `invoked "break" outside of a loop`). Outros códigos não-OK viram
   erro `JITC TCL RETURNCODE`.
 - **Parâmetros sem tipo** são aceitos e valem `string`.
+- **`args`** (último parâmetro, sempre `list`): a porta Tcl monta a lista
+  com as palavras restantes (`Tcl_NewListObj` sobre `objv`), e a mensagem
+  de `wrong # args` sai igual à do Tcl (`?arg ...?`). Numa chamada direta
+  no mesmo módulo, as palavras extras viram uma lista montada no ponto de
+  chamada, e a chamada continua sendo C direto. Pela porta Tcl (`xcall`)
+  as palavras vão como estão.
 
 ### Comandos que precisam do quadro de quem chama
 
