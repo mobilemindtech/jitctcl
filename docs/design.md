@@ -351,6 +351,12 @@ inline):
    `-verify`.
 5. **Avançado**: `list`/`dict` com elementos tipados, inline nível B,
    promoção automática, `CallFrame` mínimo para saídas.
+6. **Documentação para usuários**: um livro no estilo mdBook, publicado
+   no GitHub Pages, com exemplos executáveis para cada recurso:
+   instalação, assinaturas e tipos, o que compila em C × o que sai para o
+   Tcl (com `jit::report`), módulos e invalidação (inclusive a
+   consequência de trocar um `jit::proc` por `proc`, §16), diferenças em
+   relação ao Tcl, mensagens de erro e como corrigi-las, e benchmarks.
 
 ## 13. Questões em aberto
 
@@ -534,7 +540,8 @@ prefixo `_jt_`.
   pela thread que o criou.
 - **Fora desta fase**: `dict`, `string map/trim/repeat`, `string is
   integer`, `lset`, `concat`, `join`/`split`, `string first` com índice
-  inicial, `bytes`. Chamadas a comandos Tcl comuns: fase 3 (§16).
+  inicial, `bytes`. Na fase 3 (§16) quase todos passaram a funcionar,
+  por saída ou por fallback de opcode, mas ainda sem C próprio.
 
 ## 16. Fase 3 — saídas para o Tcl e módulos
 
@@ -580,10 +587,48 @@ O Tcl 9 compila subcomandos de ensemble direto para a implementação
 (`info vars` chega como `::tcl::info::vars` sem o subcomando). A checagem
 reconstrói o par comando/subcomando antes de decidir.
 
-Comandos que o Tcl compila em bytecode (`format`, `concat`, `dict`,
-`string map`, `info exists`…) **não** são saídas: seguem o caminho de
-bytecode e, se o opcode não é suportado, dão o erro de subconjunto de
-sempre.
+### Fallback de opcodes
+
+O Tcl compila vários comandos em opcodes próprios em vez de `invokeStk`
+(`string map {a b} $s` vira `strmap`). Opcodes sem tradução para C que só
+calculam um valor a partir dos operandos (sem variáveis e sem desvio)
+viram uma chamada ao comando Tcl equivalente (tipo `builtin`, chamado
+direto, sem o `apply`):
+
+| opcode | comando |
+|---|---|
+| `strmap` | `string map [list A B] S` (helper `::jitc::tcl::rt::strmap`) |
+| `strtrim`, `strtrimLeft`, `strtrimRight` | `::tcl::string::trim…` |
+| `strreplace` | `::tcl::string::replace` |
+| `concatStk N` | `::concat` |
+| `listConcat` (`list {*}$l x`) | `::jitc::tcl::rt::listConcat` |
+| `lindexMulti N` | `::lindex` |
+| `lsetList`, `lsetFlat N` | `::jitc::tcl::rt::lset` (o resultado vai para a variável pelo `storeScalar` seguinte) |
+| `dictGet N`, `dictExists N` | `::tcl::dict::get`, `::tcl::dict::exists` (este devolve `int`) |
+| `lreplace4 N 1` / `lreplace4 N 2` | `::lreplace` / `::linsert` |
+| `clockRead N` | `::tcl::clock::clicks/milliseconds/microseconds/seconds` (`int`) |
+
+- `invokeReplace N M` (subcomando de ensemble com opções: `string first
+  $a $b 3`, `string equal -nocase`…) chama o comando de implementação
+  (`::tcl::string::first`) com as palavras depois das M primeiras. Passa
+  pela mesma resolução e checagem de quadro das saídas.
+- Em C, direto: `numericType` (`string is integer/double/wideinteger/
+  entier`, via `Tcl_GetNumberFromObj`, códigos iguais ao
+  `INST_NUM_TYPE`) e `tryCvtToBoolean` (`string is boolean`, réplica do
+  `ParseBoolean` do Tcl).
+- `string is true|false ?-strict?` gera `tryCvtToBoolean; jumpTrue T;
+  <ramo falso>; T: not…`. Pelo desvio a string chega a `T`, e pelo ramo
+  falso chega um int, ou seja, tipos diferentes no mesmo ponto. Um peephole
+  do front-end funde a sequência no opcode sintético `jtBoolOr MODO`: o
+  valor booleano da string ou, se não for booleana, `eq ""`/`ne ""`/0/1.
+- Operandos que podem mudar de representação interna (*shimmering*)
+  passam pelo mesmo mecanismo `Hz`/`RefreshFor` das chamadas. Assim o
+  cache de Unicode das variáveis indexadas continua válido.
+- `-strict` recusa esses opcodes, com o nome do comando que seria usado.
+
+Continuam recusados, com mensagem, os opcodes que mexem em variáveis ou
+no quadro: `dict set/incr/append/lappend`, `dict for/map`, `info exists`,
+`lmap`, `{*}` em chamadas, `catch`/`try`, arrays, `upvar`/`variable`.
 
 ### `-strict` e `jit::report`
 

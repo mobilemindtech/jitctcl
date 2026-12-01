@@ -40,20 +40,50 @@ namespace eval ::jitc::tcl::analyze {
         nsupvar "namespace upvar"
         variable "variable"
         yield "yield"
-        dictGet "dict operations (planned)"
         verifyDict "dict operations (planned)"
         dictDone "dict operations (planned)"
-        dictSet "dict operations (planned)"
-        dictExists "dict operations (planned)"
-        numericType "string is integer/double (planned)"
-        strmap "string map (planned)"
-        strtrim "string trim (planned)"
-        strtrimLeft "string trim (planned)"
-        strtrimRight "string trim (planned)"
-        lsetList "lset (planned)"
-        lsetFlat "lset (planned)"
-        concatStk "concat (planned)"
-        invokeReplace "string first/last with a start index (planned)"
+        dictSet "dict set on a variable (planned; use dict replace and set the result)"
+        dictIncrImm "dict incr on a variable (planned)"
+        dictAppend "dict append on a variable (planned)"
+        dictLappend "dict lappend on a variable (planned)"
+        dictFirst "dict for / dict map (planned)"
+        existScalar "info exists"
+        lmap_collect "lmap (planned; use foreach and lappend)"
+        expandStart "argument expansion {*} (planned)"
+    }
+}
+
+# Opcodes with no C translation yet that only compute a value from their
+# operands (no variables, no control flow) run the equivalent Tcl command.
+# Returns {npop command resultKind}, or "" when there is no fallback.
+proc ::jitc::tcl::analyze::Fallback {op a} {
+    set rt ::jitc::tcl::rt
+    switch -- $op {
+        strmap       { list 3 ${rt}::strmap obj }
+        strtrim      { list 2 ::tcl::string::trim obj }
+        strtrimLeft  { list 2 ::tcl::string::trimleft obj }
+        strtrimRight { list 2 ::tcl::string::trimright obj }
+        strreplace   { list 4 ::tcl::string::replace obj }
+        concatStk    { list [lindex $a 0] ::concat obj }
+        listConcat   { list 2 ${rt}::listConcat obj }
+        lindexMulti  { list [lindex $a 0] ::lindex obj }
+        lsetList     { list 3 ${rt}::lset obj }
+        lsetFlat     { list [lindex $a 0] ${rt}::lset obj }
+        dictGet      { list [expr {[lindex $a 0] + 1}] ::tcl::dict::get obj }
+        dictExists   { list [expr {[lindex $a 0] + 1}] ::tcl::dict::exists int }
+        lreplace {
+            switch -- [lindex $a 1] {
+                1 { list [lindex $a 0] ::lreplace obj }
+                2 { list [lindex $a 0] ::linsert obj }
+                default { return "" }
+            }
+        }
+        clockRead {
+            set u [lindex {clicks milliseconds microseconds seconds} [lindex $a 0]]
+            if {$u eq ""} { return "" }
+            list 0 ::tcl::clock::$u int
+        }
+        default { return "" }
     }
 }
 
@@ -363,7 +393,17 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
         set work [lassign $work pc]
         lassign [dict get $states $pc] stack assigned
         lassign [dict get $byPc $pc] op a
-        if {$op ni $ops} {
+        if {$op ni $ops && [set fb [Fallback $op $a]] ne ""} {
+            lassign $fb npop fcmd frt
+            Strict $P $pc "\"$op\" (no C translation yet, runs $fcmd)"
+            if {$npop > 0} {
+                foreach w [lrange $stack end-[expr {$npop-1}] end] { needStr $P $pc $w "argument of $fcmd" }
+                set stack [lrange $stack 0 end-$npop]
+            }
+            dict set calls $pc [list builtin $fcmd $frt $npop]
+            lappend stack [V $frt]
+            set op fallback
+        } elseif {$op ni $ops} {
             if {[dict exists $friendly $op]} {
                 Err $P $pc "[dict get $friendly $op] is not supported yet"
             }
@@ -512,6 +552,34 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 needStr $P $pc $top $op; needStr $P $pc [lindex $stack end-1] $op
                 MarkU ucache $top; MarkU ucache [lindex $stack end-1]
                 set stack [lreplace $stack end-1 end [V int]]
+            }
+            fallback { }
+            numericType {
+                needStr $P $pc $top "string is"
+                set stack [lreplace $stack end end [V int]]
+            }
+            jtBoolOr {
+                needStr $P $pc $top "string is true/false"
+                set stack [lreplace $stack end end [V int]]
+            }
+            tryCvtToBoolean {
+                needStr $P $pc $top "string is boolean"
+                lappend stack [V int]
+            }
+            invokeReplace {
+                # {word0 ... wordN-1 cmd}: run cmd with the words after the
+                # first M (Tcl's ensemble dispatch, e.g. ::tcl::string::first)
+                lassign $a nw nr
+                set cmd $top
+                set words [lrange $stack end-$nw end-1]
+                set stack [lrange $stack 0 end-[expr {$nw + 1}]]
+                if {[K $cmd] ne "obj" || ![HasA $cmd text]} { Err $P $pc "invokeReplace with a computed command" }
+                set argv [lrange $words $nr end]
+                set res [resolve $P $pc [A $cmd text] $registry $argv]
+                if {[lindex $res 0] ne "escape"} { Err $P $pc "unexpected ensemble target [A $cmd text]" }
+                foreach w $argv { needStr $P $pc $w "argument of [A $cmd text]" }
+                dict set calls $pc [list escape [A $cmd text] obj $nr]
+                lappend stack [V obj]
             }
             strmatch {
                 needStr $P $pc $top "string match"; needStr $P $pc [lindex $stack end-1] "string match"

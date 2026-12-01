@@ -21,6 +21,7 @@ namespace eval ::jitc::tcl::frontend {
         appendScalar lappendScalar lappendList
         list listLength listIndex listIndexImm listRangeImm listIn listNotIn
         foreach_start foreach_step foreach_end
+        numericType tryCvtToBoolean invokeReplace jtBoolOr
     }
 }
 
@@ -50,6 +51,7 @@ proc ::jitc::tcl::frontend::load {arglist body ns} {
         }
         lappend ins $pc $op $args
     }
+    set ins [BoolPeephole $ins [dict get $d literals]]
     set vars {}
     foreach v [dict get $d variables] {
         lassign $v flags name
@@ -82,4 +84,41 @@ proc ::jitc::tcl::frontend::where {bc pc {mode inner}} {
     lassign $best from to sfrom script
     set line [expr {[regexp -all \n [string range [dict get $bc body] 0 $sfrom-1]] + 1}]
     list $line [string trim $script]
+}
+
+# `string is true|false ?-strict? $s` compiles to
+#     tryCvtToBoolean; jumpTrue T; <false branch>; T: not ...
+# where the taken edge carries the string (a valid boolean) and the false
+# branch an int, which would meet at T with different kinds.  The sequence up
+# to T becomes one synthetic instruction
+#     jtBoolOr MODE   value -> its boolean value, or else (not a boolean):
+#                     eq: value eq ""   ne: value ne ""   0 / 1: constant
+proc ::jitc::tcl::frontend::BoolPeephole {ins lits} {
+    set n [llength $ins]
+    set out {}
+    for {set i 0} {$i < $n} {incr i 3} {
+        lassign [lrange $ins $i $i+2] pc op a
+        if {$op eq "tryCvtToBoolean" && [lindex $ins $i+4] eq "jumpTrue"} {
+            set T [lindex $ins $i+5 0]
+            # false branch: {push ""; streq|strneq} or {pop; push "0"|"1"}
+            set b [lrange $ins $i+6 $i+11]
+            lassign $b p1 o1 a1 p2 o2 a2
+            set p3 [lindex $ins $i+12]
+            set mode ""
+            if {$p3 == $T} {
+                if {$o1 eq "push" && [lindex $lits [lindex $a1 0]] eq "" && $o2 in {streq strneq}} {
+                    set mode [expr {$o2 eq "streq" ? "eq" : "ne"}]
+                } elseif {$o1 eq "pop" && $o2 eq "push" && [lindex $lits [lindex $a2 0]] in {0 1}} {
+                    set mode [lindex $lits [lindex $a2 0]]
+                }
+            }
+            if {$mode ne "" && [lindex $ins $i+13] eq "not"} {
+                lappend out $pc jtBoolOr [list $mode]
+                incr i 9        ;# skip jumpTrue and the two branch instructions
+                continue
+            }
+        }
+        lappend out $pc $op $a
+    }
+    return $out
 }

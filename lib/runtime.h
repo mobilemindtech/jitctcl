@@ -373,7 +373,8 @@ static int jt_return_opts(Tcl_Interp *interp, Tcl_Obj *msg, Tcl_Obj *opts) {
 /* ======================================================================
  * Phase 3: calls out to Tcl
  *
- * objv is {::apply {args {{*}$args} NS} cmd arg...}: the command resolves
+ * objv is {::apply {args {{*}$args} NS} cmd arg...} (or {cmd arg...} for the
+ * runtime helpers of opcodes without C code): the command resolves
  * as it would inside the jit::proc's namespace NS, and runs below a
  * throwaway proc frame, so `upvar 1` / `uplevel 1` in the callee land there
  * and never in the caller's frame (a jit::proc has no Tcl frame of its own;
@@ -390,8 +391,44 @@ static int jt_escape(Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[], T
     if (rc != TCL_ERROR) {
         Tcl_SetObjResult(interp, Tcl_ObjPrintf(
             "command \"%s\" returned code %d (break/continue/return) inside a jit::proc",
-            Tcl_GetString(objv[2]), rc));
+            Tcl_GetString(objc > 2 && strcmp(Tcl_GetString(objv[0]), "::apply") == 0 ? objv[2] : objv[0]), rc));
         Tcl_SetErrorCode(interp, "JITC", "TCL", "RETURNCODE", (char *)NULL);
     }
     return TCL_ERROR;
+}
+
+/* string is integer/double...: numeric type code of a value, 0 if it is not
+ * a number (Tcl's INST_NUM_TYPE; TCL_NUMBER_INT 2, BIG 3, DOUBLE 4, NAN 5) */
+static Tcl_WideInt jt_numtype(Tcl_Obj *o) {
+    void *p; int t;
+    if (Tcl_GetNumberFromObj(NULL, o, &p, &t) != TCL_OK) return 0;
+    return t;
+}
+
+/* Tcl's ParseBoolean on the string rep (0, 1, and unambiguous prefixes of
+ * yes/no/true/false/on/off, any case): the boolean value, -1 if none */
+static Tcl_WideInt jt_boolv(Tcl_Obj *o) {
+    Tcl_Size n, i;
+    char lc[6];
+    const char *s = Tcl_GetStringFromObj(o, &n);
+    if (n < 1 || n > 5) return -1;
+    if (s[0] == '0' || s[0] == '1') return n == 1 ? s[0] - '0' : -1;
+    for (i = 0; i < n; i++) {
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+        if (!strchr("aeflnorstuy", c) || c == 0) return -1;
+        lc[i] = c;
+    }
+    lc[n] = 0;
+    switch (lc[0]) {
+    case 'y': return strncmp(lc, "yes", (size_t)n) == 0 ? 1 : -1;
+    case 'n': return strncmp(lc, "no", (size_t)n) == 0 ? 0 : -1;
+    case 't': return strncmp(lc, "true", (size_t)n) == 0 ? 1 : -1;
+    case 'f': return strncmp(lc, "false", (size_t)n) == 0 ? 0 : -1;
+    case 'o':
+        if (n < 2) return -1;
+        if (strncmp(lc, "on", (size_t)n) == 0) return 1;
+        if (strncmp(lc, "off", (size_t)n) == 0) return 0;
+    }
+    return -1;
 }

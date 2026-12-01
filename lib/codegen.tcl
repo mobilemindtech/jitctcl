@@ -329,7 +329,8 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         set sec [lindex $stack end-1]; set k2 [expr {$n-2}]
 
         # values that alias a variable about to change are materialized first
-        set keep [expr {$n - [Pops $op $a $stack $fe $stepOf $pc]}]
+        set keep [expr {$n - [Pops $op $a $stack $fe $stepOf $pc $calls]}]
+        if {[dict exists $calls $pc] && [lindex [dict get $calls $pc] 0] eq "builtin"} { set op fallback }
         append body [Materialize [lrange $stack 0 $keep-1] [lrange $out 0 $keep-1]]
 
         set fall 1          ;# instruction falls through to the next one
@@ -714,9 +715,48 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 switch -- [lindex $res 0] {
                     mathfunc { append c [Mathfunc [lindex $res 1] $argv $base] }
                     call { append c [Call [lindex $res 1] $argv $base $infos $procs] }
-                    xcall - escape { append c [Escape $res $base [lindex $stack $base] $argv [dict get $P ns]] }
+                    xcall - escape { append c [Escape $res $base [list $base [lindex $stack $base]] $argv [dict get $P ns]] }
                 }
                 append c [RefreshFor]
+            }
+            invokeReplace {
+                # {word0 .. wordN-1 cmd}: the first M words are replaced by cmd
+                lassign $a nw nr
+                set base [expr {$n - 1 - $nw}]
+                set argv {}; set extra {}
+                for {set kk $base} {$kk < $n - 1} {incr kk} {
+                    if {$kk < $base + $nr} { lappend extra $kk [lindex $stack $kk] } \
+                    else { lappend argv [list $kk [lindex $stack $kk]] }
+                }
+                lappend extra $k1 $top
+                append c [Hz $pc [lmap av $argv {OE {*}$av}]]
+                append c [Escape [dict get $calls $pc] $base "" $argv [dict get $P ns] $extra]
+                append c [RefreshFor]
+            }
+            fallback {
+                set res [dict get $calls $pc]
+                set base [expr {$n - [lindex $res 3]}]
+                set argv {}
+                for {set kk $base} {$kk < $n} {incr kk} { lappend argv [list $kk [lindex $stack $kk]] }
+                append c [Hz $pc [lmap av $argv {OE {*}$av}]]
+                append c [Escape $res $base "" $argv [dict get $P ns]]
+                append c [RefreshFor]
+            }
+            numericType {
+                append c [Hz $pc [list [OE $k1 $top]]]
+                lassign [Obj $k1 $top] pre o post
+                append c "  { ${pre}Tcl_WideInt _t = jt_numtype($o);$post[Drops [list $k1 $top]] [slot $k1 int] = _t; }\n"
+                append c [RefreshFor]
+            }
+            tryCvtToBoolean {
+                lassign [Obj $k1 $top] pre o post
+                append c "  { ${pre}[slot $n int] = jt_boolv($o) >= 0;$post }\n"
+            }
+            jtBoolOr {
+                lassign [Obj $k1 $top] pre o post
+                set else [dict get {eq "_n == 0" ne "_n != 0" 0 0 1 1} [lindex $a 0]]
+                append c "  { ${pre}Tcl_Size _n; Tcl_WideInt _b = jt_boolv($o); (void)Tcl_GetStringFromObj($o, &_n);$post[Drops [list $k1 $top]]\n"
+                append c "    [slot $k1 int] = _b >= 0 ? _b : ($else); }\n"
             }
             default {
                 if {$op in {lt gt le ge eq neq} && ([K $top] in {char obj} || [K $sec] in {char obj})} {
@@ -773,8 +813,14 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
 }
 
 # number of stack values consumed by an instruction (for materialization)
-proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc} {
+proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
+    if {[dict exists $calls $pc] && [lindex [dict get $calls $pc] 0] eq "builtin"} {
+        return [lindex [dict get $calls $pc] 3]
+    }
     switch -- $op {
+        tryCvtToBoolean { return 0 }
+        numericType - jtBoolOr { return 1 }
+        invokeReplace { return [expr {[lindex $a 0] + 1}] }
         push - loadScalar - storeScalar - incrScalarImm - dup - over - nop - startCommand
             - tryCvtToNumeric - uplus - jump - foreach_start - foreach_step { return 0 }
         reverse { return [lindex $a 0] }
@@ -1058,36 +1104,50 @@ proc ::jitc::tcl::codegen::Call {target argv base infos procs} {
     return $c
 }
 
-# call out to Tcl (escape) or to a jit::proc of another module (xcall)
-proc ::jitc::tcl::codegen::Escape {res base cmdv argv ns} {
-    lassign $res kind name
-    set n [expr {[llength $argv] + 3}]
+# Call out to Tcl.  kinds:
+#   escape   command named by a stack word (cmdkv = {k v}) or, from
+#            invokeReplace, by name (cmdkv = "")
+#   xcall    jit::proc of another module, result converted to its type
+#   builtin  runtime helper / Tcl command for an opcode without C code
+# escape and xcall run through {::apply {args {{*}$args} NS}} (see runtime.h);
+# builtins are called directly.  extra: more stack positions to drop.
+proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}}} {
+    lassign $res kind name rt
     set pre ""; set post ""
-    if {$kind eq "xcall"} {
-        set cmd [lit $name]
-    } else {
-        lassign [Obj $base $cmdv] p1 cmd p2
-        append pre $p1; append post $p2
+    set ov {}
+    if {$kind ne "builtin"} {
+        lappend ov [lit ::apply] [lit [list args {{*}$args} $ns]]
     }
-    set set " _ov\[0\] = [lit ::apply]; _ov\[1\] = [lit [list args {{*}$args} $ns]]; _ov\[2\] = $cmd;"
-    set j 3
+    if {$cmdkv eq ""} {
+        lappend ov [lit $name]
+    } else {
+        lassign [Obj {*}$cmdkv] p1 cmd p2
+        append pre $p1; append post $p2
+        lappend ov $cmd
+    }
     foreach av $argv {
         lassign $av kk v
         lassign [Obj $kk $v] p1 o p2
         append pre $p1; append post $p2
-        append set " _ov\[$j\] = $o;"
-        incr j
+        lappend ov $o
     }
+    set n [llength $ov]
+    set set ""
+    set j 0
+    foreach o $ov { append set " _ov\[$j\] = $o;"; incr j }
     # boxing (pre) declares the temporaries the vector refers to
     set c "  { Tcl_Obj *_ov\[$n\]; Tcl_Obj *_r = NULL; int _rc;\n    $pre\n   $set\n"
     append c "    _rc = jt_escape(interp, $n, _ov, &_r);$post\n"
     append c "    if (_rc != TCL_OK) goto [label E_out];\n"
-    set dl [list $base $cmdv]
+    set dl $cmdkv
     foreach av $argv { lappend dl {*}$av }
+    lappend dl {*}$extra
     append c "   [Drops $dl]\n"
-    # result: an object, or converted to the callee's declared type
-    set rt obj
-    if {$kind eq "xcall"} { set rt [dict get $::jitc::tcl::registry $name sig ret] }
+    # result: an object, or converted to the declared type
+    switch -- $kind {
+        xcall { set rt [dict get $::jitc::tcl::registry $name sig ret] }
+        escape { set rt obj }
+    }
     switch -- $rt {
         int - bool {
             append c "    { Tcl_WideInt _w; _rc = Tcl_GetWideIntFromObj(interp, _r, &_w); Tcl_DecrRefCount(_r); if (_rc != TCL_OK) goto [label E_out]; [slot $base int] = _w; }\n"

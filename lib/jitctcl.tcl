@@ -92,6 +92,19 @@ proc ::jitc::tcl::Define {callerNs name arglist args} {
     return
 }
 
+# ---------------------------------------------------------------- runtime helpers
+#
+# Commands run by compiled code for bytecode operations that have no C
+# translation yet (see analyze::Fallback); operands arrive in stack order.
+namespace eval ::jitc::tcl::rt {}
+proc ::jitc::tcl::rt::strmap {from to s} { ::string map [::list $from $to] $s }
+proc ::jitc::tcl::rt::listConcat {a b} { ::list {*}$a {*}$b }
+# lsetList {indexList value list} / lsetFlat {index... value list}
+proc ::jitc::tcl::rt::lset {args} {
+    ::set l [::lindex $args end]
+    ::lset l {*}[::lrange $args 0 end-1]
+}
+
 # ---------------------------------------------------------------- commands
 #
 # Every command we install (stub or compiled) carries a command trace, so
@@ -222,7 +235,7 @@ proc ::jitc::tcl::Report {fq} {
         lassign $res kind name
         if {$kind eq "mathfunc"} continue
         set line [lindex [frontend::where [dict get $P bc] $pc] 0]
-        lappend calls [dict create line $line kind [dict get {call direct xcall module escape tcl} $kind] command $name]
+        lappend calls [dict create line $line kind [dict get {call direct xcall module escape tcl builtin tcl} $kind] command $name]
     }
     set calls [lsort -command {apply {{a b} {expr {[dict get $a line] - [dict get $b line]}}}} $calls]
     dict create module $m return [dict get $info ret] calls $calls \
