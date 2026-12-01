@@ -1,0 +1,80 @@
+package require tcltest
+namespace import ::tcltest::*
+source [file join [file dirname [file normalize [info script]]] .. lib signature.tcl]
+namespace import ::jitc::tcl::sig::parse
+
+proc sigsum {d} {
+    # compact form: {name:type[=default] ...} ret procArgs
+    list [lmap p [dict get $d params] {
+        set s "[dict get $p name]:[dict get $p type]"
+        if {[dict get $p hasDefault]} { append s =[dict get $p default] }
+        set s
+    }] [dict get $d ret] [dict get $d procArgs]
+}
+
+test sig-1.1 {inline hints} {
+    sigsum [parse f {s:string {n:int 0}} int {body}]
+} {{s:string n:int=0} int {s {n 0}}}
+
+test sig-1.2 {-types option, same result as 1.1} {
+    sigsum [parse f {s {n 0}} {body} -types {s string n int -> int}]
+} {{s:string n:int=0} int {s {n 0}}}
+
+test sig-1.3 {no hints at all: everything is obj} {
+    sigsum [parse f {a b} {body}]
+} {{a:obj b:obj} obj {a b}}
+
+test sig-1.4 {mixed: inline param hints, return type in -types} {
+    sigsum [parse f {a:int b} {body} -types {b double -> bool}]
+} {{a:int b:double} bool {a b}}
+
+test sig-1.5 {same type given in both forms is accepted} {
+    sigsum [parse f {a:int} int {body} -types {a int -> int}]
+} {a:int int a}
+
+test sig-1.6 {args is a list} {
+    set d [parse f {x:int args} {body}]
+    list [sigsum $d] [dict get $d variadic]
+} {{{x:int args:list} obj {x args}} 1}
+
+test sig-1.7 {options} {
+    dict get [parse f {} void {body} -inline -strict -module m] options
+} {inline always strict 1 module m}
+
+test sig-1.8 {body starting with an option-like word needs no rettype confusion} {
+    dict get [parse f {} {body} -noinline] options inline
+} never
+
+test sig-2.1 {conflicting param types} -body {
+    parse f {a:int} {body} -types {a double}
+} -returnCodes error -result {parameter "a" given two different types: "int" and "double"}
+
+test sig-2.2 {conflicting return types} -body {
+    parse f {} int {body} -types {-> double}
+} -returnCodes error -result {return type given twice with different types: "int" and "double"}
+
+test sig-2.3 {unknown type} -body {
+    parse f {a:integer} {body}
+} -returnCodes error -match glob -result {unknown type "integer" for parameter "a"*}
+
+test sig-2.4 {unknown parameter in -types} -body {
+    parse f {a} {body} -types {b int}
+} -returnCodes error -result {-types names unknown parameter(s): b}
+
+test sig-2.5 {bad default} -body {
+    parse f {{n:int abc}} {body}
+} -returnCodes error -result {default value "abc" of parameter "n" is not a valid int}
+
+test sig-2.6 {namespace-like name rejected} -body {
+    parse f {a::int} {body}
+} -returnCodes error -result {bad parameter name "a::int": use name:type}
+
+test sig-2.7 {void only as return type} -body {
+    parse f {a:void} {body}
+} -returnCodes error -match glob -result {unknown type "void"*}
+
+test sig-2.8 {args must be last} -body {
+    parse f {args b} {body}
+} -returnCodes error -result {"args" must be the last parameter}
+
+cleanupTests

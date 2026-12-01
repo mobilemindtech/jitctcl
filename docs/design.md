@@ -1,0 +1,430 @@
+# jitc-tcl — Design
+
+> Status: fase 1 implementada (2026-12-01); ver §14. Nome do pacote
+> provisório: `jitc::tcl`. Comando principal: `jit::proc`.
+
+## 1. Objetivo
+
+Permitir que **código Tcl puro**, escrito num subconjunto controlado da
+linguagem, seja traduzido para C e compilado em memória pelo
+[jitc](../../jitc) (libslimcc + MIR) em tempo de execução, para que
+caminhos quentes, como parsers, tokenizadores, laços numéricos e
+validadores, rodem perto da velocidade de C sem que o programador escreva C.
+
+O princípio central: **todo `jit::proc` é também uma `proc` Tcl válida**.
+Se o jitc não estiver disponível, ou se a compilação falhar num modo
+permissivo, o mesmo código roda interpretado e dá o mesmo resultado.
+
+### Não-objetivos
+
+- Não é um JIT transparente para qualquer Tcl. Só o código marcado com
+  `jit::proc` é compilado.
+- Não substitui o interpretador nem exige mudanças no core do Tcl.
+- Não suporta `upvar`/`uplevel` *para dentro* de um `jit::proc`, nem `yield`
+  de dentro de código compilado (ver §8).
+
+### Por que especializar tipos (resultado do estudo)
+
+O protótipo em `research/poc` (ver `docs/estudo.md`) mostrou que:
+
+| benchmark | interpretado | C "boxed" (só tira o dispatch) | C "unboxed" (tipos especializados) |
+|---|---|---|---|
+| laço numérico `f 1e6` | 1,0× | 0,5× | ~190× |
+| `fib 25` recursivo | 1,0× | 1,4× | ~165× |
+
+Eliminar só o loop de dispatch não ganha nada. O ganho vem de manter os
+valores fora de `Tcl_Obj` (inteiros, codepoints, ponteiros) e de fazer
+chamadas diretas entre funções. Por isso o design gira em torno de tipos.
+
+## 2. Sintaxe
+
+Duas sintaxes **equivalentes**, normalizadas para a mesma estrutura interna
+por `lib/signature.tcl`. O custo de suportar as duas é um único parser de
+~100 linhas, com testes em `tests/signature.test`.
+
+### 2.1 Dicas na assinatura
+
+```tcl
+jit::proc count_digits {s:string {from:int 0}} int {
+    set n 0
+    set len [string length $s]
+    for {set i $from} {$i < $len} {incr i} {
+        if {[string is digit [string index $s $i]]} { incr n }
+    }
+    return $n
+}
+```
+
+### 2.2 Opção `-types` (lista de argumentos 100% Tcl padrão)
+
+```tcl
+jit::proc count_digits {s {from 0}} {
+    ...
+} -types {s string from int -> int}
+```
+
+### 2.3 Regras
+
+- Forma geral: `jit::proc name arglist ?rettype? body ?options?`.
+- O `rettype` está presente se e somente se a palavra depois dele (o corpo)
+  não começa com `-`. Como as opções sempre começam com `-`, não há
+  ambiguidade.
+- Dica na assinatura: `nome:tipo`, com **um** dois-pontos. `::` é sintaxe de
+  namespace e é rejeitado. Valor padrão: `{n:int 0}`.
+- As formas podem ser **misturadas**. Um mesmo parâmetro, ou o retorno, só
+  pode receber tipos diferentes uma vez; se repetir o mesmo tipo, tudo bem.
+- Parâmetro sem tipo vira `obj`, e retorno sem tipo também.
+- `args` é sempre `list` e tem de ser o último parâmetro.
+- O valor padrão é verificado contra o tipo (`{n:int abc}` dá erro).
+- Para a `proc` interpretada de fallback, as dicas são removidas
+  (`procArgs`). Isso é necessário porque `s:string` é um nome de variável
+  Tcl válido e, sem a remoção, `$s` não existiria.
+
+### 2.4 Opções
+
+| opção | efeito |
+|---|---|
+| `-types spec` | tipos no formato `{p1 t1 p2 t2 ... ?-> ret?}` |
+| `-inline` | força o inline nos pontos de chamada (§7) |
+| `-noinline` | proíbe o inline |
+| `-strict` | qualquer saída para o Tcl (§6.2) vira erro de compilação |
+| `-module nome` | módulo de compilação (§5.1); o padrão é o namespace da proc |
+
+## 3. Sistema de tipos
+
+| tipo | representação em C | fronteira Tcl → C | fronteira C → Tcl |
+|---|---|---|---|
+| `int` | `int64_t` | `Tcl_GetWideIntFromObj` | `Tcl_NewWideIntObj` |
+| `double` | `double` | `Tcl_GetDoubleFromObj` | `Tcl_NewDoubleObj` |
+| `bool` | `int` (0/1) | `Tcl_GetBooleanFromObj` | `Tcl_NewBooleanObj` |
+| `char` | `int32_t` (codepoint) | string de 1 caractere | `Tcl_NewUnicodeObj` |
+| `string` | `{const Tcl_UniChar *p; Tcl_Size len; Tcl_Obj *o}` | `Tcl_GetUnicodeFromObj` (uma vez) | o `Tcl_Obj` original, ou um novo para substrings |
+| `bytes` | `{const unsigned char *p; Tcl_Size len; Tcl_Obj *o}` | `Tcl_GetBytesFromObj` | `Tcl_NewByteArrayObj` |
+| `list` | `Tcl_Obj*` (boxed; `Tcl_ListObjGetElements` em laços) | — | — |
+| `dict` | `Tcl_Obj*` (boxed) | — | — |
+| `obj` | `Tcl_Obj*` (sem especialização) | — | — |
+| `void` | (só retorno) | — | resultado vazio |
+
+- **Variáveis locais**: o tipo é **inferido** a partir de literais, operações
+  e tipos dos parâmetros (SSA + propagação, à moda de
+  `tclquadcode/quadcode/typecheck.tcl`). Se a inferência não chega a um
+  tipo único, a variável vira `obj`. Não há dica de tipo para locais na v1;
+  isso fica como questão em aberto (§12).
+- **Inteiros**: 64 bits. Em caso de overflow, **erro**
+  (`JITC TCL OVERFLOW`), sem promoção a bignum. Isso diverge
+  conscientemente do Tcl e fica documentado.
+- **Strings**: no Tcl 9, `string index` é O(1) sobre a representação
+  Unicode. Convertendo uma vez na entrada, `string index $s $i` vira
+  `s.p[i]` e `string length` vira `s.len`.
+- **Regra de ouro**: o laço quente tem que ficar inteiro dentro do código
+  compilado. Conversões nas fronteiras custam caro e devem ocorrer uma vez
+  por chamada, não por iteração.
+- **Guardas de entrada**: se um argumento não converte para o tipo
+  declarado, o comportamento padrão é **erro com a mensagem do Tcl**.
+  Como alternativa (opção futura `-fallback`), pode-se chamar a versão
+  interpretada.
+
+## 4. Subconjunto suportado (v1)
+
+**Dentro**
+
+- `set`, `incr`, `append` e `lappend` em variáveis locais escalares;
+- `expr` com operadores aritméticos, de comparação, lógicos e bit a bit, e
+  as funções matemáticas comuns;
+- `if`, `while`, `for`, `foreach` (sobre `list` e, via `jit::chars`, sobre
+  `string`), `switch` com padrões literais (`-exact`), `break`, `continue`,
+  `return`, `error`, `throw` e `try` simples;
+- `string index|range|length|first|last|equal|compare|is <classe>|map`
+  (com mapa constante), `string cat`;
+- `list`, `lindex`, `llength`, `lrange`, `lappend`, `lset` em locais;
+  `dict get|set|exists` (boxed);
+- chamadas a outros `jit::proc` (direta, §6.1) e a comandos Tcl quaisquer
+  (saída, §6.2).
+
+**Fora (erro de compilação com mensagem clara)**
+
+- `upvar`, `uplevel`, `global`, `variable`, `namespace upvar` — na v1, o
+  acesso a estado fora da proc se faz por parâmetros e retorno;
+- `eval`, `subst`, `uplevel`, `info level/frame/locals`, `trace`;
+- `yield`, `yieldto`, `coroutine`;
+- arrays Tcl (`a(x)`).
+
+## 5. Arquitetura e pipeline
+
+```
+jit::proc ──► signature::parse ──► cria proc interpretada (fallback, sempre)
+                     │
+                     ▼ (na 1ª chamada, ou em jit::compile)
+         getbytecode da proc de fallback
+                     │
+                     ▼
+      front-end: bytecode ──► IR (blocos básicos, SSA)
+                     │         camada isolada por versão do Tcl (9.0 / 9.1)
+                     ▼
+      verificação do subconjunto ── falha ──► erro (ou fallback interpretado)
+                     │
+                     ▼
+      inferência de tipos, inline nível B (futuro), constfold, DCE
+                     │
+                     ▼
+      geração de C por MÓDULO (uma cdef) + runtime (static inline)
+                     │
+                     ▼
+      jitc: compila (cache no valor da cdef), bind das portas Tcl
+```
+
+**Front-end via bytecode.** O compilador do Tcl já resolve `expr`, `if`,
+`for`, `foreach`, `switch`, `incr` e os subcomandos de `string` e `list` em
+opcodes. O que sobra como `invokeStk` é chamada a comando. O risco é que
+`getbytecode` é API "unsupported" e os opcodes mudam entre 8.6, 9.0 e 9.1.
+Por isso a tradução opcode → IR fica isolada (`lib/frontend/tcl90.tcl`,
+`tcl91.tcl`, …). Se ficar frágil demais, um parser de fonte próprio pode
+substituí-la sem mexer no resto.
+
+**Compilação preguiçosa.** `jit::proc` cria a proc interpretada na hora e
+registra um stub. A primeira chamada compila o **módulo inteiro** e troca o
+stub pela porta compilada. `jit::compile ?módulo?` força a compilação
+antecipada.
+
+### 5.1 Módulos
+
+- Um módulo é o conjunto de `jit::proc` que vira **uma cdef**. O padrão é o
+  namespace; `-module` muda isso.
+- Motivo: o MIR só faz inline dentro da mesma cdef, e chamadas entre cdefs
+  diferentes (`use`/`symbols`) nunca recebem inline (README do jitc).
+- Redefinir uma proc do módulo invalida o módulo, que é recompilado na
+  próxima chamada. O jitc guarda o compilado pelo valor da cdef, então
+  voltar a um conjunto já visto é barato.
+
+### 5.2 Duas portas por função
+
+Cada `jit::proc foo` gera:
+
+1. **Porta tipada (C)**: `static RT_ret foo__t(RT_ctx *ctx, int64_t a, RT_str s)`,
+   usada por outros `jit::proc` do módulo, sem `Tcl_Obj` e sem lookup.
+2. **Porta Tcl**: um `Tcl_ObjCmdProc` que confere `objc`, aplica padrões,
+   converte os argumentos conforme os tipos, chama a porta tipada e converte
+   o retorno. É o que o Tcl comum chama.
+
+Erros dentro da porta tipada propagam por código de retorno, com a mensagem
+e o `-errorcode` montados no `interp` via `ctx`.
+
+## 6. Interação com outras procs
+
+### 6.1 `jit::proc` → `jit::proc`: chamada direta
+
+- Dentro do mesmo módulo, é uma chamada C para a porta tipada.
+- De módulos diferentes, passa por `jitc` `use`/`symbols`, ainda direta,
+  mas sem inline.
+- **Vinculação na compilação e invalidação por evento**: o pacote coloca
+  `trace add command {rename delete}` em cada `jit::proc` e intercepta a
+  redefinição via `jit::proc`/`proc`. Qualquer mudança invalida os
+  módulos dependentes, que são recompilados na próxima chamada. Não há
+  guarda por chamada.
+- Diferença observável em relação ao Tcl: uma execução já em andamento
+  termina com a versão antiga.
+
+### 6.2 `jit::proc` → comando Tcl comum: saída
+
+- Via `Tcl_EvalObjv`. Os argumentos são encaixotados (`Tcl_Obj`) e o
+  resultado é convertido para o tipo esperado pelo contexto (ou fica `obj`).
+- É correto, mas custa uma chamada Tcl completa. Serve para coisas fora do
+  caminho quente.
+- `-strict` transforma saídas em erro de compilação, e o compilador emite
+  um aviso listando cada saída (com linha) mesmo sem `-strict`.
+- Limitações:
+  - o comando chamado **não enxerga** as variáveis do `jit::proc`, então
+    `upvar 1`/`uplevel 1` lá dentro apontam para o frame de quem chamou o
+    `jit::proc`. Isso fica documentado. Futuramente, um `CallFrame` mínimo
+    pode ser empilhado quando houver saídas;
+  - `yield` dentro do comando chamado falha com "cannot yield: C stack
+    busy".
+- Comandos internos mapeados (`string`, `list`, `dict`… do §4) **não** são
+  saídas, porque viram C direto.
+
+### 6.3 Tcl comum → `jit::proc`
+
+É um comando como outro qualquer, pela porta Tcl (§5.2).
+
+### 6.4 Futuro: promoção automática
+
+Quando um `jit::proc` chama uma `proc` comum cujo corpo cabe no subconjunto,
+o compilador pode compilá-la também, com tipos inferidos no ponto de
+chamada e a mesma invalidação. Isso fica atrás de uma opção (`-promote`),
+porque muda o comportamento de procs que não foram marcadas.
+
+## 7. Inline
+
+**Nível A (v1): delegar ao MIR.**
+
+- `-inline` emite a porta tipada como `static inline`. O MIR faz inline de
+  até ~200 instruções para funções `inline` e ~50 para as demais, dentro da
+  mesma cdef.
+- Sem dica, o compilador emite `static inline` para funções-folha pequenas.
+- `-noinline` emite `__attribute__((noinline))`, se o slimcc respeitar; se
+  não, uma função não-`inline` comum.
+
+**Nível B (futuro): inline no IR.**
+
+- Substituir o corpo da função chamada no ponto de chamada, antes de gerar
+  C. Permite especializar pelos tipos e constantes daquele ponto: constfold
+  através da fronteira, e uma versão por combinação de tipos para funções
+  sem dicas.
+- Referência: `tclquadcode/quadcode/inline.tcl`.
+
+**Regras**
+
+- Recursão (direta ou mútua) não recebe inline.
+- Inline cria dependência. Redefinir a função invalida quem a chama, pelo
+  mesmo mecanismo do §6.1.
+
+## 8. Erros, depuração e testes
+
+- **Mensagens de erro** iguais às do Tcl sempre que possível, com
+  `-errorcode` e `-errorinfo` contendo o nome da proc e a linha no fonte
+  Tcl.
+- **`#line`**: o C gerado traz `#line N "proc:nome"`. Com `jitc -g -O2`, o
+  gdb mostra a linha **Tcl**.
+- **`jit::dump c|ir|mir nome`** mostra cada estágio (o MIR vem via
+  `jitc::dump mir`).
+- **Teste diferencial**: o modo `jit::configure -verify 1` roda as duas
+  versões, compilada e interpretada, e compara resultado e erro. É o
+  principal mecanismo contra divergência semântica.
+- **Relatório de compilação**: `jit::report nome` lista os tipos inferidos,
+  as saídas para o Tcl e as decisões de inline.
+
+## 9. Runtime em C
+
+Um cabeçalho (`lib/runtime.h`) com helpers `static inline` (o MIR faz
+inline):
+
+- conversões de fronteira, `RT_str`/`RT_bytes`, `string index`/`range`,
+  classes de caractere (`string is digit/alpha/space/...` como tabelas);
+- aritmética com verificação de overflow (`__builtin_*_overflow`, se o
+  slimcc suportar; senão, verificações explícitas);
+- construção de erros no `interp` (`RT_error(ctx, code, fmt, ...)`);
+- **regras de geração validadas no MIR** (detalhes em `estudo.md`): nunca
+  `__builtin_*_overflow` (~70–100× mais lento no slimcc/MIR), sempre
+  variáveis escalares em vez de arrays, sempre `Tcl_WideInt`/`Tcl_WideUInt`;
+  análise de intervalos para eliminar verificações de overflow;
+- só API pública do Tcl (stubs). Os ganhos vêm de *não* chamar o Tcl no
+  laço quente, então não é preciso acesso ao `tclInt.h`.
+
+## 10. Empacotamento
+
+- Pacote separado `jitc::tcl`, escrito em Tcl, que depende de
+  `jitc >= 0.9`. **Não** é um fork do jitc: usa só a API pública dele
+  (`capply`, `bind`, `symbols`, `use`, `dump`).
+- Estrutura:
+  ```
+  jitc-tcl/
+    lib/        signature.tcl, frontend/, ir/, types/, codegen/, runtime.h, jitctcl.tcl
+    tests/      *.test (tcltest), incluindo testes diferenciais
+    bench/      comparações com interpretado, rl_json, jitclib::json_check
+    docs/       design.md, estudo.md
+    research/   poc/ (protótipo bytecode → C do estudo)
+  ```
+
+## 11. Riscos
+
+| risco | mitigação |
+|---|---|
+| divergência semântica em casos de borda (Unicode, formatação de double, overflow) | teste diferencial (§8), documentar as divergências deliberadas |
+| opcodes mudam entre versões do Tcl | front-end isolado por versão, testes por versão |
+| o usuário cai em saídas para o Tcl e não ganha nada | avisos de compilação, `-strict`, `jit::report` |
+| tempo de compilação (5–30 ms por cdef, medido) em procs pouco usadas | compilação preguiçosa e por módulo; o cache do jitc evita repetir |
+| jitc só suporta Linux x86_64/aarch64 | fallback interpretado automático em outras plataformas |
+
+## 12. Roadmap
+
+1. **Fundação** ✅ (§14): `signature.tcl`, front-end 9.0, verificador do
+   subconjunto, inferência de tipos para `int`/`bool`/`double`, codegen +
+   jitc, portas Tcl e tipadas, chamadas diretas dentro do módulo.
+2. **Strings**: `string`/`char`/`bytes`, `jit::chars`, `string is`,
+   `switch`. **Fatia vertical**: um tokenizador JSON em Tcl puro, medido
+   contra o interpretado, `rl_json` e `jitclib::json_check` (re2c em C).
+3. **Módulos e chamadas**: chamadas diretas, invalidação por trace,
+   inline nível A, saídas com avisos e `-strict`.
+4. **Ferramentas**: `#line`/`-g`, `jit::dump`, `jit::report`, modo
+   `-verify`.
+5. **Avançado**: `list`/`dict` com elementos tipados, inline nível B,
+   promoção automática, `CallFrame` mínimo para saídas.
+
+## 13. Questões em aberto
+
+- Dicas de tipo para **variáveis locais** (`jit::type i int`?) ou só
+  inferência?
+- Tipos parametrizados (`list<int>`, `dict<string,int>`) valem a
+  complexidade?
+- O padrão para falha de guarda de entrada deve ser erro ou fallback
+  interpretado?
+- Overflow de `int`: erro (proposta atual) ou fallback para a versão
+  interpretada com bignum?
+
+## 14. Fase 1 — o que foi implementado
+
+### Arquivos
+
+| arquivo | papel |
+|---|---|
+| `lib/jitctcl.tcl` | pacote: `jit::proc`, `jit::compile`, `jit::dump c\|types`, `jit::configure`; registro de módulos, stubs de compilação preguiçosa |
+| `lib/signature.tcl` | as duas sintaxes de dicas (§2) |
+| `lib/frontend.tcl` | `getbytecode lambda` (compila no namespace certo, sem procs auxiliares), normalização de opcodes, mapa pc → linha/comando |
+| `lib/analyze.tcl` | interpretação abstrata do bytecode: tipos das variáveis, da pilha e dos retornos; ponto fixo no módulo para inferir retornos de procs recursivas e mutuamente recursivas; verificação do subconjunto com mensagens com linha |
+| `lib/codegen.tcl` | C por módulo: porta tipada + `Tcl_ObjCmdProc`; slots da pilha como variáveis escalares por profundidade/tipo; peephole de `/` e `%` por potência de 2 |
+| `lib/runtime.h` | aritmética verificada em macros (sem ponteiros, sem `__builtin_*_overflow`), semântica de `/`, `%`, `**`, shifts e comparação exata int×double, mensagens de erro do Tcl |
+| `tests/compile.test` | 46 testes, a maioria **diferencial** (compilado × interpretado, comparando resultado, erro e `-errorcode`) |
+| `bench/numeric.tcl` | benchmark da fase |
+
+### Subconjunto da fase 1
+
+- Parâmetros `int`, `double` e `bool` (todos tipados), com valores padrão;
+  retorno `int`, `double`, `bool` ou `void`. **Sem tipo de retorno
+  declarado, ele é inferido**, inclusive em recursão.
+- Variáveis locais escalares com tipo inferido (um tipo por variável).
+- `set`, `incr` (inclusive criando a variável), `expr` com todos os
+  operadores aritméticos, bit a bit, de comparação e lógicos, `?:`, as
+  funções `double int entier wide round bool abs min max sqrt exp log log10
+  sin cos tan asin acos atan sinh cosh tanh floor ceil pow atan2 fmod hypot`.
+- `if`/`elseif`/`else`, `while`, `for`, `break`, `continue`, `return`.
+- Chamadas a `jit::proc` do mesmo módulo (C direto, com limite de
+  profundidade).
+
+### Resultados (`bench/numeric.tcl`, Ryzen 7 3700U, Tcl 9.0.2, jitc 0.9 -O2)
+
+| bench | interpretado | jit | ganho |
+|---|---|---|---|
+| sumsq 1e6 | 137 ms | 2,0 ms | 69× |
+| fib 25 | 82 ms | 1,35 ms | 60× |
+| collatz 1e5 | 2246 ms | 33 ms | 68× |
+| gcdsum 300 | 55 ms | 2,2 ms | 25× (divisão por variável: `idiv` em hardware) |
+| mandel 200² (double) | 1893 ms | 22 ms | 86× |
+
+Compilar o módulo com as 5 procs (análise em Tcl + codegen + MIR) leva
+~45 ms.
+
+### Decisões tomadas na implementação
+
+- **Parâmetro sem tipo é erro** na fase 1. O tipo `obj` chega com as
+  saídas para o Tcl (fase 3).
+- **Retorno sem tipo é inferido**, e não tratado como `obj`.
+- **Overflow de 64 bits é erro** `JITC TCL OVERFLOW`. Os testes
+  diferenciais aceitam exatamente essa divergência: o jit dá esse erro
+  quando o Tcl produziria um bignum.
+- **Parâmetros tipados são normalizados na entrada**: `x:double` chamado
+  com `3` vale `3.0`, e `return $x` devolve `3.0`. O Tcl devolveria `3`.
+- **Variável possivelmente não definida é erro de compilação**. O Tcl só
+  falharia em tempo de execução.
+- **Limite de recursão** entre `jit::proc`s: 10000. O padrão do Tcl é
+  1000, então o jit aceita mais.
+
+### Limitações conhecidas (para as próximas fases)
+
+- `rename`/`proc` por cima de um `jit::proc` ainda não invalidam os
+  dependentes. Só redefinir via `jit::proc` invalida (fase 3, traces).
+- Laços compilados não checam `interp cancel`/limits: um laço infinito não
+  pode ser interrompido. Planejado: checagem barata em back-edges (fase 4).
+- `errorInfo` não ganha os quadros "(procedure ... line N)" do código
+  compilado (fase 4).
+- O front-end só foi validado no Tcl 9.0; o 9.1 é recusado com mensagem
+  clara até ganhar sua tabela de opcodes.

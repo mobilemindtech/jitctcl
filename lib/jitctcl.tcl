@@ -1,0 +1,165 @@
+# jitctcl.tcl -- jitc::tcl: compile a typed subset of Tcl to native code via jitc
+#
+#   jit::proc name arglist ?rettype? body ?-types spec? ?-module m? ?-inline|-noinline? ?-strict?
+#   jit::compile ?module ...?
+#   jit::dump c|types procName
+#   jit::configure ?-option ?value? ...?
+#
+# See docs/design.md.
+
+namespace eval ::jitc::tcl {
+    variable dir [file dirname [file normalize [info script]]]
+    variable registry {}      ;# fq -> dict {sig ns module}
+    variable modules {}       ;# module -> dict {procs {fq ...} state stubs|compiled|interp csrc {} infos {} cdef {}}
+    variable config {-enable 1 -onfail error -opt -O2}
+    variable available [expr {![catch {package require jitc 0.9}]}]
+    variable seq 0
+}
+
+foreach f {signature frontend analyze codegen} {
+    source [file join $::jitc::tcl::dir $f.tcl]
+}
+
+namespace eval ::jit {
+    namespace export proc compile dump configure
+}
+
+proc ::jit::proc {name arglist args} {
+    ::jitc::tcl::Define [uplevel 1 {namespace current}] $name $arglist {*}$args
+}
+proc ::jit::compile {args} {
+    if {![llength $args]} { set args [dict keys $::jitc::tcl::modules] }
+    foreach m $args { ::jitc::tcl::CompileModule $m }
+}
+proc ::jit::dump {what name} {
+    set fq [::jitc::tcl::Qualify [uplevel 1 {namespace current}] $name]
+    ::jitc::tcl::Dump $what $fq
+}
+proc ::jit::configure {args} {
+    variable ::jitc::tcl::config
+    if {[llength $args] == 0} { return $config }
+    if {[llength $args] == 1} { return [dict get $config [lindex $args 0]] }
+    foreach {k v} $args {
+        if {![dict exists $config $k]} { return -code error "unknown option \"$k\": must be [join [dict keys $config] {, }]" }
+        dict set config $k $v
+    }
+}
+
+proc ::jitc::tcl::Qualify {ns name} {
+    if {[string match ::* $name]} { return $name }
+    if {$ns eq "::"} { return "::$name" }
+    return "${ns}::$name"
+}
+
+proc ::jitc::tcl::Define {callerNs name arglist args} {
+    variable registry; variable modules; variable config; variable available
+    set sig [sig::parse $name $arglist {*}$args]
+    set fq [Qualify $callerNs $name]
+    set ns [namespace qualifiers $fq]
+    if {$ns eq ""} { set ns "::" }
+    if {![namespace exists $ns]} { return -code error "can't create jit::proc \"$name\": unknown namespace" }
+
+    if {!$available || ![dict get $config -enable]} {
+        # degrade gracefully: plain Tcl proc with the hints stripped
+        uplevel #0 [list ::proc $fq [dict get $sig procArgs] [dict get $sig body]]
+        return
+    }
+    set module [dict get $sig options module]
+    if {$module eq ""} { set module $ns }
+
+    # redefinition moving a proc between modules
+    if {[dict exists $registry $fq]} {
+        set old [dict get $registry $fq module]
+        if {$old ne $module} {
+            dict set modules $old procs [lsearch -all -inline -not -exact [dict get $modules $old procs] $fq]
+            Invalidate $old
+        }
+    }
+    dict set registry $fq [dict create sig $sig ns $ns module $module]
+    if {![dict exists $modules $module]} {
+        dict set modules $module [dict create procs {} state stubs csrc {} infos {} cdef {}]
+    }
+    set mprocs [dict get $modules $module procs]
+    if {$fq ni $mprocs} { dict set modules $module procs [linsert $mprocs end $fq] }
+    Invalidate $module
+    return
+}
+
+# Put every proc of the module back to a stub that compiles on first call
+proc ::jitc::tcl::Invalidate {module} {
+    variable modules
+    dict set modules $module state stubs
+    dict set modules $module cdef {}
+    foreach fq [dict get $modules $module procs] {
+        ::proc $fq args "tailcall ::jitc::tcl::Trigger [list $fq] {*}\$args"
+    }
+}
+
+proc ::jitc::tcl::Trigger {fq args} {
+    variable registry
+    CompileModule [dict get $registry $fq module]
+    tailcall $fq {*}$args
+}
+
+proc ::jitc::tcl::CompileModule {module} {
+    variable registry; variable modules; variable config; variable dir; variable seq
+    if {![dict exists $modules $module]} { return -code error "unknown jit module \"$module\"" }
+    if {[dict get $modules $module state] eq "compiled"} return
+    set procs {}
+    set i 0
+    try {
+        foreach fq [dict get $modules $module procs] {
+            set R [dict get $registry $fq]
+            set sig [dict get $R sig]
+            set bc [frontend::load [dict get $sig procArgs] [dict get $sig body] [dict get $R ns]]
+            dict set procs $fq [dict create fq $fq sig $sig bc $bc ns [dict get $R ns] module $module idx $i]
+            incr i
+        }
+        set infos [analyze::module $procs $registry]
+        set csrc [codegen::module $procs $infos]
+        set f [open [file join $dir runtime.h]]; set rt [read $f]; close $f
+        # a unique marker keeps distinct compilations of the same module apart
+        set cdef [list options [dict get $config -opt] code "/* jitc::tcl module $module #[incr seq] */\n$rt\n$csrc"]
+        dict for {fq P} $procs {
+            jitc::bind $fq $cdef JTC[dict get $P idx]
+        }
+    } on error {msg opts} {
+        if {[dict get $config -onfail] eq "interp"} {
+            puts stderr "jitc::tcl: module $module not compiled, running interpreted:\n$msg"
+            foreach fq [dict get $modules $module procs] {
+                set sig [dict get $registry $fq sig]
+                ::proc $fq [dict get $sig procArgs] [dict get $sig body]
+            }
+            dict set modules $module state interp
+            return
+        }
+        return -options $opts $msg
+    }
+    dict set modules $module state compiled
+    dict set modules $module csrc $csrc
+    dict set modules $module infos $infos
+    dict set modules $module procs_ir $procs
+    dict set modules $module cdef $cdef
+}
+
+proc ::jitc::tcl::Dump {what fq} {
+    variable registry; variable modules
+    if {![dict exists $registry $fq]} { return -code error "\"$fq\" is not a jit::proc" }
+    set m [dict get $registry $fq module]
+    CompileModule $m
+    switch -- $what {
+        c { return [dict get $modules $m csrc] }
+        types {
+            set info [dict get $modules $m infos $fq]
+            set P [dict get $modules $m procs_ir $fq]
+            set vars {}
+            dict for {v t} [dict get $info localT] {
+                lappend vars [dict get [lindex [dict get $P bc vars] $v] name] $t
+            }
+            return [dict create return [dict get $info ret] variables $vars]
+        }
+        default { return -code error "bad dump type \"$what\": must be c or types" }
+    }
+}
+
+package provide jitc::tcl 0.1

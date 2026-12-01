@@ -1,0 +1,11 @@
+gcc -O2 build: 261 ms
+Tcl 9.0.2
+  f        interp      156102.80 us  x1.0    result=333332833333500000
+  f        boxed       286863.40 us  x0.5    result=333332833333500000
+  f        unboxed        825.08 us  x189.2  result=333332833333500000
+  fib      interp       92588.40 us  x1.0    result=75025
+  fib      boxed        67007.90 us  x1.4    result=75025
+  fib      unboxed        559.78 us  x165.4  result=75025
+  g        interp       82961.80 us  x1.0    result=200000
+  g        boxed       123176.70 us  x0.7    result=200000
+deopt (double arg): 285 == 285 ; overflow: 21333325333334000000 == 21333325333334000000

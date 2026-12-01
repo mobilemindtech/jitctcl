@@ -1,0 +1,8 @@
+# editor / OS
+*~
+*.swp
+.DS_Store
+# local builds and scratch output
+build/
+*.so
+*.o

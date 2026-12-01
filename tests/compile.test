@@ -1,0 +1,225 @@
+# compile.test -- phase 1: int/double/bool subset, differential against Tcl
+source [file join [file dirname [file normalize [info script]]] common.tcl]
+
+set ints {0 1 -1 2 -2 3 7 -7 13 100 -100 65535 -65536 4294967296 -4294967297 9223372036854775807 -9223372036854775808}
+set smallints {0 1 -1 2 -2 3 7 -7 13 100 -100 1000}
+proc pairs {xs ys} { set r {}; foreach x $xs { foreach y $ys { lappend r [list $x $y] } }; return $r }
+set dbls {0.0 1.0 -1.0 0.5 -2.5 3.75 1e10 -1e-10 1e308 -1e308}
+
+# ---------------------------------------------------------------- arithmetic
+test arith-1.1 {int add/sub/mul (no overflow)} {
+    difftest addsubmul {a:int b:int} - {expr {$a + $b - $a * $b}} [pairs $smallints $smallints]
+} {}
+test arith-1.3 {int division floors toward -inf, divide by zero} {
+    difftest div {a:int b:int} - {expr {$a / $b}} [pairs {0 1 -1 7 -7 13 -13 100 9223372036854775807} {1 -1 2 -2 3 -3 0 7}]
+} {}
+test arith-1.4 {int modulo} {
+    difftest mod {a:int b:int} - {expr {$a % $b}} [pairs {0 1 -1 7 -7 13 -13 100 -9223372036854775808} {1 -1 2 -2 3 -3 0 7}]
+} {}
+test arith-1.4b {division and modulo by literal powers of two (shift/mask path)} {
+    difftest p2 {a:int} - {expr {($a / 2) * 1000003 + ($a % 8) * 101 + ($a / 1) + ($a % 1) + $a / 1024 + $a % 4096}} \
+        {{0} {1} {-1} {7} {-7} {8} {-8} {1023} {-1025} {123456789} {-123456789} {9223372036854775807} {-9223372036854775808}}
+} {}
+test arith-1.5 {exponentiation int} {
+    difftest ipow {a:int b:int} - {expr {$a ** $b}} [pairs {0 1 -1 2 -2 3 -3 10 3037000499 3037000500} {0 1 2 3 -1 -2 10 62 2}]
+} {}
+test arith-1.6 {shifts} {
+    difftest shift {a:int b:int} - {expr {($a >> $b) + ($a << ($b & 7))}} [pairs {0 1 -1 5 -5 1000 -1000} {0 1 3 7 63 64 100 -1}]
+} {}
+test arith-1.7 {bit operators and unary} {
+    difftest bits {a:int b:int} - {expr {($a & $b) | ($a ^ ~$b) + -$a + !$b}} [pairs $smallints $smallints]
+} {}
+test arith-1.8 {double arithmetic incl. Inf and domain errors} {
+    difftest dbl {a:double b:double} - {expr {$a / $b + $a * $b - $a}} [pairs $dbls {0.0 1.0 -2.0 0.5 1e300}]
+} {}
+test arith-1.9 {mixed int/double promotes to double} {
+    difftest mixed {a:int b:double} - {expr {$a + $b * 2 - $a / $b}} [pairs $smallints {1.0 -2.5 0.5 0.0}]
+} {}
+test arith-1.10 {double exponentiation} {
+    difftest dpow {a:double b:double} - {expr {$a ** $b}} [pairs {0.0 1.0 2.0 -2.0 0.5 -8.0} {0.0 1.0 -1.0 0.5 2.0 -3.0}]
+} {}
+
+# ---------------------------------------------------------------- comparisons
+test cmp-1.1 {int comparisons} {
+    difftest icmp {a:int b:int} - {expr {($a < $b) + 2*($a <= $b) + 4*($a > $b) + 8*($a >= $b) + 16*($a == $b) + 32*($a != $b)}} [pairs $ints {0 -1 7 9223372036854775807}]
+} {}
+test cmp-1.2 {exact int/double comparison beyond 2**53} {
+    difftest idcmp {a:int b:double} - {expr {($a < $b) + 2*($a == $b) + 4*($a > $b)}} \
+        [pairs {9007199254740993 9007199254740992 -9007199254740993 0 1 -1 9223372036854775807} {9007199254740992.0 -9007199254740992.0 0.5 -0.5 0.0 9.3e18 -9.3e18 1e300}]
+} {}
+
+# ---------------------------------------------------------------- math functions
+test math-1.1 {conversions} {
+    difftest conv {x:double} - {expr {int($x) + round($x) + wide($x) + entier($x)}} {{0.0} {3.7} {-3.7} {2.5} {-2.5} {1e15} {-1e15} {1e19} {-1e30} {9.3e18} {-9.3e18} {1.8446744073709552e19}}
+} {}
+test math-1.2 {float functions} {
+    difftest flt {x:double} - {expr {sqrt(abs($x)) + floor($x) + ceil($x) + exp(-abs($x)) + sin($x) + atan2($x, 2.0) + hypot($x, 3.0) + pow(abs($x), 0.5)}} {{0.0} {1.0} {-1.0} {2.25} {-100.5}}
+} {}
+test math-1.3 {domain errors} {
+    difftest dom {x:double} - {expr {sqrt($x) + log($x)}} {{4.0} {0.0} {-1.0}}
+} {}
+test math-1.4 {min max abs on ints} {
+    difftest mm {a:int b:int} - {expr {min($a, $b, 3) * 1000 + max($a, $b) + abs($a)}} [pairs $smallints {0 5 -5}]
+} {}
+test math-1.5 {double()} {
+    difftest dblf {a:int} - {expr {double($a) / 4}} {{0} {1} {-7} {9007199254740993}}
+} {}
+
+# ---------------------------------------------------------------- control flow
+test flow-1.1 {if/elseif/else} {
+    difftest ifs {n:int} - {
+        if {$n < 0} { set r -1 } elseif {$n == 0} { set r 0 } elseif {$n < 10} { set r 1 } else { set r 2 }
+        return $r
+    } {{-5} {0} {5} {50}}
+} {}
+test flow-1.2 {while with break and continue} {
+    difftest wbc {n:int} - {
+        set i 0; set s 0
+        while {1} {
+            incr i
+            if {$i > $n} break
+            if {$i % 3 == 0} continue
+            incr s $i
+        }
+        return $s
+    } {{0} {1} {10} {1000}}
+} {}
+test flow-1.3 {nested for loops, early return} {
+    difftest nested {n:int} - {
+        for {set i 0} {$i < $n} {incr i} {
+            for {set j 0} {$j < $n} {incr j} {
+                if {$i * $j == 42} { return [expr {$i * 100 + $j}] }
+            }
+        }
+        return -1
+    } {{0} {5} {10} {50}}
+} {}
+test flow-1.4 {logical operators and ternary} {
+    difftest logic {a:int b:int} - {expr {($a > 0 && $b > 0) ? $a : (($a < 0 || !$b) ? -1 : $b)}} [pairs {-1 0 1 5} {-1 0 1 5}]
+} {}
+test flow-1.5 {incr creates the variable, incr by variable amount} {
+    difftest incrs {n:int} - { incr x; incr x $n; incr x -3; return $x } {{0} {5} {-100}}
+} {}
+test flow-1.6 {double loop accumulation} {
+    difftest dloop {n:int} - { set s 0.0; for {set i 1} {$i <= $n} {incr i} { set s [expr {$s + 1.0 / $i}] }; return $s } {{1} {10} {1000}}
+} {}
+
+# ---------------------------------------------------------------- params, defaults, bool
+test param-1.1 {defaults} {
+    difftest defs {a:int {b:int 10} {c:double 0.5}} - {expr {$a * $b + $c}} {{1} {1 2} {1 2 3.0} {-3 -3 -3.5}}
+} {}
+test param-1.2 {bool parameter accepts Tcl booleans} {
+    difftest bools {b:bool n:int} - {expr {$b ? $n : -$n}} {{1 5} {0 5} {yes 5} {false 5} {on 7}}
+} {}
+test param-1.3 {bad argument types raise the Tcl conversion error} -body {
+    namespace eval ::dt::pt { jit::proc pt {a:int} { expr {$a} } }
+    list [catch {::dt::pt::pt abc} m] $m [catch {::dt::pt::pt 1.5} m] $m
+} -result {1 {expected integer but got "abc"} 1 {expected integer but got "1.5"}}
+test param-1.4 {wrong # args} -body {
+    namespace eval ::dt::wa { jit::proc wa {a:int {b:int 1}} { expr {$a+$b} } }
+    list [catch {::dt::wa::wa} m] $m [catch {::dt::wa::wa 1 2 3} m] $m $::errorCode
+} -result {1 {wrong # args: should be "::dt::wa::wa a ?b?"} 1 {wrong # args: should be "::dt::wa::wa a ?b?"} {TCL WRONGARGS}}
+
+# ---------------------------------------------------------------- calls between jit::procs
+test call-1.1 {recursion with inferred return type} {
+    difftest fib {n:int} - { if {$n < 2} { return $n }; expr {[fib [expr {$n-1}]] + [fib [expr {$n-2}]]} } {{0} {1} {10} {20}}
+} {}
+test call-1.2 {mutual recursion, inferred return types} -body {
+    namespace eval ::dt::eo {
+        jit::proc even {n:int} { if {$n == 0} { return 1 }; odd [expr {$n - 1}] }
+        jit::proc odd {n:int} { if {$n == 0} { return 0 }; even [expr {$n - 1}] }
+    }
+    list [::dt::eo::even 10] [::dt::eo::odd 7] [::dt::eo::even 7] [jit::dump types ::dt::eo::odd]
+} -result {1 1 0 {return int variables {n int}}}
+test call-1.3 {int argument passed to double parameter, defaults filled in} -body {
+    namespace eval ::dt::cv {
+        jit::proc half {x:double {d:double 2.0}} { expr {$x / $d} }
+        jit::proc use {n:int} { expr {[half $n] + [half $n 4]} }
+    }
+    ::dt::cv::use 6
+} -result 4.5
+test call-1.4 {errors propagate from callee} -body {
+    namespace eval ::dt::ep {
+        jit::proc inner {a:int} { expr {10 / $a} }
+        jit::proc outer {a:int} { expr {[inner $a] + 1} }
+    }
+    list [::dt::ep::outer 5] [catch {::dt::ep::outer 0} m] $m $::errorCode
+} -result {3 1 {divide by zero} {ARITH DIVZERO {divide by zero}}}
+test call-1.5 {runaway recursion is an error, not a crash} -body {
+    namespace eval ::dt::rr { jit::proc down {n:int} { down [expr {$n + 1}] } -types {-> int} }
+    list [catch {::dt::rr::down 0} m] $m $::errorCode
+} -result {1 {too many nested evaluations (infinite loop?)} {TCL LIMIT STACK}}
+test call-1.6 {void return} -body {
+    namespace eval ::dt::vr { jit::proc nothing {a:int} void { set x [expr {$a * 2}] } }
+    list [::dt::vr::nothing 3] [catch {::dt::vr::nothing x}]
+} -result {{} 1}
+
+# ---------------------------------------------------------------- deliberate divergences (documented)
+test div-1.1 {integer overflow is an error instead of a bignum} -body {
+    namespace eval ::dt::ov { jit::proc ov {a:int} { expr {$a * $a} } }
+    list [::dt::ov::ov 3037000499] [catch {::dt::ov::ov 3037000500} m] $m $::errorCode
+} -result {9223372030926249001 1 {integer overflow in jit::proc (value does not fit in 64 bits)} {JITC TCL OVERFLOW}}
+test div-1.2 {typed parameters are normalised on entry} -body {
+    namespace eval ::dt::nm { jit::proc nm {x:double} { return $x } }
+    ::dt::nm::nm 3
+} -result 3.0
+
+# ---------------------------------------------------------------- compile errors
+test err-1.1 {mixing int and double in one variable} {
+    compileError mix {n:int} { set s 0; set s [expr {$s + 0.5}]; return $s }
+} {{JITC TCL COMPILE} {jit::proc ::ce::mix::mix: variable "s" mixes int and double (use a double literal such as 0.0 to make it double everywhere)
+    at line 1: set s [expr {$s + 0.5}]}}
+test err-1.2 {possibly unset variable} {
+    compileError unset {n:int} {
+        if {$n} { set x 1 }
+        return $x
+    }
+} {{JITC TCL COMPILE} {jit::proc ::ce::unset::unset: can't read "x": variable may be unset here (jit::proc variables must be set before use)
+    at line 3: return $x}}
+test err-1.3 {construct from a later phase} {
+    compileError fe {n:int} { set s 0; foreach x {1 2 3} { incr s $x }; return $s }
+} {{JITC TCL COMPILE} {jit::proc ::ce::fe::fe: foreach (planned for phase 2: lists/strings) is not supported yet
+    at line 1: foreach x {1 2 3} { incr s $x }}}
+test err-1.4 {call out to Tcl} {
+    compileError out {n:int} { puts $n; return $n }
+} {{JITC TCL COMPILE} {jit::proc ::ce::out::out: call to "puts", which is not a jit::proc; calls out to Tcl arrive in phase 3
+    at line 1: puts $n}}
+test err-1.5 {untyped parameter} {
+    compileError untyped {n} { return $n }
+} {{JITC TCL COMPILE} {jit::proc ::ce::untyped::untyped: parameter "n" needs a type: int, double or bool (got obj)}}
+test err-1.6 {string value} {
+    compileError str {n:int} { set s "abc"; return $n }
+} {{JITC TCL COMPILE} {jit::proc ::ce::str::str: assignment to "s": non-numeric value "abc" (phase 1 supports int, double and bool only)
+    at line 1: set s "abc"}}
+test err-1.7 {catch} {
+    compileError ctch {n:int} { catch { expr {1/$n} }; return $n }
+} {{JITC TCL COMPILE} {jit::proc ::ce::ctch::ctch: catch/try is not supported yet
+    at line 1: catch { expr {1/$n} }}}
+test err-1.8 {declared int but returns double} {
+    compileError rdbl {n:int} int { expr {$n / 2.0} }
+} {{JITC TCL COMPILE} {jit::proc ::ce::rdbl::rdbl: declared to return int but returns double}}
+
+# ---------------------------------------------------------------- lifecycle
+test life-1.1 {lazy compile and redefinition} -body {
+    namespace eval ::dt::lc { jit::proc v {} int { return 1 } }
+    set a [::dt::lc::v]
+    set s1 [dict get $::jitc::tcl::modules ::dt::lc state]
+    namespace eval ::dt::lc { jit::proc v {} int { return 2 } }
+    set s2 [dict get $::jitc::tcl::modules ::dt::lc state]
+    list $a $s1 $s2 [::dt::lc::v]
+} -result {1 compiled stubs 2}
+test life-1.2 {-onfail interp falls back to Tcl} -body {
+    jit::configure -onfail interp
+    namespace eval ::dt::of { jit::proc of {s} { string length $s } }
+    set r [::dt::of::of hello]
+    jit::configure -onfail error
+    list $r [dict get $::jitc::tcl::modules ::dt::of state]
+} -match glob -errorOutput "*not compiled, running interpreted*" -result {5 interp}
+test life-1.3 {-enable 0 defines plain procs} -body {
+    jit::configure -enable 0
+    namespace eval ::dt::en { jit::proc en {a:int {b:int 2}} { expr {$a * $b} } }
+    jit::configure -enable 1
+    list [::dt::en::en 21] [info args ::dt::en::en]
+} -result {42 {a b}}
+
+cleanupTests
