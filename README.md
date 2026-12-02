@@ -1,9 +1,8 @@
 # jitc-tcl
 
-Compila um subconjunto tipado de **Tcl puro** para código nativo em tempo de
-execução. O backend padrão é o `libjtmir` (em `native/`), sobre o
-[MIR](https://github.com/vnmakarov/mir); o [jitc](https://github.com/cyanogilvie/jitc)
-pode ser usado no lugar dele.
+Compile Tcl procedures to native code at run time. Write plain Tcl, declare
+the procedure with `jit::proc` instead of `proc`, and it runs as machine
+code, generated through C and [MIR](https://github.com/vnmakarov/mir).
 
 ```tcl
 package require jitc::tcl
@@ -20,57 +19,88 @@ jit::proc collatz {limit:int} {
     }
     return $arg
 }
+
+collatz 100000   ;# compiled on the first call, then ~60x faster than interpreted
 ```
 
-Todo `jit::proc` também é uma `proc` Tcl válida. Sem o jitc, ele roda
-interpretado.
+**Every `jit::proc` is also a valid `proc`.** Type hints (`limit:int`) are
+optional and are stripped when the code runs interpreted. Without a backend,
+or when compilation fails with `-onfail interp`, the same code runs in the
+interpreter and gives the same result.
 
-**Status**: fases 1, 2 e 3 implementadas. Inteiros, doubles e bool, strings,
-chars e listas, `foreach`, `switch`, `string is`, `lappend`/`append`,
-`error`, chamadas entre `jit::proc` (diretas em C no mesmo módulo) e
-saídas para qualquer comando Tcl, com invalidação quando um `jit::proc` é
-redefinido, renomeado ou apagado. Comandos que o Tcl compila em opcodes
-ainda sem C próprio (`string map/trim`, `dict get`, `lset`, `lreplace`…)
-rodam pelo comando Tcl equivalente. Variáveis de namespace, globais e de
-quem chamou (`variable`, `global`, `upvar`, arrays, `$::ns::x`) são
-acessadas pela API do Tcl. Strings usadas como números são convertidas com
-as regras e as mensagens do Tcl, e int ou double é decidido em tempo de
-execução quando não dá para saber antes. Ganho de 25–82× em
-código numérico; num tokenizador JSON em Tcl puro, 8,6× ao gerar a lista de
-tokens e 41× na varredura (a 4,5× de um validador re2c em C). Ver
-[docs/design.md §14–18](docs/design.md).
+📖 **Documentation**: [the jitc-tcl book](docs/book/src/SUMMARY.md) (mdBook,
+in `docs/book`), including
+[design, motivation, and rationale](docs/book/src/design.md).
+
+## Results
+
+AMD Ryzen 7 3700U, Tcl 9.0.2, `mir` backend, idle machine:
+
+| workload | speedup |
+|---|---:|
+| numeric kernels (`bench/numeric.tcl`: sum of squares, fib, collatz, gcd, mandelbrot) | **25–101x** |
+| JSON scanner in plain Tcl, 1 MB (`bench/json.tcl`) | **41x** (8.9x when building the token list) |
+| tcllib sha256 / blowfish / aes, **no annotations** (`bench/tcllib.tcl`) | **3.4x / 2.6x / 2.4x** |
+| tcllib rc4, statistics, ascii85, uuencode | 1.4–1.5x |
+| tcllib json, des, base32, soundex, csv (mostly calls to Tcl commands) | 0.8–1.1x |
+
+As a coverage test, 96% of tcllib's procedures (3467 of 3611) compile
+without type annotations, and none triggers a compiler error. See
+[Performance](docs/book/src/performance.md) for the full tables and what
+makes code fast.
+
+## What compiles
+
+The core language becomes native code: arithmetic and `expr`, control flow
+(`if`, `for`, `while`, `foreach`, `lmap`, `switch`, `try`, `catch`),
+strings, lists, dicts, local and namespace variables, arrays, `upvar`, and
+direct C calls between `jit::proc`s. Any other command is called through
+the Tcl interpreter, with the same semantics. A few constructs that need the
+procedure's own Tcl frame (`yield`, `tailcall`, `info frame`, ...) are
+refused with a clear message. The `jit::tcl` hatch runs such a fragment
+interpreted inside a compiled procedure.
+
+Integers are 64 bits: an operation that would need a bignum raises an error
+instead of giving a wrong value. Masked, modular arithmetic, as used by
+hashes and ciphers, is exempt.
 
 ```tcl
-jit::proc fib {n:int} {
-    if {$n < 2} { return $n }
-    expr {[fib [expr {$n-1}]] + [fib [expr {$n-2}]]}
-}
-fib 25                    ;# compila o módulo na 1ª chamada, depois roda nativo
-jit::dump types fib       ;# return int variables {n int}
-jit::dump c fib           ;# C gerado
-jit::report fib          ;# chamadas e saídas para o Tcl, com linha
-# jit::tcl ?nomes? script: um trecho interpretado dentro de um jit::proc
-jit::configure -onfail interp   ;# se não compilar, roda interpretado (com aviso)
+jit::dump types fib        ;# inferred types
+jit::dump c fib            ;# generated C
+jit::report fib            ;# where compiled code calls back into Tcl
+jit::configure -onfail interp
 ```
 
-Para compilar o backend: `cd native && make` (baixa o MIR no commit fixado e
-gera `lib/libjtmir.so`; precisa de um compilador C e do `tclConfig.sh` do
-Tcl 9). Sem nenhum backend, `jit::proc` vira `proc`.
+## Building
 
-- Design: [docs/design.md](docs/design.md)
-- Estudo e protótipo: [docs/estudo.md](docs/estudo.md), `research/poc/`
+Requires Tcl 9.0, a C compiler, and git. Only x86_64 Linux is tested so far.
 
-## Testes e benchmark
+```sh
+cd native && make      # fetches MIR at a pinned commit, builds lib/libjtmir.so
+```
 
-Os testes usam o backend padrão (`JT_BACKEND=mir|jitc` para escolher); o jitc,
-se usado, é procurado em `$JITC_PATH` ou em `../jitc/build09`.
+Then put `lib/` on your `auto_path` and `package require jitc::tcl`. The
+[jitc](https://github.com/cyanogilvie/jitc) package can be used as an
+alternative backend (`jit::configure -backend jitc` or `JT_BACKEND=jitc`).
 
-    tclsh9.0 tests/signature.test
-    tclsh9.0 tests/compile.test     # fase 1, diferencial: compilado × interpretado
-    tclsh9.0 tests/strings.test     # fase 2: strings, listas, tokenizador JSON
-    tclsh9.0 tests/calls.test       # fase 3: saídas, fallback de opcodes, módulos, invalidação
-    tclsh9.0 tests/vars.test        # variable/global/upvar, arrays, nomes qualificados
-    tclsh9.0 tests/numbers.test     # números dinâmicos, comparações decididas em execução
-    JT_LINT=1 tclsh9.0 tests/strings.test   # + compila o C gerado com gcc -Wall
-    tclsh9.0 bench/numeric.tcl
-    tclsh9.0 bench/json.tcl ?KB?
+## Tests and benchmarks
+
+```sh
+for t in signature compile strings calls vars numbers; do tclsh9.0 tests/$t.test; done
+JT_LINT=1 tclsh9.0 tests/strings.test     # also compiles the generated C with gcc -Wall
+tclsh9.0 bench/numeric.tcl
+tclsh9.0 bench/json.tcl ?KB?
+tclsh9.0 bench/tcllib.tcl ?TCLLIB_MODULES? ?case ...?
+```
+
+Every test runs compiled and interpreted and compares the results.
+
+## Documents
+
+- [The book](docs/book/src/SUMMARY.md): user guide, reference, and design
+  (English). Build it with `mdbook build docs/book`.
+- [docs/design.md](docs/design.md): detailed design notes and the history of
+  each phase (Portuguese).
+- [docs/estudo.md](docs/estudo.md): the initial study and prototype
+  (Portuguese).
+

@@ -1,0 +1,138 @@
+# Writing jit::procs
+
+```
+jit::proc name arglist ?rettype? body ?options?
+```
+
+`jit::proc` takes the same arguments as `proc`, plus optional type hints
+and options. The options come **after** the body.
+
+## Type hints
+
+Two equivalent forms are accepted, and you can mix them.
+
+**Hints in the argument list**, written as `name:type`, with a default value
+in the usual `{name:type default}` form. The return type goes between the
+argument list and the body:
+
+```tcl
+jit::proc count_digits {s:string {from:int 0}} int {
+    set n 0
+    set len [string length $s]
+    for {set i $from} {$i < $len} {incr i} {
+        if {[string is digit [string index $s $i]]} { incr n }
+    }
+    return $n
+}
+```
+
+**The `-types` option** keeps the argument list as standard Tcl:
+
+```tcl
+jit::proc count_digits {s {from 0}} {
+    ...
+} -types {s string from int -> int}
+```
+
+Rules:
+
+- The hint uses a single colon. `::` is namespace syntax and is rejected.
+- A parameter without a hint is `obj`, a generic Tcl value. A procedure
+  without a return type has its return type inferred.
+- `args` is always a `list` and must be the last parameter.
+- The default value is checked against the type: `{n:int abc}` is an error.
+- In the interpreted version, the hints are removed, so `$s` works whether
+  the code runs compiled or interpreted.
+
+## Types
+
+| type | in compiled code | notes |
+|---|---|---|
+| `int` | 64-bit integer | overflow is an error, see [Errors](errors.md) |
+| `double` | C `double` | |
+| `bool` | 0/1 | accepts every Tcl boolean form on entry |
+| `char` | one Unicode code point | a string of exactly one character |
+| `string` | Unicode array | `string index` and `string length` are O(1) |
+| `list` | Tcl list | elements are read without copying in loops |
+| `dict` | Tcl dict | |
+| `obj` | any Tcl value | the default for parameters without a hint |
+| `void` | (return only) | returns the empty string |
+
+`bytes` is reserved and not implemented yet.
+
+On entry, an argument is converted to its declared type once, with Tcl's
+own error message if it does not fit (`expected integer but got "abc"`).
+Pay conversion costs at the boundary, not inside the loop.
+
+## Type inference
+
+Local variables have no hints. Their types are inferred from literals,
+operations, parameter types, and the return types of other `jit::proc`s:
+
+```tcl
+jit::proc mean {xs} {
+    set s 0.0
+    foreach x $xs { set s [expr {$s + $x}] }
+    expr {$s / [llength $xs]}
+}
+jit::dump types mean   ;# return double variables {xs obj s double x obj}
+```
+
+When the compiler cannot pin a value down, for example `$a + $b` with
+untyped parameters, it uses a *dynamic number*. The value is an integer or a
+double, decided at run time with Tcl's rules, and non-numeric strings fail
+with Tcl's messages:
+
+```tcl
+jit::proc add {a b} { expr {$a + $b} }
+add 1 2.5     ;# 3.5
+add 1 x       ;# cannot use non-numeric string "x" as right operand of "+"
+```
+
+Dynamic numbers are fast, but declared types are faster. In hot numeric
+code, give the parameters a type.
+
+## Modules
+
+`jit::proc`s are compiled in **modules**. By default, the module is the
+procedure's namespace. A module is compiled as a single unit of C the first
+time any of its procedures is called. Inside a module:
+
+- calls between `jit::proc`s are direct C calls, with unboxed arguments and
+  return values;
+- the backend sees the whole module, so it can optimize across procedures.
+
+Redefining, renaming, or deleting a `jit::proc` invalidates its module,
+which is recompiled on the next call. Calls from other modules go through
+the Tcl command, so they always see the current definition.
+
+Use `-module name` to group procedures from different namespaces, or to
+isolate an experimental procedure. **If one procedure of a module fails to
+compile, the whole module fails** (or runs interpreted with
+`-onfail interp`), so keep code you are unsure about in its own module.
+
+## Options
+
+| option | effect |
+|---|---|
+| `-types spec` | types as `{p1 t1 p2 t2 ... ?-> ret?}` |
+| `-module name` | compilation module (default: the namespace) |
+| `-inline`, `-noinline` | accepted and reserved; inlining control is not implemented yet |
+| `-strict` | any call out to the Tcl interpreter is a compile error |
+
+`-strict` guarantees that the procedure runs entirely in native code.
+Without it, the compiler calls the Tcl command for anything it can't
+translate. See [Calling Tcl](calls.md).
+
+## Global configuration
+
+```tcl
+jit::configure                    ;# -enable 1 -onfail error -opt -O2 -backend mir
+jit::configure -onfail interp     ;# a module that fails to compile runs interpreted (with a warning)
+jit::configure -enable 0          ;# jit::proc defines plain procs from now on
+jit::configure -opt -O1           ;# backend optimization level
+jit::configure -backend jitc      ;# use the jitc package instead of libjtmir
+```
+
+The environment variable `JT_BACKEND=mir|jitc` picks the backend at load
+time.

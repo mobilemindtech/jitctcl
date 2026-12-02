@@ -352,7 +352,7 @@ inline):
 5. **Avançado**: `list`/`dict` com elementos tipados, inline nível B,
    promoção automática, `CallFrame` mínimo para saídas.
 6. **Backend próprio** ✅ (§19): libjtmir sobre o MIR oficial; jitc opcional.
-7. **Documentação para usuários, em inglês**: o README passa para inglês
+7. **Documentação para usuários, em inglês** ✅ (`docs/book`, README): o README passa para inglês
    e a documentação vira um livro no estilo mdBook, publicado no GitHub
    Pages, com exemplos executáveis para cada recurso:
    instalação, assinaturas e tipos, o que compila em C × o que sai para o

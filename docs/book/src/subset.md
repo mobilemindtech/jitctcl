@@ -1,0 +1,76 @@
+# What compiles
+
+jitc-tcl reads the **bytecode** that Tcl itself produces for the procedure
+body, so any syntax Tcl accepts is parsed the same way. The question is what
+each bytecode operation becomes. There are three possible outcomes:
+
+1. **Native code**. Most of the core language becomes C.
+2. **A call out to Tcl**. Any other command runs the real Tcl command, with
+   the values the compiled code has, and the code continues natively. This is
+   always correct, but it costs a command invocation. `jit::report` lists
+   these calls.
+3. **Refused at compile time**, with a message that points at the line. This
+   happens only for the few constructs that need the procedure's own Tcl call
+   frame, which a compiled procedure does not have.
+
+## Compiled to native code
+
+- **Variables**: `set`, `incr`, `append`, `lappend`, `unset`,
+  `info exists`, on locals, namespace variables (`variable`, `global`,
+  `::ns::x`), and variables of other frames (`upvar`).
+- **Arrays**: local arrays (`set a($k) ...`, `incr count($c)`,
+  `array set/get/names/size/exists`) and namespace or global arrays.
+- **Expressions**: every `expr` operator, the common math functions, and
+  integer/double/boolean arithmetic with Tcl's semantics. Functions that need
+  the interpreter, such as `rand()` and user `tcl::mathfunc`s, call Tcl.
+- **Control flow**: `if`, `while`, `for`, `foreach` (multiple variables and
+  lists), `lmap`, `switch` (`-exact`, `-glob`, `-regexp`), `break`,
+  `continue`, `return` (including `return -options`), `error`, `throw`,
+  `catch`, `try/on/trap/finally`.
+- **Strings**: `string index|range|length|first|last|equal|compare|cat`,
+  `string is <class>`, `string map` with a single pair, `eq`/`ne`/`in`/`ni`,
+  indexes such as `end-1` and `$i+1`.
+- **Lists**: `list`, `lindex`, `llength`, `lrange`, `lappend`, `lset` on a
+  local list (modified in place when not shared), `lassign`.
+- **Dicts**: `dict get`, `dict set` on locals, `dict exists`.
+- **Regular expressions**: `regexp` with a literal pattern.
+- **Calls** to other `jit::proc`s: direct C calls within a module.
+- `{*}` expansion, computed variable names (`set $name v`), `eval`,
+  `subst`, `expr $e`, `uplevel`, and `info level`. These work by mirroring
+  the locals into a Tcl frame, so they are correct but slower. See
+  [Calling Tcl](calls.md).
+
+## Called out to Tcl
+
+Everything else. Examples include `lsort`, `string trim`, `format`, `scan`,
+`puts`, `apply`, `namespace eval`, `coroutine`, I/O, and your own procs.
+Commands that read or write variables by name, such as `scan $s %d v`,
+`regexp ... match`, `gets $ch line`, and `upvar 1 $name x` in the callee,
+work. The named locals are passed in a temporary frame and read back after
+the call.
+
+## Refused
+
+| construct | why | what to do |
+|---|---|---|
+| `yield`, `yieldto` | compiled code can't be suspended | keep the coroutine body as a proc |
+| `tailcall` | needs the proc's own frame | `return [cmd ...]` |
+| `info frame`, `info locals`, `info vars` | inspect the proc's frame | `jit::tcl` hatch or a plain proc |
+| `vwait`, `trace` on a local | need a Tcl variable that lives in a frame | use a namespace variable |
+| `return -level 2`, `return -code break` | need real frames up the stack | a plain proc |
+| `switch` with backslash escapes in patterns (`"\{"`) | Tcl doesn't compile that switch | `if`/`elseif` with `eq` |
+| `dict for`, `dict map`, `dict incr/lappend/append` on a variable | not implemented yet | `foreach {k v} $d`, `dict set` |
+| calling, from a `jit::proc`, a `jit::proc` that uses `upvar`/`uplevel` with a relative level | the callee needs its caller's Tcl frame | make the callee a plain proc, or pass and return values |
+| parameter or return type `bytes` | not implemented yet | `obj` |
+
+A module that contains a refused procedure does not compile. Either fix the
+procedure, move it to its own `-module`, wrap the fragment in
+[`jit::tcl`](calls.md#the-jittcl-hatch), or set
+`jit::configure -onfail interp`.
+
+## Coverage on real code
+
+As a check of coverage, every procedure of tcllib 1.21 (3611 procs, no type
+annotations) was declared as a `jit::proc` and compiled: **3467 compile
+(96.0%)** and none triggers a compiler error. The rest use the constructs in
+the table above.

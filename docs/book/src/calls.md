@@ -1,0 +1,92 @@
+# Calling Tcl and the jit::tcl hatch
+
+## Calls out to Tcl
+
+When compiled code meets a command it doesn't translate, it calls the Tcl
+command:
+
+```tcl
+jit::proc words {text} {
+    set n 0
+    foreach w [split $text] { if {$w ne ""} { incr n } }
+    puts "found $n words"
+    return $n
+}
+jit::report words
+;# module :: return int
+;# calls {{line 3 kind tcl command split} {line 4 kind tcl command puts}}
+;# escapes 2
+```
+
+Each entry of `calls` is a place where the compiled code leaves native code:
+
+- `kind direct`: a call to a `jit::proc` in the same module, a plain C call.
+- `kind module`: a call to a `jit::proc` in another module, through its Tcl
+  command.
+- `kind tcl`: a call to a Tcl command.
+
+A call out costs about as much as the same call in the interpreter. One
+call before or after a loop doesn't matter. A call in the middle of the hot
+loop limits the speedup to what the rest of the loop gains. Use
+`jit::report` to find these calls, and `-strict` to make sure a procedure
+has none.
+
+Commands are resolved the way Tcl resolves them, in the procedure's
+namespace, at the time of the call. Redefining a command that compiled code
+calls takes effect immediately.
+
+## Variables passed by name
+
+Many commands take a variable *name* and read or write it in the caller's
+frame: `scan`, `regexp` with match variables, `gets`, `binary scan`,
+`incr`/`lappend` on a name, or your own procs using `upvar`. A compiled
+procedure keeps its locals in C variables, not in a Tcl frame, so the
+compiler **mirrors** them:
+
+1. It pushes a temporary Tcl call frame in the procedure's namespace.
+2. It moves the named locals into that frame. The values are moved, not
+   copied, so `upvar` + `lappend` or `dict set` in the callee modifies them
+   in place, as in Tcl.
+3. It runs the command.
+4. It reads the variables back, including variables the command created or
+   unset, and also after an error.
+
+Commands whose variable names are computed (`set $name`, `eval $script`,
+`subst $text`, `expr $e`) mirror **all** locals, because any of them could
+be named. This is correct but slower, and it forces those locals to be
+generic Tcl values in that procedure.
+
+## The jit::tcl hatch
+
+```
+jit::tcl ?varNames? script
+```
+
+`jit::tcl` runs a fragment **interpreted** in the middle of a compiled
+procedure. Use it for the few things the compiler refuses, without moving
+the code to a separate proc:
+
+```tcl
+jit::proc histogram {s} {
+    set n [string length $s]          ;# compiled
+    jit::tcl {s count} {              ;# interpreted
+        foreach c [split $s ""] { incr tmp($c) }
+        set count [array size tmp]
+    }
+    list $n $count                    ;# compiled, sees the new count
+}
+histogram hello   ;# 5 4
+```
+
+- The locals in `varNames` (by default, every local named in the script
+  text) are mirrored into the frame the script runs in, and their final
+  values come back. Variables the script creates and that are not locals of
+  the procedure, such as `tmp` above, are discarded.
+- The result is the script's result, and errors propagate with the script's
+  message and `errorCode`.
+- `return`, `break`, and `continue` inside the script are errors
+  (`JITC TCL ESCAPECODE`): they would only affect a throwaway frame.
+- With a computed script, `varNames` is required.
+- Outside a `jit::proc`, or when the code runs interpreted, `jit::tcl` just
+  runs the script in the caller's frame. The code means the same thing
+  either way.

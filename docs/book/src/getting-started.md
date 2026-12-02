@@ -1,0 +1,81 @@
+# Getting started
+
+## Building the backend
+
+The default backend, `libjtmir`, is a small C library built on
+[MIR](https://github.com/vnmakarov/mir) and its C compiler, c2mir. The
+Makefile fetches MIR at a pinned commit and builds it:
+
+```sh
+git clone https://github.com/mobilemindtech/jitctcl.git
+cd jitctcl/native
+make            # produces ../lib/libjtmir.so
+```
+
+The build needs `cc`, `git`, and the `tclConfig.sh` of Tcl 9.0. The Makefile
+finds it through `tclsh9.0`; set `TCLSH=...` or `TCLCONFIG=...` to choose
+another.
+
+The package itself is plain Tcl in `lib/`. Put that directory on your
+`auto_path`:
+
+```tcl
+lappend auto_path /path/to/jitctcl/lib
+package require jitc::tcl
+```
+
+If `libjtmir.so` is missing and the optional
+[jitc](https://github.com/cyanogilvie/jitc) package is not installed either,
+the package still loads, and `jit::proc` defines ordinary procs.
+
+## Your first jit::proc
+
+```tcl
+package require jitc::tcl
+
+jit::proc fib {n:int} {
+    if {$n < 2} { return $n }
+    expr {[fib [expr {$n-1}]] + [fib [expr {$n-2}]]}
+}
+
+puts [fib 25]                  ;# 75025: compiles the module, then runs natively
+puts [jit::dump types fib]     ;# return int variables {n int}
+```
+
+`n:int` tells the compiler that `n` is an integer. The compiler infers the
+return type and the types of the local variables. Without the hint, `fib`
+still compiles, but `n` arrives as a generic Tcl value, and the arithmetic
+checks its type at run time.
+
+Calling `fib` with a value that is not an integer gives the same error as
+Tcl:
+
+```tcl
+fib abc   ;# expected integer but got "abc"
+```
+
+## Looking inside
+
+```tcl
+jit::dump types fib     ;# inferred types of the return value and locals
+jit::dump c fib         ;# the C generated for fib's module
+jit::dump mir fib       ;# the MIR code of the module
+jit::report fib         ;# calls the compiled code makes, with line numbers
+```
+
+`jit::report` is the main tool for performance work. It lists every place
+where compiled code calls back into the Tcl interpreter. See
+[Calling Tcl](calls.md).
+
+## Running the tests
+
+```sh
+tclsh9.0 tests/compile.test
+tclsh9.0 tests/strings.test
+tclsh9.0 tests/calls.test
+tclsh9.0 tests/vars.test
+tclsh9.0 tests/numbers.test
+tclsh9.0 tests/signature.test
+JT_LINT=1 tclsh9.0 tests/strings.test   # also compiles the generated C with gcc -Wall
+JT_BACKEND=jitc tclsh9.0 tests/calls.test   # with the jitc backend
+```
