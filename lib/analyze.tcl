@@ -23,6 +23,7 @@
 
 namespace eval ::jitc::tcl::analyze {
     namespace export V K A HasA
+    variable exitsOf {}
     variable intOnly  {mod bitand bitor bitxor lshift rshift}
     variable arith    {add sub mult div expon}
     variable compare  {lt gt le ge eq neq}
@@ -187,6 +188,26 @@ proc ::jitc::tcl::analyze::CatchAt {bc pc} {
         incr i
     }
     return $best
+}
+
+# the innermost exception range around pc: {catch|loop index} or ""
+proc ::jitc::tcl::analyze::RangeAt {bc pc} {
+    set best ""; set lev -1
+    set i 0
+    foreach e [dict get $bc exceptions] {
+        if {$pc >= [dict get $e from] && $pc <= [dict get $e to] && [dict get $e level] > $lev} {
+            set best [list [dict get $e type] $i]; set lev [dict get $e level]
+        }
+        incr i
+    }
+    return $best
+}
+
+# return -code C -level L, as Tcl's TclProcessReturn sees it (-code return:
+# one level more, code ok)
+proc ::jitc::tcl::analyze::NormReturn {code level} {
+    if {$code == 2} { return [list 0 [expr {$level + 1}]] }
+    list $code $level
 }
 
 # a linked variable passed to a command by name must be linked on every path
@@ -664,6 +685,12 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
     set states [dict create 0 [list {} $assigned0]]
     set work {0}
     set calls {}; set incrInit {}; set rets {}; set targets {}; set outs {}; set ucache {}
+    # exits: the codes other than ok/error the procedure's caller may get,
+    # {code level}: level 0, the code itself; level > 0, TCL_RETURN with
+    # that many levels left.  abn: pc of a direct call that may get one ->
+    # catch (caught by the enclosing catch) | out
+    variable exitsOf
+    set exits {}; set abn {}
     set nullable {}; set checks {}  ;# locals that may be unset; reads that check
     set unlinked {}                 ;# accesses to a link that may not be linked yet
     set iters {}                    ;# temporaries holding a dict for iteration
@@ -1001,13 +1028,18 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 }
             }
             returnImm {
-                lassign $a code level
-                if {!($code == 1 || ($code == 0 && $level == 1))} {
-                    Err $P $pc "return -code $code -level $level is not supported (only errors and plain returns)"
+                lassign [NormReturn {*}$a] code level
+                if {$level == 0 && $code != 1} {
+                    Err $P $pc "return -level 0 is not supported"
                 }
                 needStr $P $pc [lindex $stack end-1] "return value"
+                if {!($code == 1 && $level <= 1) && !($code == 0 && $level == 1) && [CatchAt $bc $pc] eq ""} {
+                    # the caller gets the code (level 1) or TCL_RETURN
+                    set x [list $code [expr {$level - 1}]]
+                    if {$x ni $exits} { lappend exits $x }
+                }
                 # a plain return inside a catch is caught (code 2); outside, it returns
-                if {$code == 0 && [CatchAt $bc $pc] eq ""} {
+                if {$code == 0 && $level == 1 && [CatchAt $bc $pc] eq ""} {
                     set rv [lindex $stack end-1]
                     lappend rets [expr {[K $rv] eq "obj" && [HasA $rv text] && [A $rv text] eq "" ? "void" : [K $rv]}]
                 }
@@ -1316,6 +1348,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                         set tgt [Specialize [lindex $res 1] [lrange $words 1 end] $registry]
                         if {$tgt ne [lindex $res 1]} { dict set calls $pc [list call $tgt] }
                         lappend stack [CallType $P $pc $tgt [lrange $words 1 end] $registry $retTypes]
+                        CalleeExits $P $pc $tgt
                     }
                     xcall - escape {
                         foreach w [lrange $words 1 end] { needStr $P $pc $w "argument of [lindex $res 1]" }
@@ -1405,7 +1438,38 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
     }
     dict create localT $localT states $states outs $outs calls $calls incrInit $incrInit \
         nullable $nullable checks $checks mirrors $mirrors unlinked $unlinked iters $iters \
-        rets $rets targets $targets changed $changed ucache $ucache fe $fe
+        rets $rets targets $targets changed $changed ucache $ucache fe $fe \
+        exits $exits abn $abn
+}
+
+# a direct call of tgt, which may end with other codes than ok and error
+# (return -code/-level): what the caller does with them, as Tcl's
+# bytecode and procedure epilogue do
+proc ::jitc::tcl::analyze::CalleeExits {P pc tgt} {
+    variable exitsOf
+    upvar 1 exits exits abn abn rets rets bc bc
+    set xs [dict getdef $exitsOf $tgt {}]
+    if {![llength $xs]} return
+    set r [RangeAt $bc $pc]
+    if {[lindex $r 0] eq "catch"} { dict set abn $pc catch; return }
+    dict set abn $pc out
+    foreach x $xs {
+        lassign $x code level
+        if {$level > 0} {
+            # TCL_RETURN: this procedure returns too, one level less
+            set y [list $code [expr {$level - 1}]]
+            if {$y eq {0 0}} { lappend rets obj; continue }
+            if {$y eq {1 0}} continue
+            if {$y ni $exits} { lappend exits $y }
+        } elseif {$code in {3 4}} {
+            if {[lindex $r 0] eq "loop"} {
+                Err $P $pc "$tgt may return -code [expr {$code == 3 ? "break" : "continue"}], inside a loop"
+            }
+            # out of a loop: Tcl's error "invoked break outside of a loop"
+        } elseif {$x ni $exits} {
+            lappend exits $x
+        }
+    }
 }
 
 proc ::jitc::tcl::analyze::SetVar {P pc localTVar changedVar v t} {
@@ -1555,6 +1619,7 @@ proc ::jitc::tcl::analyze::Module {procs registry} {
     upvar 1 variantPs variantPs
     set variantPs {}
     set retTypes {}
+    variable exitsOf {}
     dict for {fq P} $procs {
         precheck $P
         set r [dict get $P sig ret]
@@ -1583,6 +1648,9 @@ proc ::jitc::tcl::analyze::Module {procs registry} {
             }
             dict set localTs $fq $lt
             dict set infos $fq $info
+            if {[lsort [dict get $info exits]] ne [lsort [dict getdef $exitsOf $fq {}]]} {
+                dict set exitsOf $fq [dict get $info exits]; set moduleChanged 1
+            }
             if {[dict get $P sig ret] eq "obj"} {
                 set r none
                 foreach t [dict get $info rets] {

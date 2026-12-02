@@ -453,11 +453,15 @@ proc ::jitc::tcl::codegen::InlineModes {procs infos} {
 proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     variable used {}; variable labels {}; variable ucache; variable states; variable hz {}
     variable curCatch ""
+    variable curPc ""
+    variable abn
     set catchBase {}        ;# catch index -> stack depth at its beginCatch
     set bc [dict get $P bc]
     set lits_ [dict get $bc lits]
     set ret [dict get $info ret]
     set rk [vk $ret]
+    variable curRk $rk
+    set abn [dict get $info abn]
     set localT [dict get $info localT]
     set states [dict get $info states]
     set outs [dict get $info outs]
@@ -518,6 +522,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
 
         set fall 1          ;# instruction falls through to the next one
         set curCatch [::jitc::tcl::analyze::CatchAt $bc $pc]
+        set curPc $pc
         set c ""
         switch -- $op {
             linked {
@@ -887,7 +892,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 append c [RefreshVar $v]
             }
             returnImm {
-              if {[lindex $a 0] == 0} {
+              if {[::jitc::tcl::analyze::NormReturn {*}$a] eq {0 1}} {
                 # return value (-code ok -level 1): inside a catch it is caught
                 # as code 2 (try re-raises it with returnStk); else it returns
                 if {$curCatch ne ""} {
@@ -896,6 +901,18 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                     append c "  _jtcode = TCL_RETURN; goto C_$curCatch;\n"
                 } else {
                     append c [Done $k2 $sec $rk]
+                }
+                set fall 0
+              } elseif {[::jitc::tcl::analyze::NormReturn {*}$a] ni {{1 1} {1 0}}} {
+                # return -code C -level L (§35): Tcl's return options; the
+                # caller gets the code (level 1) or TCL_RETURN
+                lassign [Obj $k2 $sec] pre mo post
+                lassign [Obj $k1 $top] pre2 oo post2
+                set call "jt_return_imm(interp, $mo, $oo, [lindex $a 0], [lindex $a 1])"
+                if {$curCatch ne ""} {
+                    append c "  \{ $pre${pre2}_jtcode = $call;$post$post2 \}\n  goto C_$curCatch;\n"
+                } else {
+                    append c "  \{ int _rc; $pre${pre2}_rc = $call;$post$post2 [AbnOut _rc] \}\n"
                 }
                 set fall 0
               } else {
@@ -1322,6 +1339,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     set larrays {}          ;# local arrays: private Tcl arrays, one per call (§23)
     set linkvars {}
     if {[dict size $catchBase]} { append cc "  int _jtcode = TCL_OK;\n" }
+    if {[dict exists $labels X_out]} { append cc "  int _jtx = TCL_OK;\n" }
     dict for {v t} $localT {
         if {$t eq "none"} continue
         if {$t eq "link"} {
@@ -1411,6 +1429,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         append cc " goto L[dict get [lindex $ex $ci] catch];\n"
     }
     if {[dict exists $labels Q_ok]} { append cc "Q_ok: $cleanup return TCL_OK;\n" }
+    if {[dict exists $labels X_out]} { append cc "X_out: $cleanup return _jtx;\n" }
     if {[dict exists $labels E_out]} { append cc "E_out: jt_errinfo(interp, [cstr [dict get $P fq]]); $cleanup return TCL_ERROR;\n" }
     append cc "}\n\n"
     # Every Tcl_Obj* of the function lives in one array in memory, not in
@@ -1480,6 +1499,16 @@ proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
         }
         default { return 2 }
     }
+}
+
+# a code other than ok in rcv, out of any catch: what the procedure
+# returns, as Tcl's procedure epilogue (TCL_RETURN: one level less; break
+# and continue: an error)
+proc ::jitc::tcl::codegen::AbnOut {rcv} {
+    variable curRk
+    set ok [expr {$curRk eq "obj" ? "*rv = Tcl_GetObjResult(interp); Tcl_IncrRefCount(*rv); " : ""}]
+    label Q_ok; label X_out
+    return "if ($rcv != TCL_ERROR) \{ _jtx = jt_callcode(interp, $rcv); if (_jtx == TCL_OK) \{ ${ok}goto Q_ok; \} if (_jtx != TCL_ERROR) goto X_out; \} goto [label E_out];"
 }
 
 proc ::jitc::tcl::codegen::Done {k v rk} {
@@ -2087,7 +2116,15 @@ proc ::jitc::tcl::codegen::Call {target argv base infos procs} {
     variable inlineMode
     set fn [expr {[dict getdef $inlineMode $ti auto] eq "never" ? "JTp$ti" : "JT$ti"}]
     append c "    _rc = $fn\([::join $cargs {, }]); jt_depth--;$post\n"
-    append c "    if (_rc != TCL_OK) goto [label E_out];\n"
+    variable abn; variable curPc
+    switch -- [dict getdef $abn $curPc ""] {
+        catch {
+            variable curCatch
+            append c "    if (_rc != TCL_OK) \{ if (_rc == TCL_ERROR) goto [label E_out]; _jtcode = _rc; goto C_$curCatch; \}\n"
+        }
+        out { append c "    if (_rc != TCL_OK) \{ [AbnOut _rc] \}\n" }
+        default { append c "    if (_rc != TCL_OK) goto [label E_out];\n" }
+    }
     # drop owned argument values
     set dl {}
     foreach av $argv { lappend dl {*}$av }
@@ -2587,7 +2624,7 @@ proc ::jitc::tcl::codegen::entry {i P ret} {
         lappend cargs a$k
         incr k
     }
-    append c "  if (JT$i\([::join $cargs {, }]) != TCL_OK) return TCL_ERROR;\n"
+    append c "  { int _rc = JT$i\([::join $cargs {, }]); if (_rc != TCL_OK) return _rc; }\n"
     switch -- $ret {
         void   { append c "  Tcl_ResetResult(interp);\n" }
         double { append c "  Tcl_SetObjResult(interp, Tcl_NewDoubleObj(r));\n" }

@@ -1648,3 +1648,51 @@ nome coincida com uma palavra literal de outro comando.
 Levantamento do tcllib: 3469 → 3474 procs compilam, nenhum erro de
 compilador.
 
+
+## 35. return -code / -level
+
+`return -code C -level L` (com C e L literais) e os códigos que ele produz
+passam a atravessar as chamadas diretas entre jit::procs como no Tcl.
+
+### Semântica que se imita
+
+- `TclProcessReturn`: `-code return` vira `-code ok` com um nível a mais;
+  com nível > 0 o comando dá `TCL_RETURN` e guarda código e nível no
+  interp.
+- Epílogo do proc (`InterpProcNR2`): `TCL_RETURN` perde um nível
+  (`TclUpdateReturnInfo`; no nível 0 vira o próprio código); `break` e
+  `continue` que escapam do corpo viram o erro `invoked "break" outside of
+  a loop` (`TCL RESULT UNEXPECTED`); códigos próprios (5, 7...) passam.
+- No bytecode de quem chama, `break`/`continue` vindos de um comando
+  saem do laço mais interno (faixa `loop`); um `catch` pega tudo.
+
+### Análise
+
+Cada proc ganha `exits`: os pares `{código nível}` que quem a chama pode
+receber além de ok/erro (nível 0: o próprio código; > 0: `TCL_RETURN`
+com tantos níveis restantes). Vêm do `returnImm` fora de catch
+(`{C L-1}`) e das chamadas diretas a procs com `exits` (um nível a
+menos; `{0 0}` vira um retorno normal com o resultado no interp, logo o
+tipo de retorno inclui `obj`). O `Module` itera também sobre `exitsOf`
+até o ponto fixo; níveis só diminuem, então termina.
+
+Na chamada direta (`abn`): dentro de catch, o código vai para o
+tratador; fora, para a saída. `break`/`continue` em nível 0 numa chamada
+dentro de laço é recusado (seria preciso pular para o alvo do laço com a
+pilha ajustada).
+
+### Codegen
+
+- `jt_return_imm(interp, valor, opções, C, L)` monta as opções e chama
+  `Tcl_SetReturnOptions`, devolvendo o código do comando `return`.
+- Fora de catch, o código passa por `jt_callcode` (o epílogo do proc:
+  um nível a menos; break/continue viram erro). Ok: o resultado do interp
+  vai para `*rv` e sai por `Q_ok`; erro: `E_out`; outro código: `X_out`
+  (`_jtx`), que limpa e devolve o código.
+- O wrapper de entrada devolve o código da função C em vez de trocar
+  tudo por `TCL_ERROR`.
+- Comandos chamados pelo Tcl (escapes) continuam convertendo códigos
+  diferentes de ok/erro em erro (`jt_badcode`).
+
+Levantamento do tcllib: 3474 → 3501 procs compilam (96,9%), nenhum erro
+de compilador.

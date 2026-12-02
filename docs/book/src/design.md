@@ -221,7 +221,7 @@ frame, so frames are created only where they are needed:
   and confined to the procedures that use these constructs, which are
   typically glue code.
 - **Constructs that need the frame to persist** (`yield`, `tailcall`,
-  `info frame`, `trace`/`vwait` on locals, `return -level 2`) are refused
+  `info frame`, `trace`/`vwait` on locals) are refused
   with a clear message. The `jit::tcl` hatch covers the rest.
 
 This design favors the fast path: native code pays nothing for features it

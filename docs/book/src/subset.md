@@ -29,8 +29,10 @@ each bytecode operation becomes. There are three possible outcomes:
   the interpreter, such as `rand()` and user `tcl::mathfunc`s, call Tcl.
 - **Control flow**: `if`, `while`, `for`, `foreach` (multiple variables and
   lists), `lmap`, `switch` (`-exact`, `-glob`, `-regexp`), `break`,
-  `continue`, `return` (including `return -options`), `error`, `throw`,
-  `catch`, `try/on/trap/finally`.
+  `continue`, `return` (including `return -options`, and `return -code`
+  / `-level` with literal values: `return -level 2`, `return -code break`,
+  custom codes, passed between compiled procedures as in Tcl), `error`,
+  `throw`, `catch`, `try/on/trap/finally`.
 - **Strings**: `string index|range|length|first|last|equal|compare|cat`,
   `string is <class>`, `string map` with a single pair, `eq`/`ne`/`in`/`ni`,
   indexes such as `end-1` and `$i+1`.
@@ -64,7 +66,7 @@ the call.
 | `tailcall` | needs the proc's own frame | `return [cmd ...]` |
 | `info frame`, `info locals`, `info vars` | inspect the proc's frame | `jit::tcl` hatch or a plain proc |
 | `vwait`, `trace` on a local | need a Tcl variable that lives in a frame | use a namespace variable |
-| `return -level 2`, `return -code break` | need real frames up the stack | a plain proc |
+| a call, inside a loop, of a `jit::proc` that may `return -code break`/`continue` | the loop would have to be left from the middle of the call | a plain proc, or `catch` around the call |
 | `switch` with backslash escapes in patterns (`"\{"`) | Tcl doesn't compile that switch | `if`/`elseif` with `eq` |
 | calling, from a `jit::proc`, a `jit::proc` that uses `upvar`/`uplevel` with a relative level | the callee needs its caller's Tcl frame | make the callee a plain proc, or pass and return values |
 
@@ -76,6 +78,6 @@ procedure, move it to its own `-module`, wrap the fragment in
 ## Coverage on real code
 
 As a check of coverage, every procedure of tcllib 2.0 (3611 procs, no type
-annotations) was declared as a `jit::proc` and compiled: **3474 compile
-(96.2%)** and none triggers a compiler error. The rest use the constructs in
+annotations) was declared as a `jit::proc` and compiled: **3501 compile
+(96.9%)** and none triggers a compiler error. The rest use the constructs in
 the table above.

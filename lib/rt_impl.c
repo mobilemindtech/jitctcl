@@ -1069,6 +1069,53 @@ JT_FN void jt_set_return_opts(Tcl_Interp *interp, int code, int level) {
     Tcl_DecrRefCount(o);
 }
 
+/* return -code CODE -level LEVEL ?options? value: sets the result and the
+ * return options as the return command does; the code the command gives
+ * (TCL_RETURN for a level > 0) */
+JT_FN int jt_return_imm(Tcl_Interp *interp, Tcl_Obj *value, Tcl_Obj *opts, int code, int level) {
+    Tcl_Obj *o = opts ? Tcl_DuplicateObj(opts) : Tcl_NewObj();
+    int rc;
+    Tcl_IncrRefCount(o);
+    if (Tcl_DictObjPut(interp, o, Tcl_NewStringObj("-code", -1), Tcl_NewIntObj(code)) != TCL_OK
+            || Tcl_DictObjPut(interp, o, Tcl_NewStringObj("-level", -1), Tcl_NewIntObj(level)) != TCL_OK) {
+        Tcl_DecrRefCount(o);
+        return TCL_ERROR;
+    }
+    Tcl_IncrRefCount(value);
+    rc = Tcl_SetReturnOptions(interp, o);
+    Tcl_DecrRefCount(o);
+    if (rc != TCL_ERROR || code == TCL_ERROR) Tcl_SetObjResult(interp, value);
+    Tcl_DecrRefCount(value);
+    return rc;
+}
+
+/* a code other than ok/error at the end of a procedure body, as Tcl's
+ * procedure epilogue sees it: TCL_RETURN takes one level off (the code
+ * itself at level 0); break and continue are errors */
+JT_FN int jt_callcode(Tcl_Interp *interp, int rc) {
+    if (rc == TCL_RETURN) {
+        Tcl_Obj *o = Tcl_GetReturnOptions(interp, TCL_RETURN), *v;
+        int level = 1;
+        Tcl_IncrRefCount(o);
+        Tcl_Obj *k = Tcl_NewStringObj("-level", -1);
+        Tcl_IncrRefCount(k);
+        Tcl_DictObjGet(NULL, o, k, &v);
+        Tcl_DecrRefCount(k);
+        if (v) Tcl_GetIntFromObj(NULL, v, &level);
+        Tcl_DictObjPut(NULL, o, Tcl_NewStringObj("-level", -1), Tcl_NewIntObj(level - 1));
+        rc = Tcl_SetReturnOptions(interp, o);
+        Tcl_DecrRefCount(o);
+        return rc;
+    }
+    if (rc == TCL_BREAK || rc == TCL_CONTINUE) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("invoked \"%s\" outside of a loop",
+                rc == TCL_BREAK ? "break" : "continue"));
+        Tcl_SetErrorCode(interp, "TCL", "RESULT", "UNEXPECTED", (char *)NULL);
+        return TCL_ERROR;
+    }
+    return rc;
+}
+
 /* local arrays (larray): a private Tcl array per call, in ::jitc::tcl::la */
 static _Thread_local unsigned long jt_larray_seq;
 JT_FN Tcl_Obj *jt_larray_new(const char *name) {

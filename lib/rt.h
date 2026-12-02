@@ -352,6 +352,8 @@ JT_FN Tcl_Obj *jt_lindex(Tcl_Interp *interp, Tcl_Obj *l, Tcl_Obj *i);
 JT_FN int jt_return_stk(Tcl_Interp *interp, Tcl_Obj *opts, Tcl_Obj *value, Tcl_Obj **res);
 JT_FN int jt_err_retkind(Tcl_Interp *interp);
 JT_FN void jt_set_return_opts(Tcl_Interp *interp, int code, int level);
+JT_FN int jt_return_imm(Tcl_Interp *interp, Tcl_Obj *value, Tcl_Obj *opts, int code, int level);
+JT_FN int jt_callcode(Tcl_Interp *interp, int rc);
 /* local arrays: a private Tcl array per call */
 JT_FN Tcl_Obj *jt_larray_new(const char *name);
 JT_FN void jt_larray_free(Tcl_Interp *interp, Tcl_Obj *n);

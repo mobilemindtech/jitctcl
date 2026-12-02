@@ -419,4 +419,39 @@ test spec-1.3 {a variant that does not compile falls back to the procedure} -bod
     list [::spk::g 3] [regexp {spk::bump%double} [jit::dump c ::spk::g]] [regexp {spk::bump%int} [jit::dump c ::spk::g]]
 } -result {{1 {expected integer but got "1.5"} 4} 0 1}
 
+test rcode-1.1 {return -code/-level between direct calls: same codes, results and error codes as Tcl} -body {
+    set defs {
+        proc up2 {x} { if {$x > 3} { return -level 2 "big $x" }; return [expr {$x * 2}] }
+        proc caller {x} { set y [up2 $x]; return "small $y" }
+        proc brk {} { return -code break }
+        proc usebrk {} { brk; return no }
+        proc cust {} { return -code 7 seven }
+        proc usecust {} { cust; return no }
+        proc catcher {} { list [catch {cust} m] $m [catch {brk} m] $m [catch {up2 9} m o] $m [dict get $o -level] [dict get $o -code] }
+        proc rret {} { return -code return inner }
+        proc userret {} { rret; return outer }
+        proc errl2 {} { return -code error -level 2 -errorcode {A B} boom }
+        proc useerr {} { errl2; return no }
+        proc inloop {} { set r {}; foreach i {1 2 3} { lappend r [catch {brk}] }; return $r }
+        proc caught {} { list [catch {return -code break} m] [catch {return -level 2 x} m o] [dict get $o -level] }
+    }
+    namespace eval ::rci $defs
+    namespace eval ::rcj [string map {"proc " "jit::proc "} $defs]
+    set bad {}
+    foreach c {{caller 2} {caller 5} usebrk usecust catcher userret useerr inloop caught cust brk {up2 7}} {
+        set a [list [catch {::rci::[lindex $c 0] {*}[lrange $c 1 end]} m o] $m [dict getdef $o -errorcode -]]
+        set b [list [catch {::rcj::[lindex $c 0] {*}[lrange $c 1 end]} m o] $m [dict getdef $o -errorcode -]]
+        if {$a ne $b} { lappend bad $c $a $b }
+    }
+    list $bad [dict get [lindex [dict get [jit::report ::rcj::caller] calls] 0] kind]
+} -result {{} direct}
+
+test rcode-1.2 {a call that may return -code break inside a loop is refused} -body {
+    namespace eval ::rck {
+        jit::proc brk {} { return -code break }
+        jit::proc lp {} { set n 0; foreach i {1 2 3} { incr n; brk }; return $n }
+    }
+    list [catch {::rck::lp} m] [lindex [split $m \n] 0]
+} -result {1 {jit::proc ::rck::lp: ::rck::brk may return -code break, inside a loop}}
+
 cleanupTests
