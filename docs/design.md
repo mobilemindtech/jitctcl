@@ -1571,3 +1571,31 @@ O inline no IR (a outra parte do nível B: constfold através da fronteira)
 continua para o futuro; o MIR já faz inline das funções C pequenas, agora
 tipadas.
 
+## 33. O tipo bytes
+
+`x:bytes` era reservado. Agora é um `obj` (`vtype`) cuja visão indexada é
+o byte array, não o array Unicode:
+
+- **Entrada**: o prólogo da função tipada chama `jt_isbytes`
+  (`Tcl_GetBytesFromObj`, slot 649 em 9.0 e 9.1); um valor com caractere
+  acima de `\xFF` dá o erro do próprio Tcl (o texto mudou na 9.1).
+- **Visão**: as locais `bytesv` (parâmetros `bytes`) no `ucache` declaram
+  `const unsigned char *v<i>u` e se renovam com `JT_BFRESH` (pode falhar:
+  `goto E_out`), com o mesmo bit `d` e as mesmas regras de invalidação do
+  `JT_UFRESH` (atribuição, chamadas ao Tcl, `Hz`/`RefreshFor`).
+- **Consumidores**: `Uni k v 1` devolve a visão de bytes a quem a aceita:
+  `string index` (o byte como `char`, igual ao valor do Tcl), `string
+  range` (`jt_brange`, `Tcl_NewByteArrayObj`) e `string length`. Os
+  outros (`string first`, classes) leem o Unicode, o que troca a
+  representação do valor; marcam `d = 1` para a visão de bytes se
+  refazer.
+- Retorno `bytes`: um `obj`.
+
+Achado no caminho: `string length` lia o cache direto com `JT_UFRESH`;
+numa variável `bytes` gravava o ponteiro Unicode na visão de bytes (só
+aparecia sem chamada ao Tcl entre o `length` e o `index`). Agora passa
+pelo `Uni`; teste `bytes-1.3`.
+
+Medido (contar um byte em 1 MB binário): `bytes` 4,7 ms, `string` 7,6 ms
+(mais a conversão para Unicode, 4 bytes por caractere), proc 279 ms.
+

@@ -183,6 +183,12 @@ JT_FN int jt_strcmp(Tcl_Obj *a, Tcl_Obj *b);
 
 /* string range on a unicode array: Tcl clamping rules */
 JT_FN Tcl_Obj *jt_range(const Tcl_UniChar *u, Tcl_Size n, Tcl_WideInt f, Tcl_WideInt l);
+/* bytes: a range of a byte array; a value that is a byte sequence */
+JT_FN Tcl_Obj *jt_brange(const unsigned char *b, Tcl_Size n, Tcl_WideInt f, Tcl_WideInt l);
+JT_FN int jt_isbytes(Tcl_Interp *interp, Tcl_Obj *o);
+/* byte view of a bytes variable, refreshed as JT_UFRESH; fail: on an error */
+#define JT_BFRESH(interp, v, u, n, d, fail) do { if (d) { if (v) { \
+    (u) = Tcl_GetBytesFromObj((interp), (v), &(n)); if (!(u)) { fail; } } (d) = 0; } } while (0)
 
 JT_FN Tcl_WideInt jt_find(const Tcl_UniChar *nu, Tcl_Size nn, const Tcl_UniChar *hu, Tcl_Size hn);
 

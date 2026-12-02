@@ -240,6 +240,18 @@ JT_FN Tcl_Obj *jt_range(const Tcl_UniChar *u, Tcl_Size n, Tcl_WideInt f, Tcl_Wid
     return Tcl_NewUnicodeObj(u + f, (Tcl_Size)(l - f + 1));
 }
 
+JT_FN Tcl_Obj *jt_brange(const unsigned char *b, Tcl_Size n, Tcl_WideInt f, Tcl_WideInt l) {
+    if (f < 0) f = 0;
+    if (l >= n) l = n - 1;
+    if (f > l) return Tcl_NewObj();
+    return Tcl_NewByteArrayObj(b + f, (Tcl_Size)(l - f + 1));
+}
+
+JT_FN int jt_isbytes(Tcl_Interp *interp, Tcl_Obj *o) {
+    Tcl_Size n;
+    return Tcl_GetBytesFromObj(interp, o, &n) != NULL;
+}
+
 JT_FN Tcl_WideInt jt_find(const Tcl_UniChar *nu, Tcl_Size nn, const Tcl_UniChar *hu, Tcl_Size hn) {
     Tcl_Size i, j;
     if (nn == 0 || nn > hn) return -1;

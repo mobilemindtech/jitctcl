@@ -420,7 +420,7 @@ proc ::jitc::tcl::analyze::needIndex {P pc v what} {
 proc ::jitc::tcl::analyze::vtype {t} {
     switch -- $t {
         bool { return int }
-        string - list - dict - obj { return obj }
+        string - bytes - list - dict - obj { return obj }
         default { return $t }
     }
 }
@@ -1487,11 +1487,6 @@ proc ::jitc::tcl::analyze::OpName {op} {
 
 proc ::jitc::tcl::analyze::precheck {P} {
     set bc [dict get $P bc]
-    foreach p [dict get $P sig params] {
-        set t [dict get $p type]
-        if {$t eq "bytes"} { Err $P -1 "parameter type bytes is not supported yet" }
-    }
-    if {[dict get $P sig ret] eq "bytes"} { Err $P -1 "return type bytes is not supported yet" }
 }
 
 # Analyse all procs of a module.  procs: fq -> P.  Returns fq -> info.

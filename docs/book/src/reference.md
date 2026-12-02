@@ -22,7 +22,7 @@ module on the first call of any procedure of the module. See
   recursive procedures).
 - `-noinline`: never inline it.
 
-Types: `int`, `double`, `bool`, `char`, `string`, `list`, `dict`, `obj`,
+Types: `int`, `double`, `bool`, `char`, `string`, `bytes`, `list`, `dict`, `obj`,
 and `void` (return only).
 
 ## jit::compile

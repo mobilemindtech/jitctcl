@@ -53,12 +53,19 @@ Rules:
 | `bool` | 0/1 | accepts every Tcl boolean form on entry |
 | `char` | one Unicode code point | a string of exactly one character |
 | `string` | Unicode array | `string index` and `string length` are O(1) |
+| `bytes` | byte array | binary data: `string index/range/length` on the bytes |
 | `list` | Tcl list | elements are read without copying in loops |
 | `dict` | Tcl dict | |
 | `obj` | any Tcl value | the default for parameters without a hint |
 | `void` | (return only) | returns the empty string |
 
-`bytes` is reserved and not implemented yet.
+A `bytes` parameter must hold a byte sequence (characters up to `\xFF`,
+as `binary format` or a binary channel produce); anything else is Tcl's
+own error at the call. Indexing reads the byte array directly, without
+converting the data to a Unicode array, which is faster and keeps the
+value binary for the Tcl commands it goes to next. A `bytes` variable that
+is assigned something else later must still hold bytes when it is
+indexed.
 
 On entry, an argument is converted to its declared type once, with Tcl's
 own error message if it does not fit (`expected integer but got "abc"`).

@@ -287,7 +287,7 @@ as Tcl, or it fails loudly.**
 - **Glue code doesn't gain.** Code that mostly calls Tcl commands (regexp,
   string map, lsort) runs at about interpreter speed, sometimes a little
   slower when it passes variables by name in a loop.
-- **Missing pieces.** These include a `bytes` type, `dict for`, `tailcall`,
+- **Missing pieces.** These include `dict for`, `tailcall`,
   `switch` with escaped patterns, debugging information
   that maps machine code back to Tcl lines, and builds for macOS, Windows,
   and non-x86_64 platforms.

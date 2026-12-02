@@ -218,8 +218,19 @@ proc ::jitc::tcl::codegen::Obj {k v} {
 }
 
 # unicode view of a value: {pre u n post}
-proc ::jitc::tcl::codegen::Uni {k v} {
-    variable ucache
+# bytesOk: the caller also takes the byte view of a bytes variable (5th
+# element 1: u is unsigned char *); otherwise such a variable is read as
+# Unicode, which changes its representation: its byte view is refreshed
+proc ::jitc::tcl::codegen::Uni {k v {bytesOk 0}} {
+    variable ucache; variable bytesv
+    if {[K $v] eq "obj" && [HasA $v src] && [dict exists $bytesv [A $v src]]} {
+        set s [A $v src]
+        if {$bytesOk && [dict exists $ucache $s]} {
+            return [list "JT_BFRESH(interp, v$s, v${s}u, v${s}n, v${s}d, goto [label E_out]); " "v${s}u" "v${s}n" "" 1]
+        }
+        return [list "Tcl_Size _n$k; const Tcl_UniChar *_u$k = Tcl_GetUnicodeFromObj(v$s, &_n$k); " "_u$k" "_n$k" \
+                    [expr {[dict exists $ucache $s] ? " v${s}d = 1;" : ""}] 0]
+    }
     if {[K $v] eq "obj" && [HasA $v src] && [dict exists $ucache [A $v src]]} {
         set s [A $v src]
         return [list "JT_UFRESH(v$s, v${s}u, v${s}n, v${s}d); " "v${s}u" "v${s}n" ""]
@@ -453,6 +464,13 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     set targets [dict get $info targets]
     set calls [dict get $info calls]
     set ucache [dict get $info ucache]
+    # bytes parameters: their indexed view is the byte array (Uni)
+    variable bytesv {}
+    set k 0
+    foreach p [dict get $P sig params] {
+        if {[dict get $p type] eq "bytes" && [dict get $localT $k] eq "obj"} { dict set bytesv $k 1 }
+        incr k
+    }
     set fe [dict get $info fe]
     # locals that may be unset: obj ones use NULL, numeric ones a flag v<i>_ok
     variable nullable [dict get $info nullable]
@@ -924,8 +942,9 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 if {[K $top] eq "char"} {
                     append c "  $d = [E $k1 $top] < 0 ? 0 : 1;\n"
                 } elseif {[K $top] eq "obj" && [HasA $top src] && [dict exists $ucache [A $top src]]} {
-                    set sv [A $top src]
-                    append c "  JT_UFRESH(v$sv, v${sv}u, v${sv}n, v${sv}d); $d = v${sv}n;\n"
+                    # the cached view's length (a bytes variable's: its byte view)
+                    lassign [Uni $k1 $top 1] pre u nn post
+                    append c "  { $pre$d = $nn;$post }\n"
                 } else {
                     lassign [Obj $k1 $top] pre o post
                     append c "  { ${pre}Tcl_WideInt _r = Tcl_GetCharLength($o);$post[Drops [list $k1 $top]] $d = _r; }\n"
@@ -933,7 +952,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
             }
             strindex {
                 append c [Hz $pc [list [OE $k1 $top]]]
-                lassign [Uni $k2 $sec] pre u nn post
+                lassign [Uni $k2 $sec 1] pre u nn post
                 set ix [Index $k1 $top $nn]
                 append c "  { ${pre}Tcl_WideInt _i = $ix;[IndexCheck $ix _i $post] Tcl_WideInt _r = (_i >= 0 && _i < $nn) ? (Tcl_WideInt)$u\[_i\] : -1;$post[Drops [list $k2 $sec $k1 $top]] [slot $k2 char] = _r; }\n"
                 append c [RefreshFor]
@@ -941,16 +960,16 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
             strrange {
                 set k3 [expr {$n-3}]; set third [lindex $stack end-2]
                 append c [Hz $pc [list [OE $k2 $sec] [OE $k1 $top]]]
-                lassign [Uni $k3 $third] pre u nn post
+                lassign [Uni $k3 $third 1] pre u nn post b
                 set f [Index $k2 $sec $nn]; set l [Index $k1 $top $nn]
                 append c "  { ${pre}Tcl_WideInt _f = $f;[IndexCheck $f _f $post] Tcl_WideInt _l = $l;[IndexCheck $l _l $post]"
-                append c " Tcl_Obj *_r = jt_range($u, $nn, _f, _l); Tcl_IncrRefCount(_r);$post[Drops [list $k1 $top $k2 $sec $k3 $third]] [slot $k3 obj] = _r; }\n"
+                append c " Tcl_Obj *_r = [expr {$b eq 1 ? "jt_brange" : "jt_range"}]($u, $nn, _f, _l); Tcl_IncrRefCount(_r);$post[Drops [list $k1 $top $k2 $sec $k3 $third]] [slot $k3 obj] = _r; }\n"
                 append c [RefreshFor]
             }
             strrangeImm {
-                lassign [Uni $k1 $top] pre u nn post
+                lassign [Uni $k1 $top 1] pre u nn post b
                 lassign $a fspec lspec
-                append c "  { ${pre}Tcl_Obj *_r = jt_range($u, $nn, [IndexSpec $fspec $nn], [IndexSpec $lspec $nn]); Tcl_IncrRefCount(_r);$post[Drops [list $k1 $top]] [slot $k1 obj] = _r; }\n"
+                append c "  { ${pre}Tcl_Obj *_r = [expr {$b eq 1 ? "jt_brange" : "jt_range"}]($u, $nn, [IndexSpec $fspec $nn], [IndexSpec $lspec $nn]); Tcl_IncrRefCount(_r);$post[Drops [list $k1 $top]] [slot $k1 obj] = _r; }\n"
             }
             strcat {
                 set cnt [lindex $a 0]
@@ -1273,7 +1292,10 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         if {$t eq "num"} { append cc "  int v${v}t = 0; Tcl_WideInt v${v}i = 0; double v${v}d = 0.0;\n"; continue }
         if {$t eq "obj"} {
             append cc "  Tcl_Obj *v$v = NULL;\n"; lappend objvars v$v
-            if {[dict exists $ucache $v]} { append cc "  const Tcl_UniChar *v${v}u = NULL; Tcl_Size v${v}n = 0; int v${v}d = 1;\n" }
+            if {[dict exists $ucache $v]} {
+                set ut [expr {[dict exists $bytesv $v] ? "unsigned char" : "Tcl_UniChar"}]
+                append cc "  const $ut *v${v}u = NULL; Tcl_Size v${v}n = 0; int v${v}d = 1;\n"
+            }
         } else {
             append cc "  [ctype $t] v$v;\n"
         }
@@ -1289,6 +1311,11 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
             set box [dict getdef {int "Tcl_NewWideIntObj(p%d)" bool "Tcl_NewWideIntObj(p%d)" double "Tcl_NewDoubleObj(p%d)"
                                char "jt_box_char(p%d)"} [dict get [lindex [dict get $P sig params] $k] type] "p%d"]
             append cc "  v$k = [format $box $k]; Tcl_IncrRefCount(v$k);\n"
+            if {[dict get [lindex [dict get $P sig params] $k] type] eq "bytes"} {
+                # a bytes parameter must hold bytes (characters up to \xFF)
+                dict set labels E_out 1
+                append cc "  if (!jt_isbytes(interp, v$k)) goto E_out;\n"
+            }
             append cc [RefreshVar $k]
         } elseif {[dict get $localT $k] eq "num"} {
             set pt [vk [dict get [lindex [dict get $P sig params] $k] type]]

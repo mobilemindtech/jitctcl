@@ -239,4 +239,28 @@ test lit-1.1 {literals with NUL characters (held as C0 80 inside Tcl)} {
     } [list [list "a,b\0c"] {x,,y} {{}}]
 } {}
 
+test bytes-1.1 {bytes parameters: index, range and length on the byte array} -body {
+    difftest by1 {data:bytes} - {
+        set s 0; set n [string length $data]
+        for {set i 0} {$i < $n} {incr i} { set s [expr {($s * 31 + [scan [string index $data $i] %c]) & 0xffffffff}] }
+        list $s $n [string range $data 1 3] [string range $data end-1 end] [string index $data 99] \
+            [string first a $data] [string index $data 0]
+    } [list [list [binary format H* 00ff7f80616263]] [list abc] [list {}] [list [binary format c* {1 2 3 255}]]]
+} -result {}
+
+test bytes-1.3 {bytes: length then index with no call in between (one view)} -body {
+    difftest by3 {data:bytes} - {
+        set s 0; set n [string length $data]
+        for {set i 0} {$i < $n} {incr i} { if {[string index $data $i] eq "\x07"} { incr s } }
+        list $s $n
+    } [list [list [binary format c* {7 1 7 255 7 0}]] [list [string repeat "\x07a" 50]]]
+} -result {}
+
+test bytes-1.2 {a bytes parameter must hold bytes; return type bytes} -body {
+    jit::proc ::by2 {d:bytes} bytes { string range $d 1 end }
+    # the error is Tcl's own, as zlib gives it (its text changed in 9.1)
+    set tm [expr {[catch {zlib crc32 "a\u0100"} e] ? $e : "?"}]
+    list [::by2 [binary format H* 414243]] [catch {::by2 "a\u0100"} m] [expr {$m eq $tm}] [::by2 xyz]
+} -result {BC 1 1 yz}
+
 cleanupTests

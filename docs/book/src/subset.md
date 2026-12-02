@@ -65,7 +65,6 @@ the call.
 | `switch` with backslash escapes in patterns (`"\{"`) | Tcl doesn't compile that switch | `if`/`elseif` with `eq` |
 | `dict for`, `dict map`, `dict incr/lappend/append` on a variable | not implemented yet | `foreach {k v} $d`, `dict set` |
 | calling, from a `jit::proc`, a `jit::proc` that uses `upvar`/`uplevel` with a relative level | the callee needs its caller's Tcl frame | make the callee a plain proc, or pass and return values |
-| parameter or return type `bytes` | not implemented yet | `obj` |
 
 A module that contains a refused procedure does not compile. Either fix the
 procedure, move it to its own `-module`, wrap the fragment in

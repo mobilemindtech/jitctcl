@@ -63,6 +63,7 @@ extern void Tcl_AppendObjToObj(Tcl_Obj *objPtr, Tcl_Obj *appendObjPtr);
 extern int Tcl_DictObjPutKeyList(Tcl_Interp *interp, Tcl_Obj *dictPtr, Tcl_Size keyc, Tcl_Obj *const *keyv, Tcl_Obj *valuePtr);
 extern Tcl_Obj * Tcl_DuplicateObj(Tcl_Obj *objPtr);
 extern int Tcl_GetBoolFromObj(Tcl_Interp *interp, Tcl_Obj *objPtr, int flags, char *charPtr);
+extern unsigned char * Tcl_GetBytesFromObj(Tcl_Interp *interp, Tcl_Obj *objPtr, Tcl_Size *numBytesPtr);
 extern Tcl_Size Tcl_GetCharLength(Tcl_Obj *objPtr);
 extern int Tcl_GetDoubleFromObj(Tcl_Interp *interp, Tcl_Obj *objPtr, double *doublePtr);
 extern Tcl_Obj * Tcl_GetObjResult(Tcl_Interp *interp);
