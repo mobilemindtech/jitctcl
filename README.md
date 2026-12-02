@@ -112,6 +112,21 @@ tclsh9.0 bench/tcllib.tcl ?TCLLIB_MODULES? ?case ...?
 
 Every test runs compiled and interpreted and compares the results.
 
+## Future work
+
+- Integers beyond 64 bits (Tcl's bignums): today an overflow error; it keeps
+  tcllib's md5, sha1, and crc32 from compiling.
+- `dict update` and `dict with`.
+- The rest of tcllib's refusals (2.4%): `vwait`/`trace` on locals, more
+  operations on linked variables (`dict set` on an `upvar`), `info
+  args/body/default/vars`.
+- `errorInfo` names the procedure qualified (Tcl: as it was called), and the
+  first call, which compiles the module, adds one `invoked from within` line.
+- An MSVC build on Windows (MinGW-w64 works), DWARF for gdb, and unbounded
+  tailcall chains on the `jitc` backend.
+- Compiled regular expressions: csv and json spend their time in Tcl's regex
+  engine.
+
 ## Documents
 
 - [The book](docs/book/src/SUMMARY.md): user guide, reference, and design

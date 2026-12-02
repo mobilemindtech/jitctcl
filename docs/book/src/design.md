@@ -287,10 +287,12 @@ as Tcl, or it fails loudly.**
 - **Glue code doesn't gain.** Code that mostly calls Tcl commands (regexp,
   string map, lsort) runs at about interpreter speed, sometimes a little
   slower when it passes variables by name in a loop.
-- **Missing pieces.** These include `dict update`/`dict with`,
-  source-level debugging of compiled code (gdb sees no line information;
-  `errorInfo` and `perf` profiles do name the Tcl commands and procedures),
-  and an MSVC build on Windows (MinGW-w64 works).
+- **Missing pieces.** These include integers beyond 64 bits (an overflow
+  error instead of Tcl's bignums), `dict update`/`dict with`, `vwait` and
+  `trace` on locals, source-level debugging of compiled code (gdb sees no
+  line information; `errorInfo` and `perf` profiles do name the Tcl
+  commands and procedures), and an MSVC build on Windows (MinGW-w64 works).
+  The README lists them as future work.
 - **A transparent JIT** that compiles ordinary `proc`s without being asked
   would need hooks in the Tcl core. It is out of scope; jitc-tcl deliberately
   works as a package.

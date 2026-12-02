@@ -1890,3 +1890,22 @@ macOS arm64 (`macos-latest`) e x86_64 (`macos-15-intel`) e Windows x86_64
   Windows) com o diretório `jitc-tcl<versão>`, pronto para ir num
   diretório do `auto_path`. O release leva esses pacotes, o código-fonte
   e a seção da versão do `NEWS.md`.
+
+## 43. Trabalhos futuros
+
+Deixados para depois da 0.1, por ordem de impacto:
+
+1. Inteiros além de 64 bits: hoje erro de overflow onde o Tcl promove para
+   bignum; impede md5, sha1 e crc32 do tcllib. Um caminho lento com
+   `mp_int` (via Tcl_Obj) quando a operação transborda.
+2. `dict update` / `dict with`.
+3. As 86 recusas do tcllib (2,4%): `vwait`/`trace` em locais (32),
+   operações em variáveis ligadas como `dict set` num `upvar` (22),
+   `info args/body/default/vars` (16).
+4. errorInfo: o nome da proc sai qualificado (o Tcl usa o nome da
+   chamada); a primeira chamada, que compila o módulo (`Trigger` com
+   `tailcall`), acrescenta um `invoked from within`.
+5. Build MSVC no Windows, DWARF para gdb, cadeias de tailcall sem limite
+   no backend jitc (o `bind` dele não é NR).
+6. Expressões regulares compiladas: csv e json gastam o tempo no motor de
+   regex do Tcl.
