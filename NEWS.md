@@ -1,0 +1,31 @@
+# jitc::tcl release notes
+
+## 0.1 — first release
+
+jitc::tcl compiles a typed subset of Tcl 9 procedures to native code through
+C and [MIR](https://github.com/vnmakarov/mir). `jit::proc` is a drop-in
+`proc`; type annotations on parameters (`n:int`, `s:string`, ...) are
+optional.
+
+- **Coverage**: 3525 of tcllib 2.0's 3611 procedures (97.6%) compile
+  without any annotation and behave as interpreted; the rest are refused
+  with a message naming the construct.
+- **Speed**: numeric kernels 21–150x faster than the interpreter;
+  unmodified tcllib packages up to 5x (sha256), 3.9x (aes), 2.6x (blowfish);
+  a tail-recursive loop 400x.
+- **Language**: arithmetic with Tcl's semantics (64-bit, with an overflow
+  error), strings and Unicode indexing, lists, dicts (`dict for`/`map`/`set`/
+  `incr`/`lappend`/`append`), arrays, `foreach`/`lmap`, `switch` (also with
+  escaped patterns), `catch`/`try`/`throw`, `return -code/-level`,
+  `tailcall`, `regexp`/`regsub`, `upvar`/`global`/`variable`, `uplevel`,
+  `eval`/`subst`, `{*}`; any other command is called through Tcl.
+- **Calls**: direct C calls inside a module, inlining, and specialized
+  variants of untyped procedures for typed callers.
+- **Tools**: `jit::report`, `jit::dump`, a compile cache on disk,
+  `jit::memtime` (time and allocations), `errorInfo` as Tcl writes it, and
+  a perf map for Linux `perf` (`-perfmap`).
+- **Platforms**: Linux (x86_64, aarch64), macOS (arm64, x86_64), Windows
+  (x86_64, MinGW-w64); Tcl 9.0 and 9.1, one binary for any of them.
+
+Packages below: unpack into a directory on `auto_path`. Documentation:
+https://mobilemindtech.github.io/jitctcl/

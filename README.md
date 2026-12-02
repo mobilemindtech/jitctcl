@@ -74,6 +74,14 @@ jit::report fib            ;# where compiled code calls back into Tcl
 jit::configure -onfail interp
 ```
 
+## Installing
+
+Prebuilt packages for Linux (x86_64, aarch64), macOS (arm64, x86_64), and
+Windows (x86_64) are attached to each
+[release](https://github.com/mobilemindtech/jitctcl/releases): unpack one
+into a directory on your Tcl's `auto_path` (or add its parent to it) and
+`package require jitc::tcl`.
+
 ## Building
 
 Requires Tcl 9.0 or 9.1, a C compiler, and git. CI tests Tcl 9.0.0, 9.0.4, and
@@ -82,10 +90,13 @@ x86_64), and Windows (x86_64, MinGW-w64 under MSYS2); one build of the library
 works with any Tcl 9.
 
 ```sh
-cd native && make      # fetches MIR at a pinned commit, builds lib/libjtmir.so
+make                   # fetches MIR at a pinned commit, builds lib/libjtmir.so
+make test              # the test suites
+make install           # into the Tcl's auto_path; PKGDIR=... DESTDIR=... to change
 ```
 
-Then put `lib/` on your `auto_path` and `package require jitc::tcl`. The
+`TCLSH=tclsh9.1` builds and installs for another Tcl. Or skip the install and
+put `lib/` on your `auto_path`. The
 [jitc](https://github.com/cyanogilvie/jitc) package can be used as an
 alternative backend (`jit::configure -backend jitc` or `JT_BACKEND=jitc`).
 

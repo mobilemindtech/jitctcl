@@ -1,0 +1,136 @@
+# On a tag vX.Y: builds the package on every platform (Tcl 9.0.4 from
+# source, for its headers and stub library: the binary works with any
+# Tcl 9), checks it with tools/smoke.tcl, and publishes a GitHub release
+# with one archive per platform, ready to unpack on auto_path, and the
+# notes of NEWS.md for that version.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  TCL_VERSION: '9.0.4'
+jobs:
+  unix:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, name: linux-aarch64 }
+          - { os: macos-latest, name: macos-arm64 }
+          - { os: macos-15-intel, name: macos-x86_64 }
+    env:
+      TCL_PREFIX: ${{ github.workspace }}/../tcl
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache Tcl
+        id: tcl-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.TCL_PREFIX }}
+          key: tcl-${{ env.TCL_VERSION }}-${{ matrix.os }}-v1
+
+      - name: Build Tcl
+        if: steps.tcl-cache.outputs.cache-hit != 'true'
+        run: |
+          tag=core-$(echo "$TCL_VERSION" | tr . -)
+          curl -sSL "https://github.com/tcltk/tcl/archive/refs/tags/$tag.tar.gz" | tar xz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/tcl-$tag/unix"
+          ./configure --prefix="$TCL_PREFIX" > /dev/null
+          make -j"$(getconf _NPROCESSORS_ONLN)" > /dev/null
+          make install > /dev/null
+
+      - name: Build and package
+        run: |
+          tclsh=$(ls "$TCL_PREFIX"/bin/tclsh9.* | head -1)
+          export LD_LIBRARY_PATH="$TCL_PREFIX/lib" DYLD_LIBRARY_PATH="$TCL_PREFIX/lib"
+          version=$(sed -n 's/^package provide jitc::tcl //p' lib/jitctcl.tcl)
+          make TCLSH="$tclsh"
+          "$tclsh" tools/smoke.tcl
+          make install TCLSH="$tclsh" DESTDIR="$RUNNER_TEMP/stage" PKGDIR=/jitc-tcl$version
+          cp LICENSE README.md "$RUNNER_TEMP/stage/jitc-tcl$version/"
+          tar -czf "jitc-tcl-$version-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP/stage" "jitc-tcl$version"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.name }}
+          path: jitc-tcl-*.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            make git tar zip
+            mingw-w64-x86_64-gcc
+
+      - name: Cache Tcl
+        id: tcl-cache
+        uses: actions/cache@v6
+        with:
+          path: C:/tcl
+          key: tcl-${{ env.TCL_VERSION }}-windows-mingw64-v1
+
+      - name: Build Tcl
+        if: steps.tcl-cache.outputs.cache-hit != 'true'
+        run: |
+          tag=core-$(echo "$TCL_VERSION" | tr . -)
+          curl -sSL "https://github.com/tcltk/tcl/archive/refs/tags/$tag.tar.gz" | tar xz -C /tmp
+          cd "/tmp/tcl-$tag/win"
+          ./configure --prefix=/c/tcl --enable-64bit > /dev/null
+          make -j4 > /dev/null
+          make install > /dev/null
+
+      - name: Build and package
+        run: |
+          export PATH="/c/tcl/bin:$PATH"
+          tclsh=$(ls /c/tcl/bin/tclsh9*.exe | head -1)
+          version=$(sed -n 's/^package provide jitc::tcl //p' lib/jitctcl.tcl)
+          make TCLSH="$tclsh"
+          "$tclsh" tools/smoke.tcl
+          make install TCLSH="$tclsh" DESTDIR="$PWD/stage" PKGDIR=/jitc-tcl$version
+          cp LICENSE README.md "stage/jitc-tcl$version/"
+          (cd stage && zip -qr "../jitc-tcl-$version-windows-x86_64.zip" "jitc-tcl$version")
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: windows-x86_64
+          path: jitc-tcl-*.zip
+
+  publish:
+    needs: [unix, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          # the section of NEWS.md for this version
+          awk -v v="$version" '$0 ~ "^## " {p = ($2 == v)} p' NEWS.md > notes.md
+          git archive --format=tar.gz --prefix="jitc-tcl-$version/" -o "dist/jitc-tcl-$version-src.tar.gz" HEAD
+          gh release create "$tag" dist/* --title "jitc::tcl $version" --notes-file notes.md

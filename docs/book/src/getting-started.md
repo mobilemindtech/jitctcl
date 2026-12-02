@@ -1,5 +1,20 @@
 # Getting started
 
+## Installing a release
+
+Each [release](https://github.com/mobilemindtech/jitctcl/releases) has a
+prebuilt package per platform: Linux (x86_64, aarch64), macOS (arm64,
+x86_64), and Windows (x86_64). Unpack it into a directory on your Tcl's
+`auto_path`, such as `/usr/local/lib/tcl9.0`, or add the directory you
+unpacked it in:
+
+```tcl
+lappend auto_path /path/to/dir      ;# the directory holding jitc-tcl0.1/
+package require jitc::tcl
+```
+
+One package works with any Tcl 9.0.x or 9.1.x.
+
 ## Building the backend
 
 The default backend, `libjtmir`, is a small C library built on
@@ -24,8 +39,12 @@ Windows, build in an MSYS2 MinGW-w64 shell (`mingw-w64-x86_64-gcc`, `make`,
 `git`) against a Tcl built there; `tools/smoke.tcl` checks a new build
 stage by stage.
 
-The package itself is plain Tcl in `lib/`. Put that directory on your
-`auto_path`:
+`make install` (from the top directory) installs the package into a directory
+on that Tcl's `auto_path`; `PKGDIR=...` chooses another, and `DESTDIR=...`
+stages it for packaging. `make test` runs the test suites.
+
+Or use the checkout directly: the package itself is plain Tcl in `lib/`. Put
+that directory on your `auto_path`:
 
 ```tcl
 lappend auto_path /path/to/jitctcl/lib
