@@ -12,8 +12,15 @@ namespace eval ::jitc::tcl {
     variable dir [file dirname [file normalize [info script]]]
     variable registry {}      ;# fq -> dict {sig ns module}
     variable modules {}       ;# module -> dict {procs {fq ...} state stubs|compiled|interp csrc {} infos {} cdef {}}
-    variable config {-enable 1 -onfail error -opt -O2}
-    variable available [expr {![catch {package require jitc 0.9}]}]
+    variable config {-enable 1 -onfail error -opt -O2 -backend jitc}
+    # backends: jitc (package), or the c2mir prototype (research/c2mir-proto,
+    # loaded from $JT_C2MIR)
+    variable backends {}
+    if {![catch {package require jitc 0.9}]} { lappend backends jitc }
+    if {[info exists ::env(JT_C2MIR)] && ![catch {load $::env(JT_C2MIR) C2mir}]} { lappend backends c2mir }
+    if {[llength $backends]} { dict set config -backend [lindex $backends 0] }
+    if {[info exists ::env(JT_BACKEND)] && $::env(JT_BACKEND) in $backends} { dict set config -backend $::env(JT_BACKEND) }
+    variable available [expr {[llength $backends] > 0}]
     variable seq 0
 }
 
@@ -202,9 +209,18 @@ proc ::jitc::tcl::CompileModule {module} {
         # kept for inspection (jit::dump, failed compilations)
         dict set modules $module csrc $csrc
         # compile (and resolve every entry point) before replacing any command
-        jitc::symbols $cdef
-        dict for {fq P} $procs {
-            Install $fq [list jitc::bind $fq $cdef JTC[dict get $P idx]]
+        if {[dict get $config -backend] eq "c2mir"} {
+            set level [string trimleft [dict get $config -opt] -O]
+            set h [c2mir::compile "#include <tcl.h>\n[dict get $cdef code]" -O $level]
+            dict for {fq P} $procs {
+                Install $fq [list c2mir::bind $fq $h JTC[dict get $P idx]]
+            }
+            c2mir::release $h
+        } else {
+            jitc::symbols $cdef
+            dict for {fq P} $procs {
+                Install $fq [list jitc::bind $fq $cdef JTC[dict get $P idx]]
+            }
         }
     } on error {msg opts} {
         if {[dict get $config -onfail] eq "interp"} {

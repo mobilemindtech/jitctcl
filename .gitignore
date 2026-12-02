@@ -8,3 +8,5 @@ build/
 *.o
 jt_lint/
 research/tcllib-survey/out/
+research/c2mir-proto/mir/
+research/c2mir-proto/*.so

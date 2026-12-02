@@ -386,7 +386,8 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         set out [dict get $outs $pc]
         set n [llength $stack]
         set T [lmap v $stack {K $v}]
-        if {[dict exists $targets $pc]} { append body "L$pc:\n" }
+        # "L: ;" -- a declaration may follow, which only C23 allows after a label
+        if {[dict exists $targets $pc]} { append body "L$pc: ;\n" }
         append body "  /* $pc: $op $a */\n"
         set nx [dict getdef $nextOf $pc ""]
         set top [lindex $stack end]; set k1 [expr {$n-1}]
