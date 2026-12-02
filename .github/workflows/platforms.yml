@@ -52,6 +52,9 @@ jobs:
       - name: Build the MIR backend
         run: make -C native TCLSH="$TCLSH"
 
+      - name: Smoke test
+        run: '"$TCLSH" tools/smoke.tcl'
+
       - name: Tests
         run: '"$TCLSH" tests/all.tcl'
 
@@ -97,6 +100,9 @@ jobs:
 
       - name: Build the MIR backend
         run: make -C native TCLSH="$TCLSH"
+
+      - name: Smoke test
+        run: '"$TCLSH" tools/smoke.tcl'
 
       - name: Tests
         run: '"$TCLSH" tests/all.tcl'
