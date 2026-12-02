@@ -5,6 +5,7 @@
 #   jit::compile ?module ...?
 #   jit::dump c|mir|types procName
 #   jit::report procName
+#   jit::tcl ?varNames? script
 #   jit::configure ?-option ?value? ...?
 #
 # See docs/design.md.
@@ -31,7 +32,7 @@ foreach f {signature frontend analyze codegen} {
 }
 
 namespace eval ::jit {
-    namespace export proc compile dump configure report
+    namespace export proc compile dump configure report tcl
 }
 
 proc ::jit::proc {name arglist args} {
@@ -40,6 +41,22 @@ proc ::jit::proc {name arglist args} {
 proc ::jit::compile {args} {
     if {![llength $args]} { set args [dict keys $::jitc::tcl::modules] }
     foreach m $args { ::jitc::tcl::CompileModule $m }
+}
+# jit::tcl ?varNames? script -- run script interpreted.  Inside a jit::proc
+# the compiler turns it into a call out to Tcl that mirrors the named
+# variables (all locals named in the script if varNames is omitted) into the
+# frame the script runs in, and reads them back afterwards (§22).
+proc ::jit::tcl {args} {
+    if {[llength $args] ni {1 2}} {
+        return -code error {wrong # args: should be "jit::tcl ?varNames? script"}
+    }
+    set code [catch {uplevel 1 [lindex $args end]} r opts]
+    if {$code in {2 3 4}} {
+        return -code error -errorcode {JITC TCL ESCAPECODE} \
+            "[lindex {- - return break continue} $code] inside jit::tcl is not supported"
+    }
+    dict incr opts -level
+    return -options $opts $r
 }
 proc ::jit::dump {what name} {
     set fq [::jitc::tcl::Qualify [uplevel 1 {namespace current}] $name]

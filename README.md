@@ -49,6 +49,7 @@ fib 25                    ;# compila o módulo na 1ª chamada, depois roda nativ
 jit::dump types fib       ;# return int variables {n int}
 jit::dump c fib           ;# C gerado
 jit::report fib          ;# chamadas e saídas para o Tcl, com linha
+# jit::tcl ?nomes? script: um trecho interpretado dentro de um jit::proc
 jit::configure -onfail interp   ;# se não compilar, roda interpretado (com aviso)
 ```
 

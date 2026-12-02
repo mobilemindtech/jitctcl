@@ -1039,3 +1039,36 @@ string e o número é encaixotado na aresta.
 
 2370 → **2575 procs compilando (71,3%)**. As recusas por `catch`/`try` (189)
 sumiram.
+
+## 22. Escotilha: jit::tcl
+
+`jit::tcl ?nomes? script` roda `script` interpretado, no meio de um
+`jit::proc`, para o que o compilador recusa (`uplevel`, `subst`, `eval`,
+arrays locais…) sem ter de mover o trecho para uma `proc` à parte.
+
+```tcl
+jit::proc f {s} {
+    set n [string length $s]          ;# compilado
+    jit::tcl {s count} {              ;# interpretado
+        foreach c [split $s ""] { incr tmp($c) }
+        set count [array size tmp]
+    }
+    list $n $count                    ;# compilado, vê o novo count
+}
+```
+
+- O compilador trata a chamada como uma saída para o Tcl (§16) com
+  espelhamento de variáveis (§20). As locais listadas em `nomes` (ou, se a
+  lista for omitida, todo identificador do script que seja nome de uma
+  local) são criadas no quadro da chamada; o script roda nesse quadro
+  (`uplevel 1`), e os valores finais voltam para as variáveis em C (as
+  apagadas ficam não definidas). Variáveis ligadas (`variable`, `upvar`)
+  com esses nomes são ligadas no quadro.
+- O resultado de `jit::tcl` é o do script; erros propagam com a mensagem e
+  o `errorCode` do script. `return`, `break` e `continue` dentro do script
+  são erro (`JITC TCL ESCAPECODE`): afetariam só o quadro descartável.
+- Com um script calculado, a lista de nomes é obrigatória.
+- Fora de um `jit::proc`, `jit::tcl` só roda o script no quadro de quem a
+  chamou. O mesmo código vale como Tcl comum.
+- `jit::report` lista o `jit::tcl` entre as saídas, e `-strict` o recusa,
+  como qualquer saída.

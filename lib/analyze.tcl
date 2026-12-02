@@ -187,6 +187,21 @@ proc ::jitc::tcl::analyze::CatchAt {bc pc} {
     return $best
 }
 
+# jit::tcl ?varNames? script: the variables to mirror, as literal words for
+# Mirrors -- the listed names, or every identifier of the script
+proc ::jitc::tcl::analyze::EscapeHatchNames {P pc argv} {
+    if {[llength $argv] == 2} {
+        set nl [lindex $argv 0]
+        if {![HasA $nl text]} { Err $P $pc "jit::tcl: the variable names must be a literal list" }
+        set names [A $nl text]
+    } else {
+        set sc [lindex $argv end]
+        if {![HasA $sc text]} { Err $P $pc "jit::tcl: with a computed script, list the variables it uses (jit::tcl {names} \$script)" }
+        set names [lsort -unique [regexp -all -inline {[A-Za-z_][A-Za-z0-9_]*} [A $sc text]]]
+    }
+    lmap n $names { V obj text $n }
+}
+
 # absolute name of a namespace variable named in proc namespace ns
 proc ::jitc::tcl::analyze::NsVarName {ns name} {
     if {[string match ::* $name]} { return $name }
@@ -988,7 +1003,9 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                         if {[lindex $res 0] eq "escape"} {
                             # locals passed by name: mirrored into the call's frame and
                             # read back after it (they may be set or unset by it)
-                            set mi [Mirrors $P $localT [lrange $words 1 end]]
+                            set margs [lrange $words 1 end]
+                            if {[lindex $res 1] in {jit::tcl ::jit::tcl}} { set margs [EscapeHatchNames $P $pc $margs] }
+                            set mi [Mirrors $P $localT $margs]
                             if {[llength [dict get $mi locals]] || [llength [dict get $mi links]]} {
                                 dict set mirrors $pc $mi
                                 foreach v [dict get $mi locals] {
