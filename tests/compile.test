@@ -188,10 +188,10 @@ test err-1.5 {untyped parameter used as a number} {
 test err-1.6 {numbers and strings in one variable} {
     difftest str {n:int} - { set s "abc"; if {$n} { set s $n }; append s x; return $s } {{0} {7}}
 } {}
-test err-1.7 {switch with escaped patterns is not compiled by Tcl} {
-    compileError ctch {s:string} { switch -- $s { "\t" { return tab } default { return other } } }
-} {{JITC TCL COMPILE} {jit::proc ::ce::ctch::ctch: this switch was not compiled by Tcl (patterns with backslash escapes such as "\t" or "\{" prevent it); use if/elseif with eq, or patterns without escapes
-    at line 1: switch -- $s { "\t" { return tab } default { return other } }}}
+test err-1.7 {switch with escaped patterns as separate words is not compiled by Tcl} {
+    compileError ctch {s:string} { switch -- $s "\t" { return tab } default { return other } }
+} {{JITC TCL COMPILE} {jit::proc ::ce::ctch::ctch: this switch was not compiled by Tcl (patterns with backslash escapes such as "\t", given as separate words or with -matchvar/-indexvar); put the patterns and bodies in one braced list, or use if/elseif
+    at line 1: switch -- $s "\t" { return tab } default { return other }}}
 test err-1.8 {declared int but returns double} {
     compileError rdbl {n:int} int { expr {$n / 2.0} }
 } {{JITC TCL COMPILE} {jit::proc ::ce::rdbl::rdbl: declared to return int but returns double}}
@@ -207,7 +207,7 @@ test life-1.1 {lazy compile and redefinition} -body {
 } -result {1 compiled stubs 2}
 test life-1.2 {-onfail interp falls back to Tcl} -body {
     jit::configure -onfail interp
-    namespace eval ::dt::of { jit::proc of {s:string} { switch -- $s { "\t" { return 1 } }; string length $s } }
+    namespace eval ::dt::of { jit::proc of {s:string} { switch -- $s "\t" { return 1 }; string length $s } }
     set r [::dt::of::of hello]
     jit::configure -onfail error
     list $r [dict get $::jitc::tcl::modules ::dt::of state]
@@ -218,5 +218,38 @@ test life-1.3 {-enable 0 defines plain procs} -body {
     jit::configure -enable 1
     list [::dt::en::en 21] [info args ::dt::en::en]
 } -result {42 {a b}}
+
+test swesc-1.1 {switch with escaped patterns in a braced list: rewritten as if/elseif, same results as Tcl} -body {
+    set defs {
+        proc lex {s} {
+            set r {}
+            foreach c [split $s ""] {
+                switch -exact -- $c {
+                    "\{" { lappend r open }
+                    "\}" { lappend r close }
+                    "\t" - " " { continue }
+                    "\\" { lappend r bs }
+                    "q" { break }
+                    default { lappend r $c }
+                }
+            }
+            return $r
+        }
+        proc gl {s} { switch -glob -nocase -- [string range $s 0 1] {"\\*" {return star} "a\t*" {return atab} "B*" {return b} default {return none}} }
+        proc rx {s} { set x [switch -regexp -- $s {"^\\d+$" {set _ num} "^\[a-z\]+$" {set _ word}}]; return "<$x>" }
+        proc last {s} { switch -- $s {"\n" {return nl} "x" - default {return dflt}} }
+        proc nested {a b} { switch -- $a {"\{" { switch -- $b {"\}" {return both} default {return first}} } default {return none}} }
+    }
+    namespace eval ::swi $defs
+    namespace eval ::swj [string map {"proc " "jit::proc "} $defs]
+    set bad {}
+    foreach c [list [list lex "a{ b}\t\\cqzz"] [list gl "*x"] [list gl "a\tz"] [list gl bx] [list gl zz] [list rx 123] [list rx abc] [list rx "?"] \
+                   [list last "\n"] [list last x] [list last y] [list nested "\{" "\}"] [list nested "\{" x] [list nested x x]] {
+        set a [list [catch {::swi::[lindex $c 0] {*}[lrange $c 1 end]} m] $m]
+        set b [list [catch {::swj::[lindex $c 0] {*}[lrange $c 1 end]} m] $m]
+        if {$a ne $b} { lappend bad $c $a $b }
+    }
+    list $bad [lmap p {gl rx last nested} {dict get [jit::report ::swj::$p] escapes}]
+} -result {{} {0 0 0 0}}
 
 cleanupTests

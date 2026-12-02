@@ -67,7 +67,7 @@ the call.
 | `info frame`, `info locals`, `info vars` | inspect the proc's frame | `jit::tcl` hatch or a plain proc |
 | `vwait`, `trace` on a local | need a Tcl variable that lives in a frame | use a namespace variable |
 | a call, inside a loop, of a `jit::proc` that may `return -code break`/`continue` | the loop would have to be left from the middle of the call | a plain proc, or `catch` around the call |
-| `switch` with backslash escapes in patterns (`"\{"`) | Tcl doesn't compile that switch | `if`/`elseif` with `eq` |
+| `switch` with backslash escapes in patterns given as separate words, or with `-matchvar`/`-indexvar` | Tcl doesn't compile that switch (the form with one braced list of patterns is rewritten as `if`/`elseif` and compiles) | one braced list, or `if`/`elseif` with `eq` |
 | calling, from a `jit::proc`, a `jit::proc` that uses `upvar`/`uplevel` with a relative level | the callee needs its caller's Tcl frame | make the callee a plain proc, or pass and return values |
 
 A module that contains a refused procedure does not compile. Either fix the
@@ -78,6 +78,6 @@ procedure, move it to its own `-module`, wrap the fragment in
 ## Coverage on real code
 
 As a check of coverage, every procedure of tcllib 2.0 (3611 procs, no type
-annotations) was declared as a `jit::proc` and compiled: **3501 compile
-(96.9%)** and none triggers a compiler error. The rest use the constructs in
+annotations) was declared as a `jit::proc` and compiled: **3525 compile
+(97.6%)** and none triggers a compiler error. The rest use the constructs in
 the table above.

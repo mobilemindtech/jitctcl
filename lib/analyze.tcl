@@ -456,7 +456,7 @@ proc ::jitc::tcl::analyze::resolve {P pc name registry argv} {
         return [list escape ::tcl::mathfunc::$fn]
     }
     if {$name eq "switch"} {
-        Err $P $pc "this switch was not compiled by Tcl (patterns with backslash escapes such as \"\\t\" or \"\\\{\" prevent it); use if/elseif with eq, or patterns without escapes"
+        Err $P $pc "this switch was not compiled by Tcl (patterns with backslash escapes such as \"\\t\", given as separate words or with -matchvar/-indexvar); put the patterns and bodies in one braced list, or use if/elseif"
     }
     set ns [dict get $P ns]
     if {[string match ::* $name]} {

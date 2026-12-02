@@ -1696,3 +1696,43 @@ pilha ajustada).
 
 Levantamento do tcllib: 3474 → 3501 procs compilam (96,9%), nenhum erro
 de compilador.
+
+## 36. switch com padrões escapados; upvar com nome só repassado
+
+### switch
+
+O Tcl não compila `switch` cujos padrões têm escapes (`"\{"`, `"\t"`):
+o comando vira `invokeStk` e os corpos ficam como texto. Em vez de
+chamar o `switch` do Tcl (os corpos precisariam das variáveis num frame
+e `return`/`break` dentro deles virariam códigos), o `frontend::load`
+reescreve o texto do comando como `if/elseif` antes de pedir o
+bytecode, e repete até não sobrar nenhum (switch aninhados):
+
+- forma aceita: `switch ?-exact|-glob|-regexp? ?-nocase? ?--? valor {padrão corpo ...}`,
+  com a lista entre chaves; o valor é uma palavra (`$v`, `[cmd]`,
+  `$a(i)`, literal);
+- cada padrão vira `[string equal ?-nocase? $v P]`, `[string match
+  ?-nocase? P $v]` ou `[regexp ?-nocase? -- P $v]`, com P citado por
+  `list`; `-` junta condições com `||`; `default` só como último padrão
+  vira `else`;
+- valor que não é leitura simples de variável vai antes para a local
+  `__jt_switch` (avaliado uma vez, como no switch);
+- o resultado do `if` é o do corpo escolhido, ou "" — o mesmo do switch,
+  também dentro de `[...]`.
+
+Ficam recusadas a forma com padrões em palavras separadas, `-matchvar`
+e `-indexvar`. Os números de linha de erros dentro desses corpos se
+referem ao texto reescrito.
+
+### upvar $nome v
+
+`upvar $nome v` (nível ou nome calculado) também não é compilado pelo
+Tcl, e se `v` só aparece como nome passado a comandos (`cmd v`), ele nem
+é local compilada: o `upvar` sumia e o comando escrevia num frame
+temporário (bug antigo; o json do tcllib, com `parseObjectMembers`
+compilada, devolvia objetos vazios). O frontend agora acrescenta uma
+local sintética para cada nome literal desses `upvar`; o link e o
+espelhamento (`_ln`) passam a existir.
+
+Levantamento do tcllib: 3501 → 3525 procs compilam (97,6%), nenhum erro
+de compilador.

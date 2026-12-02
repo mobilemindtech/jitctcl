@@ -48,7 +48,14 @@ proc ::jitc::tcl::frontend::supported {} {
 # compilation as a proc body, without defining any helper command).
 proc ::jitc::tcl::frontend::load {arglist body ns} {
     supported
-    set d [tcl::unsupported::getbytecode lambda [list $arglist $body $ns]]
+    # a switch Tcl does not compile (patterns with backslash escapes) is
+    # rewritten as if/elseif, which it does (design.md §36)
+    for {set n 0} {$n < 1000} {incr n} {
+        set d [tcl::unsupported::getbytecode lambda [list $arglist $body $ns]]
+        set nb [RewriteSwitch $body $d]
+        if {$nb eq ""} break
+        set body $nb
+    }
     set ins {}
     dict for {pc i} [dict get $d instructions] {
         set op [lindex $i 0]
@@ -70,6 +77,13 @@ proc ::jitc::tcl::frontend::load {arglist body ns} {
         lassign $v flags name
         lappend vars [dict create name $name flags $flags]
     }
+    # upvar with a computed level-or-name (upvar $n v) is not compiled, and
+    # a v the body uses only as a name passed to commands is no compiled
+    # local: one is added, so the link exists and those commands see it
+    set names [lmap v $vars {dict get $v name}]
+    foreach n [UpvarNames $d] {
+        if {$n ni $names} { lappend vars [dict create name $n flags {}]; lappend names $n }
+    }
     # command map for error messages: innermost command wins
     set cmds {}
     foreach c [dict get $d commands] {
@@ -79,6 +93,127 @@ proc ::jitc::tcl::frontend::load {arglist body ns} {
     dict create ins $ins lits [dict get $d literals] vars $vars \
         exceptions [dict get $d exception] cmds $cmds body $body \
         aux [dict get $d auxiliary]
+}
+
+# The literal words of the upvar commands Tcl left uncompiled that may be
+# local names
+proc ::jitc::tcl::frontend::UpvarNames {d} {
+    set lits [dict get $d literals]
+    set ins [dict get $d instructions]
+    set out {}
+    dict for {pc i} $ins {
+        if {![regexp {^push[14]? @(\d+)$} $i -> li] || [lindex $lits $li] ni {upvar ::upvar}} continue
+        set best ""; set bl inf
+        foreach c [dict get $d commands] {
+            if {$pc >= [dict get $c codefrom] && $pc <= [dict get $c codeto]
+                    && [dict get $c codeto] - [dict get $c codefrom] < $bl} {
+                set best $c; set bl [expr {[dict get $c codeto] - [dict get $c codefrom]}]
+            }
+        }
+        if {$best eq "" || ![string match upvar* [string trimleft [dict get $best script] :]]} continue
+        dict for {q j} $ins {
+            if {$q <= $pc || $q > [dict get $best codeto]} continue
+            if {[regexp {^push[14]? @(\d+)$} $j -> lj] && [regexp {^[A-Za-z_]\w*$} [lindex $lits $lj]]} {
+                lappend out [lindex $lits $lj]
+            }
+        }
+    }
+    lsort -unique $out
+}
+
+# The body with one switch command that Tcl left uncompiled (it pushes the
+# word "switch" and invokes the command) written as if/elseif; "" if none
+# can be.
+proc ::jitc::tcl::frontend::RewriteSwitch {body d} {
+    set lits [dict get $d literals]
+    set cands {}
+    dict for {pc i} [dict get $d instructions] {
+        if {![regexp {^push[14]? @(\d+)$} $i -> li] || [lindex $lits $li] ne "switch"} continue
+        # the innermost command around the push
+        set best ""; set bl inf
+        foreach c [dict get $d commands] {
+            if {$pc >= [dict get $c codefrom] && $pc <= [dict get $c codeto]
+                    && [dict get $c codeto] - [dict get $c codefrom] < $bl} {
+                set best $c; set bl [expr {[dict get $c codeto] - [dict get $c codefrom]}]
+            }
+        }
+        if {$best ne ""} { lappend cands $best }
+    }
+    foreach c $cands {
+        set from [dict get $c scriptfrom]; set to [dict get $c scriptto]
+        set new [SwitchToIf [string range $body $from $to]]
+        if {$new ne ""} { return [string replace $body $from $to $new] }
+    }
+    return ""
+}
+
+# switch ?options? value {pattern body ...} as if/elseif: the value goes
+# into a local first unless it is a plain variable read; "" if the form
+# is not one handled (several words for the patterns, -matchvar...)
+proc ::jitc::tcl::frontend::SwitchToIf {script} {
+    if {![regexp {^switch(\s.*)$} $script -> rest]} return
+    set mode exact; set nocase 0
+    while {[regexp {^\s+(-\S*)(.*)$} $rest -> o r2]} {
+        set rest $r2
+        if {$o eq "--"} break
+        switch -- $o {
+            -exact { set mode exact }
+            -glob { set mode glob }
+            -regexp { set mode regexp }
+            -nocase { set nocase 1 }
+            default return
+        }
+    }
+    set rest [string trim $rest]
+    # the last word: one braced word
+    set v ""
+    for {set i 1} {$i < [string length $rest]} {incr i} {
+        if {[string index $rest $i] ne "\{" || ![string is space [string index $rest $i-1]]} continue
+        set w [string range $rest $i end]
+        if {[string index $w end] ne "\}" || ![info complete $w]} continue
+        if {[catch {llength $w} n] || $n != 1 || [lindex $w 0] ne [string range $w 1 end-1]} continue
+        set v [string trimright [string range $rest 0 $i-1]]
+        break
+    }
+    if {$v eq ""} return
+    # the value: one word
+    if {[regexp {^\$(?:[\w:]+|\{[^\}]*\})$} $v]} {
+        set sv $v; set pre ""
+    } else {
+        if {!([regexp {^\[.*\]$} $v] && [info complete [string range $v 1 end-1]])
+                && ![regexp {^\$[\w:]+\([^()\s]*\)$} $v] && ![regexp {^"[^"]*"$} $v]
+                && ![regexp {^[^\s$\[\]{}"\\;]+$} $v]} return
+        set sv {$__jt_switch}; set pre "set __jt_switch $v; "
+    }
+    set L [string range $w 1 end-1]
+    if {[catch {llength $L} n] || $n == 0 || $n % 2} return
+    if {[lindex $L end] eq "-"} return
+    set nc [expr {$nocase ? "-nocase " : ""}]
+    set out {}; set conds {}
+    set k 0
+    foreach {pat b} $L {
+        set q [list $pat]
+        incr k 2
+        if {$pat eq "default" && $k == [llength $L]} {
+            # default: only as the last pattern
+            lappend conds 1
+        } else {
+            lappend conds [switch -- $mode {
+                exact  { set _ "\[string equal $nc$sv $q\]" }
+                glob   { set _ "\[string match $nc$q $sv\]" }
+                regexp { set _ "\[regexp $nc-- $q $sv\]" }
+            }]
+        }
+        if {$b eq "-"} continue
+        set cond [join $conds " || "]
+        if {"1" in $conds} {
+            if {![llength $out]} { lappend out if 1 $b } else { lappend out else $b }
+        } else {
+            lappend out [expr {[llength $out] ? "elseif" : "if"}] $cond $b
+        }
+        set conds {}
+    }
+    return "$pre$out"
 }
 
 # Source context of a pc: {line script} (line is 1-based within the body)

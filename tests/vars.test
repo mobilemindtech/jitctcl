@@ -421,4 +421,13 @@ test dict-2.3 {dict incr on an unset local creates it; on a shared value it copi
     } {1 5 -2}
 } -result {}
 
+test upvar-9.1 {upvar $name v, v only passed by name to a command: the command sees the linked variable} -body {
+    proc ::upn_add {name v} { upvar $name x; dict set x k$v $v }
+    namespace eval ::upn {
+        jit::proc mid {name} { upvar $name y; ::upn_add y 1; ::upn_add y 2 }
+    }
+    proc ::upn_top {} { set r {}; ::upn::mid r; return $r }
+    ::upn_top
+} -result {k1 1 k2 2}
+
 cleanupTests
