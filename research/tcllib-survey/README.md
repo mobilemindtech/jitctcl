@@ -198,3 +198,17 @@ comandos que escrevem variáveis com nomes calculados 61, e "outros" 356: proc
 que devolve números e strings sem tipo declarado (115), `info level` (50),
 `rand()` (46), `subst` (35), `{*}` (25), `switch` com escapes (21),
 `namespace which` (17), `return -level 2` (16).
+
+## Re-levantamento após jit::tcl, arrays locais, uplevel, variable $nome
+
+| | antes | depois |
+|---|---:|---:|
+| compilam | 2575 (71,3%) | **2827 (78,3%)** |
+| … sem saída para o Tcl | 700 | 718 |
+| bugs de compilador | 0 | 0 |
+
+Recusas agora (784): `eval` e nomes calculados 289, comandos que escrevem
+variáveis com nomes calculados 61, variáveis 22, e "outros" 412: proc que
+devolve números e strings sem tipo declarado (117), `info level` (58),
+`subst` (56), `rand()` (52), `{*}` (25), `switch` com escapes (24),
+`namespace which` (20), `return -level 2` (16).

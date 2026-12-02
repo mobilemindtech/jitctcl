@@ -709,3 +709,23 @@ JT_FN void jt_set_return_opts(Tcl_Interp *interp, int code, int level) {
     Tcl_SetReturnOptions(interp, o);
     Tcl_DecrRefCount(o);
 }
+
+/* local arrays (larray): a private Tcl array per call, in ::jitc::tcl::la */
+static _Thread_local unsigned long jt_larray_seq;
+JT_FN Tcl_Obj *jt_larray_new(const char *name) {
+    return Tcl_ObjPrintf("::jitc::tcl::la::%lu_%s", ++jt_larray_seq, name);
+}
+JT_FN void jt_larray_free(Tcl_Interp *interp, Tcl_Obj *n) {
+    Tcl_UnsetVar2(interp, Tcl_GetString(n), NULL, 0);
+    Tcl_DecrRefCount(n);
+}
+/* upvar 0 NAME: a jit::proc has no Tcl locals, so NAME must be qualified
+ * (upvar 0 $token state, with token ::ns::var): the absolute name */
+JT_FN Tcl_Obj *jt_tv_zero(Tcl_Interp *interp, Tcl_Obj *n) {
+    const char *s = Tcl_GetString(n);
+    if (strstr(s, "::")) return jt_tv_abs(n);
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf(
+        "upvar 0 to the local variable \"%s\" is not supported in a jit::proc (its variables live in C)", s));
+    Tcl_SetErrorCode(interp, "JITC", "TCL", "UPVAR0", (char *)NULL);
+    return NULL;
+}

@@ -64,7 +64,7 @@ test frame-1.1 {commands that need the calling frame are rejected} {
         { set n v; scan "12" %d $n; return 1 }
         { set n m; regexp {(a)} abc -> $n; return 1 }
         { return [info vars] }
-        { return [uplevel 1 {set y}] }
+        { set x 1; set s {$x}; return [subst $s] }
         { set n v; binary scan abc a $n; return 1 }
     } {
         lappend r [lindex [split [lindex [compileError fr[llength $r] {} $body] 1] \n] 0]
@@ -74,7 +74,7 @@ test frame-1.1 {commands that need the calling frame are rejected} {
 jit::proc ::ce::fr1::fr1: "scan" with a computed variable name (the names of variables it writes must be literals) (jit::proc variables live in C, not in a Tcl frame)
 jit::proc ::ce::fr2::fr2: "regexp" with a computed variable name (the names of variables it writes must be literals) (jit::proc variables live in C, not in a Tcl frame)
 jit::proc ::ce::fr3::fr3: "info vars" inspects the calling frame, which a jit::proc does not have (jit::proc variables live in C, not in a Tcl frame)
-jit::proc ::ce::fr4::fr4: "uplevel" works on variables or scripts of the calling frame (jit::proc variables live in C, not in a Tcl frame)
+jit::proc ::ce::fr4::fr4: "subst" works on variables or scripts of the calling frame (jit::proc variables live in C, not in a Tcl frame)
 jit::proc ::ce::fr5::fr5: "binary" with a computed variable name (the names of variables it writes must be literals) (jit::proc variables live in C, not in a Tcl frame)}
 test frame-1.2 {value forms are allowed} {
     difftest fv {s:string} - {
@@ -206,13 +206,11 @@ test fb-1.10 {operations on variables still need C code} {
     set r {}
     foreach body {
         { return [lmap x {a b} { string toupper $x }] }
-        { set a(x) 1; return $a(x) }
     } {
         lappend r [lindex [split [lindex [compileError fbv[llength $r] {} $body] 1] \n] 0]
     }
     join $r \n
-} {jit::proc ::ce::fbv0::fbv0: lmap (planned; use foreach and lappend) is not supported yet
-jit::proc ::ce::fbv1::fbv1: local arrays are not supported (link the array with variable/global/upvar, or use a dict)}
+} {jit::proc ::ce::fbv0::fbv0: lmap (planned; use foreach and lappend) is not supported yet}
 
 # ---------------------------------------------------------------- args
 test args-1.1 {args collects the remaining words as a list} {

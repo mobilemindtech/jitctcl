@@ -1072,3 +1072,53 @@ jit::proc f {s} {
   chamou. O mesmo código vale como Tcl comum.
 - `jit::report` lista o `jit::tcl` entre as saídas, e `-strict` o recusa,
   como qualquer saída.
+
+## 23. Arrays locais, uplevel, variable $nome, upvar 0
+
+### Arrays locais
+
+Um local usado com operações de array (`set a($k) …`, `incr cnt($c)`,
+`array set a …`) vira um **array privado do Tcl**, com um nome único por
+chamada (`::jitc::tcl::la::<n>_<nome>`). Ele é criado na entrada (só o nome:
+a variável nasce no primeiro uso) e apagado em todas as saídas, normais ou de
+erro. Com isso:
+
+- todas as operações reaproveitam o caminho das variáveis ligadas (§17):
+  elementos, `incr`/`append`/`lappend`, `info exists`, `unset`, `array
+  get/set/names/size/exists`;
+- passar o array por nome a outro proc (`sumarr sq`, com `upvar 1 $name a`
+  lá dentro) funciona pelo espelhamento (§20), que faz o `upvar #0` para o
+  nome privado;
+- recursão não colide, porque cada chamada tem o seu nome;
+- as mensagens de erro citam o nome local (`can't read "sq(99)": no such
+  element in array`).
+
+A classificação é feita antes da análise, olhando todas as operações de
+array do bytecode, para que todo uso (inclusive por nome) já veja o array.
+Uma ligação por `variable`/`upvar` encontrada depois prevalece. O custo:
+cada acesso passa pela API de variáveis do Tcl, mais a criação e a remoção
+por chamada.
+
+### uplevel
+
+`uplevel ?nível? script` é uma saída para o Tcl. O lambda da saída ocupa o
+lugar que seria o quadro do `jit::proc`, então qualquer nível relativo cai
+onde cairia no Tcl (`uplevel 1` → quem chamou). Um proc que usa `uplevel`
+relativo, como um que usa `upvar` relativo, não pode ser chamado
+diretamente de outro `jit::proc` (§17).
+
+### variable $nome e upvar 0
+
+- `variable $nome` (nome calculado; os literais já eram compilados) é uma
+  saída para o Tcl no namespace do proc: cria a variável de namespace. A
+  local de mesmo nome (a cauda) não existe no `jit::proc`; uma leitura dela
+  por nome literal dá erro em tempo de execução.
+- `upvar 0 $nome v` com nome qualificado (o padrão `variable $token; upvar 0
+  $token state` do md5/sha1) equivale a `upvar #0`. Com nome não qualificado
+  (uma local do próprio proc), dá erro em tempo de execução
+  (`JITC TCL UPVAR0`).
+
+### Efeito no tcllib
+
+2575 → **2827 procs compilando (78,3%)**, sem bugs de compilador. As
+recusas por variáveis caíram de 357 para 22.

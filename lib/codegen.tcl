@@ -433,7 +433,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         set keep [expr {$n - [Pops $op $a $stack $fe $stepOf $pc $calls]}]
         if {$op ne "invokeStk" && [dict exists $calls $pc] && [lindex [dict get $calls $pc] 0] eq "builtin"} { set op fallback }
         set lv [::jitc::tcl::analyze::LinkVarOf $op $a]
-        if {$op in {variable upvar nsupvar} || ($lv ne "" && [dict get $localT $lv] eq "link")
+        if {$op in {variable upvar nsupvar} || ($lv ne "" && [dict get $localT $lv] in {link larray})
                 || [::jitc::tcl::analyze::IsStkAccess $op]} {
             set linkOp $op; set op linked
         }
@@ -1069,10 +1069,12 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     set np [llength [dict get $P sig params]]
     set cc "[typedProto $i $P $ret] {\n"
     set objvars {}
+    set larrays {}          ;# local arrays: private Tcl arrays, one per call (§23)
     if {[dict size $catchBase]} { append cc "  int _jtcode = TCL_OK;\n" }
     dict for {v t} $localT {
         if {$t eq "none"} continue
         if {$t eq "link"} { append cc "  Tcl_Obj *v$v = NULL;\n"; lappend objvars v$v; continue }
+        if {$t eq "larray"} { append cc "  Tcl_Obj *v$v = NULL;\n"; lappend larrays $v; continue }
         if {$t ne "obj" && [dict exists $nullable $v]} { append cc "  int v${v}_ok = [expr {$v < $np}];\n" }
         if {$t eq "num"} { append cc "  int v${v}t = 0; Tcl_WideInt v${v}i = 0; double v${v}d = 0.0;\n"; continue }
         if {$t eq "obj"} {
@@ -1101,8 +1103,13 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
             append cc "  v$k = p$k;\n"
         }
     }
+    foreach v $larrays {
+        append cc "  v$v = jt_larray_new([cstr [::jitc::tcl::analyze::VarName $P $v]]); Tcl_IncrRefCount(v$v);\n"
+    }
     append cc $body
-    set cleanup [::join [lmap o $objvars {set _ "JT_DROP($o);"}] " "]
+    set cleanup [::join [concat [lmap v $larrays {set _ "if (v$v) jt_larray_free(interp, v$v);"}] \
+                                [lmap o $objvars {set _ "JT_DROP($o);"}]] " "]
+
     foreach {lab fn} {E_ovf jt_err_overflow E_div0 jt_err_divzero E_dom jt_err_domain
                       E_nshift jt_err_negshift E_zpow jt_err_zeropow} {
         if {[dict exists $labels $lab]} { append cc "$lab: $fn\(interp); goto E_out;\n"; dict set labels E_out 1 }
@@ -1662,9 +1669,12 @@ proc ::jitc::tcl::codegen::LinkC {op a pc stack P calls} {
         lassign [dict get $calls $pc] - v mode data
         switch -- $mode {
             abs { return "  JT_OSET(v$v, [lit $data]);\n" }
-            global - frame {
+            global - frame - zero {
                 lassign [Obj $k1 $top] pre o post
-                set e [expr {$mode eq "global" ? "jt_tv_abs($o)" : $o}]
+                set e [dict get [list global "jt_tv_abs($o)" frame $o zero "jt_tv_zero(interp, $o)"] $mode]
+                if {$mode eq "zero"} {
+                    return "  \{ ${pre}Tcl_Obj *_z = $e;$post if (!_z) goto [label E_out]; JT_OSET(v$v, _z);[Drops [list $k1 $top]] \}\n"
+                }
                 return "  { ${pre}JT_OSET(v$v, $e);$post[Drops [list $k1 $top]] }\n"
             }
             ns {
@@ -1746,6 +1756,10 @@ proc ::jitc::tcl::codegen::UpvarStk {res base stack} {
     foreach {off v} $pairs {
         set k [expr {$base + $off}]
         lassign [Obj $k [lindex $stack $k]] pre o post
+        if {$mode eq "zero"} {
+            append c "  \{ ${pre}Tcl_Obj *_z = jt_tv_zero(interp, $o);$post if (!_z) goto [label E_out]; JT_OSET(v$v, _z); \}\n"
+            continue
+        }
         set e [expr {$mode eq "global" ? "jt_tv_abs($o)" : $o}]
         append c "  { ${pre}JT_OSET(v$v, $e);$post }\n"
     }

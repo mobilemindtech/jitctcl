@@ -31,6 +31,7 @@ foreach f {signature frontend analyze codegen} {
     source [file join $::jitc::tcl::dir $f.tcl]
 }
 
+namespace eval ::jitc::tcl::la {}   ;# private arrays of local arrays (§23)
 namespace eval ::jit {
     namespace export proc compile dump configure report tcl
 }

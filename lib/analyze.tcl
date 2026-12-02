@@ -145,7 +145,7 @@ proc ::jitc::tcl::analyze::ArrayCmd {P localT cmd argv} {
         if {$abs ne $name} { return "" }
     } else {
         set v [lsearch -exact [lmap x [dict get $P bc vars] {dict get $x name}] $name]
-        if {$v < 0 || [dict get $localT $v] ne "link"} { return "" }
+        if {$v < 0 || [dict get $localT $v] ni {link larray}} { return "" }
         dict set subst 0 $v
     }
     list builtin ::tcl::array::$sub obj [expr {[llength $argv] + 1}] $subst
@@ -164,7 +164,7 @@ proc ::jitc::tcl::analyze::Mirrors {P localT argv} {
         set base [expr {[regexp {^([^(]+)\(} $t -> b] ? $b : $t}]
         set v [lsearch -exact $names $base]
         if {$v < 0} continue
-        if {[dict get $localT $v] eq "link"} {
+        if {[dict get $localT $v] in {link larray}} {
             if {$v ni $links} { lappend links $v }
         } elseif {$base eq $t && $v ni $locals} {
             lappend locals $v
@@ -212,12 +212,13 @@ proc ::jitc::tcl::analyze::NsVarName {ns name} {
 }
 # does a proc body use upvar into its caller's frame (level 1, or no level)?
 proc ::jitc::tcl::analyze::FrameRel {body} {
-    regexp {(?:^|[\s;\[\{])upvar\s+(?!#)} $body
+    regexp {(?:^|[\s;\[\{])(?:upvar|uplevel)\s+(?!#)} $body
 }
 # link local v at pc: {mode data} (see codegen::LinkC)
 proc ::jitc::tcl::analyze::Link {P pc localTVar changedVar assignedVar callsVar v how} {
     upvar 1 $localTVar localT $changedVar changed $assignedVar assigned $callsVar calls
     set old [dict get $localT $v]
+    if {$old eq "larray"} { set old none }      ;# an array that is linked, not local
     if {$old ni {none link}} {
         Err $P $pc "variable \"[VarName $P $v]\" is used as a local variable before being linked (variable/global/upvar)"
     }
@@ -288,7 +289,7 @@ proc ::jitc::tcl::analyze::join {P pc a b what} {
 # merge of variable kinds
 proc ::jitc::tcl::analyze::joinVar {P pc old new name} {
     if {$old eq $new || $new eq "none"} { return $old }
-    if {"link" in [list $old $new] && $old ne "none"} {
+    if {($old in {link larray} || $new in {link larray}) && $old ne "none"} {
         Err $P $pc "variable \"$name\" is linked to a Tcl variable (variable/global/upvar): only set, incr, append, lappend, unset, info exists and array elements work on it"
     }
     if {$old eq "none"} { return $new }
@@ -413,8 +414,8 @@ proc ::jitc::tcl::analyze::FrameCheck {P pc name argv} {
     set opts [lrange $lit 0 end-[llength $rest]]
     set bad ""
     switch -- $cmd {
-        set - unset - incr - append - lappend - lassign - lset - upvar - uplevel - global
-        - variable - eval - catch - try - if - while - for - foreach - lmap - subst - array
+        set - unset - incr - append - lappend - lassign - lset - upvar - global
+        - eval - catch - try - if - while - for - foreach - lmap - subst - array
         - trace - vwait - expr - time - timerate - tailcall {
             set bad "\"$cmd\" works on variables or scripts of the calling frame"
         }
@@ -533,6 +534,17 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
     set assigned0 {}
     for {set i 0} {$i < $nparams} {incr i} { dict set assigned0 $i 1 }
 
+    # locals used with array operations are local arrays (§23), decided up
+    # front so that every use (e.g. passed by name) sees them as arrays; a
+    # variable/upvar link found later takes precedence
+    foreach {apc aop aa} [dict get $bc ins] {
+        set av [LinkVarOf $aop $aa]
+        if {$av ne "" && [dict get $localT $av] eq "none"
+                && ([dict exists $access $aop] && [lindex [dict get $access $aop] 2] || $aop in {arrayExistsImm arrayMakeImm})} {
+            dict set localT $av larray
+            set changed 1
+        }
+    }
     set states [dict create 0 [list {} $assigned0]]
     set work {0}
     set calls {}; set incrInit {}; set rets {}; set targets {}; set outs {}; set ucache {}
@@ -574,10 +586,10 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 upvar {
                     set lev [lindex $stack end-1]
                     set lt [expr {[HasA $lev text] ? [A $lev text] : "?"}]
-                    if {$lt ni {1 #0}} {
+                    if {$lt ni {1 #0 0}} {
                         Err $P $pc "upvar level $lt: a jit::proc supports levels 1 and #0 only"
                     }
-                    set how [expr {$lt eq "#0" ? "global" : "frame"}]
+                    set how [dict get {#0 global 1 frame 0 zero} $lt]
                 }
                 nsupvar {
                     set nsv [lindex $stack end-1]
@@ -591,7 +603,14 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             Link $P $pc localT changed assigned calls $v $how
             set stack [lrange $stack 0 end-1]
             set op linked
-        } elseif {($lv ne "" && [dict get $localT $lv] eq "link") || [IsStkAccess $op]} {
+        } elseif {$lv ne "" && [dict get $localT $lv] eq "none"
+                  && ([lindex [dict get $access $op] 2] || $op in {arrayExistsImm arrayMakeImm})} {
+            # first array operation on a local: a local array (§23)
+            dict set localT $lv larray
+            set changed 1
+            set work [linsert $work 0 $pc]
+            continue
+        } elseif {($lv ne "" && [dict get $localT $lv] in {link larray}) || [IsStkAccess $op]} {
             variable access
             lassign [dict get $access $op] kind stk key val
             lassign [AccessShape $op] m rk
@@ -603,7 +622,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                     Err $P $pc "variable access by computed name is not supported (jit::proc variables live in C); use a qualified literal name such as \$::ns::var"
                 }
                 dict set calls $pc [list qvar [NsVarName [dict get $P ns] [A $nm text]]]
-            } elseif {![dict exists $assigned $lv]} {
+            } elseif {[dict get $localT $lv] ne "larray" && ![dict exists $assigned $lv]} {
                 Err $P $pc "\"[VarName $P $lv]\" is used before variable/global/upvar links it"
             }
             set i 0
@@ -624,7 +643,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             }
             set op linked
         } elseif {[dict exists $access $op] && [lindex [dict get $access $op] 2] || $op in {arrayExistsImm arrayMakeImm}} {
-            Err $P $pc "local arrays are not supported (link the array with variable/global/upvar, or use a dict)"
+            Err $P $pc "array operation on \"[VarName $P $lv]\", which holds a scalar"
         }
         set nx [expr {[dict exists $next $pc] ? [dict get $next $pc] : ""}]
         set succ [expr {$nx ne "" ? [list $nx] : {}}]
@@ -715,7 +734,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             dictSet {
                 # dict set on a local
                 lassign $a nk v
-                if {[dict get $localT $v] eq "link"} { Err $P $pc "dict set on a linked variable is not supported yet" }
+                if {[dict get $localT $v] in {link larray}} { Err $P $pc "dict set on a linked variable or an array is not supported yet" }
                 foreach w [lrange $stack end-$nk end] { needStr $P $pc $w "dict set" }
                 set stack [lrange $stack 0 end-[expr {$nk + 1}]]
                 SetVar $P $pc localT changed $v obj
@@ -959,7 +978,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                     if {[llength $argv] % 2} {
                         set lev [lindex $argv 0]
                         set lt [expr {[HasA $lev text] ? [A $lev text] : "?"}]
-                        if {$lt ni {1 #0}} { Err $P $pc "upvar level $lt: a jit::proc supports levels 1 and #0 only" }
+                        if {$lt ni {1 #0 0}} { Err $P $pc "upvar level $lt: a jit::proc supports levels 1 and #0 only" }
                         set argv [lrange $argv 1 end]
                         set off 2
                     }
@@ -971,12 +990,12 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                         if {![HasA $my text]} { Err $P $pc "upvar with a computed local name" }
                         set v [lsearch -exact $names [A $my text]]
                         if {$v >= 0} {
-                            Link $P $pc localT changed assigned calls $v [expr {$lt eq "#0" ? "global" : "frame"}]
+                            Link $P $pc localT changed assigned calls $v [dict get {#0 global 1 frame 0 zero} $lt]
                             lappend pairs $off $v
                         }
                         incr off 2
                     }
-                    dict set calls $pc [list upvarStk [expr {$lt eq "#0" ? "global" : "frame"}] $pairs]
+                    dict set calls $pc [list upvarStk [dict get {#0 global 1 frame 0 zero} $lt] $pairs]
                     lappend stack [V obj text ""]
                 } elseif {[K $cmd] eq "obj" && [HasA $cmd text]
                           && [set ares [ArrayCmd $P $localT [A $cmd text] [lrange $words 1 end]]] ne ""} {

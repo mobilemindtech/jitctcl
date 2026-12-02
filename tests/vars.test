@@ -222,4 +222,31 @@ test var-2.8 {incr of linked variables by a dynamic number} {
     } {{%NS::f 3} {%NS::f 1.5}}
 } {}
 
+# ---------------------------------------------------------------- local arrays, uplevel, variable $name
+proc ::sumarr {name} { upvar 1 $name a; set t 0; foreach k [array names a] { incr t $a($k) }; return $t }
+test larray-1.1 {local arrays: elements, incr, names, size, info exists, unset, array get/set} {
+    set r {}
+    lappend r [difftest a1 {s:string} - { foreach c [split $s ""] { incr cnt($c) }; set r {}; foreach k [lsort [array names cnt]] { lappend r $k $cnt($k) }; list $r [array size cnt] [info exists cnt(a)] [info exists cnt(zz)] } {{banana} {""}}]
+    lappend r [difftest a3 {} - { array set a {x 1 y 2}; unset a(x); lsort -stride 2 [array get a] } {{}}]
+    string trim [join $r ""]
+} {}
+test larray-1.2 {passed by name to a proc; missing element error} {
+    difftest a2 {n:int} - { for {set i 0} {$i < $n} {incr i} { set sq($i) [expr {$i*$i}] }; list [sumarr sq] [array exists sq] [catch {set sq(99)} m] $m } {{0} {4}}
+} {}
+test larray-1.3 {one array per call (recursion), none left behind} -body {
+    set r [difftest a4 {n:int} - { set a(k) $n; if {$n > 0} { return [list $a(k) [::dt::a4::a4 [expr {$n - 1}]] $a(k)] }; return $a(k) } {{3}}]
+    list $r [llength [info vars ::jitc::tcl::la::*]]
+} -result {{} 0}
+test larray-1.4 {an array linked by upvar is not local} {
+    difftest a5 {n} - { upvar 1 $n arr; set arr(x) 1; array size arr } {{zz}}
+} {}
+test uplevel-1.1 {uplevel runs in the caller's frame} {
+    difftest u1 {x} - { uplevel 1 [list set ::ulv $x]; return $::ulv } {{7}}
+} {}
+test upvar0-1.1 {variable $token; upvar 0 $token state (qualified name)} -body {
+    namespace eval ::tk { variable seq 0 }
+    namespace eval ::tk { jit::proc new {} { variable seq; set token ::tk::[incr seq]; variable $token; upvar 0 $token state; set state(a) 1; incr state(b) 5; return [lsort -stride 2 [array get state]] } }
+    ::tk::new
+} -result {a 1 b 5}
+
 cleanupTests
