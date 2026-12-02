@@ -26,8 +26,8 @@ dict set names TclFreeObj 1      ;# used by the Tcl_DecrRefCount macro
 # defined below as macros, like <tcl.h> does
 foreach n {Tcl_IncrRefCount Tcl_DecrRefCount Tcl_IsShared} { dict unset names $n }
 
-set pp [exec {*}$cc -E -P -x c - << "#include <tcl.h>\n"]
-set macros [exec {*}$cc -dM -E -x c - << "#include <tcl.h>\n"]
+set pp [exec -ignorestderr {*}$cc -E -P -x c - << "#include <tcl.h>\n"]
+set macros [exec -ignorestderr {*}$cc -dM -E -x c - << "#include <tcl.h>\n"]
 
 # function prototypes: "extern TYPE NAME(ARGS);" possibly over several lines
 set protos {}
@@ -42,8 +42,8 @@ proc one {re text what} {
     if {![regexp $re $text -> v]} { error "gen_rt_tcl: cannot find $what" }
     return $v
 }
-set ptrdiff [string trim [exec {*}$cc -E -P -x c - << "__PTRDIFF_TYPE__\n"]]
-set sizet [string trim [exec {*}$cc -E -P -x c - << "__SIZE_TYPE__\n"]]
+set ptrdiff [string trim [exec -ignorestderr {*}$cc -E -P -x c - << "__PTRDIFF_TYPE__\n"]]
+set sizet [string trim [exec -ignorestderr {*}$cc -E -P -x c - << "__SIZE_TYPE__\n"]]
 set wide [one {typedef ([^;]+) Tcl_WideInt;} $pp Tcl_WideInt]
 set uwide [one {typedef ([^;]+) Tcl_WideUInt;} $pp Tcl_WideUInt]
 set size [one {typedef ([^;]+) Tcl_Size;} $pp Tcl_Size]
@@ -109,13 +109,13 @@ if {[llength $missing]} { error "gen_rt_tcl: no prototype found for: $missing" }
 set check "#include <tcl.h>\n"
 foreach fn [dict keys $protos] { append check "#undef $fn\n" }
 foreach fn [dict keys $protos] { append check [dict get $protos $fn] "\n" }
-exec {*}$cc -fsyntax-only -x c - << $check
+exec -ignorestderr {*}$cc -fsyntax-only -x c - << $check
 proc writeIfChanged {path text} {
     if {[file exists $path] && [slurp $path] eq $text} return
     set f [open $path w]; puts -nonewline $f $text; close $f
 }
 writeIfChanged [file join $lib rt_tcl.h] $out
-exec {*}$cc -fsyntax-only -Wall -Wno-unused-function -I$lib -x c - << \
+exec -ignorestderr {*}$cc -fsyntax-only -Wall -Wno-unused-function -I$lib -x c - << \
     "#include \"rt_tcl.h\"\n#define JT_FN extern\n#define JT_MINI_HEADERS\n#include \"rt.h\"\n"
 puts "lib/rt_tcl.h: [dict size $protos] functions"
 
