@@ -443,7 +443,18 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         set curCatch [::jitc::tcl::analyze::CatchAt $bc $pc]
         set c ""
         switch -- $op {
-            linked { append c [LinkC $linkOp $a $pc $stack $P $calls] }
+            linked {
+                if {[lindex [dict getdef $calls $pc {}] 0] eq "stkcmd"} {
+                    append c [StkCmdC $linkOp $a $pc $stack $P $calls [dict get $info mirrors]]
+                } else {
+                    append c [LinkC $linkOp $a $pc $stack $P $calls]
+                }
+            }
+            exprStk {
+                append c [Escape [dict get $calls $pc] $k1 "" [list [list $k1 $top]] [dict get $P ns] {} \
+                    [dict getdef [dict get $info mirrors] $pc {}] $P]
+                append c [RefreshAll]
+            }
             push {
                 set l [lindex $lits_ [lindex $a 0]]
                 set cv [::jitc::tcl::analyze::classify $l]
@@ -1076,6 +1087,9 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     if {"self" in [dict values $calls]} {
         append cc "  Tcl_Obj *_jtself = NULL;\n"; lappend objvars _jtself
     }
+    if {[llength [lsearch -all -inline [lmap mi [dict values [dict get $info mirrors]] {dict getdef $mi all 0}] 1]]} {
+        append cc "  Tcl_Obj *_jtdyn = NULL;\n"; lappend objvars _jtdyn
+    }
     set larrays {}          ;# local arrays: private Tcl arrays, one per call (§23)
     if {[dict size $catchBase]} { append cc "  int _jtcode = TCL_OK;\n" }
     dict for {v t} $localT {
@@ -1170,6 +1184,7 @@ proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
             - currentNamespace - beginCatch - endCatch - pushResult - pushReturnCode - infoLevelNumber
             - pushReturnOpts - break - continue { return 0 }
         syntax - returnStk { return 2 }
+        exprStk { return 1 }
         dictSet { return [expr {[lindex $a 0] + 1}] }
         numericType - jtBoolOr - variable - upvar - nsupvar - loadArray - incrArrayImm - originCmd
             - resolveCmd - infoLevelArgs
@@ -1777,6 +1792,32 @@ proc ::jitc::tcl::codegen::LinkC {op a pc stack P calls} {
     return $c
 }
 
+# variable access by a computed name: the Tcl command (set, incr, append,
+# lappend, info exists, unset) with every local mirrored into its frame
+proc ::jitc::tcl::codegen::StkCmdC {op a pc stack P calls mirrors} {
+    lassign [dict get $calls $pc] - kind x
+    lassign [::jitc::tcl::analyze::AccessShape $op] m
+    set n [llength $stack]
+    set r [expr {$n - $m}]
+    set name [list $r [lindex $stack $r]]
+    set value [list [expr {$r + 1}] [lindex $stack $r+1]]
+    proc LitArg {t} { list "" [list obj [dict create text $t]] }
+    switch -- $kind {
+        get     { set cmd ::set;     set argv [list $name] }
+        set     { set cmd ::set;     set argv [list $name $value] }
+        incrImm { set cmd ::incr;    set argv [list $name [LitArg $x]] }
+        incr    { set cmd ::incr;    set argv [list $name $value] }
+        append  { set cmd ::append;  set argv [list $name $value] }
+        lappend { set cmd ::lappend; set argv [list $name $value] }
+        exists  { set cmd ::info;    set argv [list [LitArg exists] $name] }
+        unset   { set cmd ::unset;   set argv [expr {$x ? [list $name] : [list [LitArg -nocomplain] $name]}] }
+    }
+    set c [Escape [list escape $cmd] $r "" $argv [dict get $P ns] {} [dict getdef $mirrors $pc {}] $P]
+    if {$kind eq "unset"} { append c "  JT_DROP([slot $r obj]);\n" }
+    append c [RefreshAll]
+    return $c
+}
+
 # upvar ?level? other my ... called as a command (no literal level)
 proc ::jitc::tcl::codegen::UpvarStk {res base stack} {
     lassign $res - mode pairs
@@ -1810,8 +1851,43 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
     set ov {}
     set locals [dict getdef $mirror locals {}]
     set links [dict getdef $mirror links {}]
-    set mirrored [expr {[llength $locals] || [llength $links]}]
-    if {$mirrored} {
+    set mirrored [expr {[llength $locals] || [llength $links] || [dict getdef $mirror all 0]}]
+    set dyn [dict getdef $mirror all 0]
+    if {$mirrored && $dyn} {
+        # names computed at run time: also the variables earlier such calls
+        # created (not locals of the proc), kept in _jtdyn between calls
+        set lambda {{__jt_in __jt_out __jt_ln __jt_dyn args} {
+            foreach {__jt_n __jt_t} $__jt_ln {
+                upvar [expr {[string match ::* $__jt_t] ? "#0" : 1}] $__jt_t $__jt_n
+            }
+            foreach {__jt_n __jt_v} $__jt_dyn { set $__jt_n $__jt_v }
+            foreach {__jt_n __jt_v} $__jt_in { set $__jt_n $__jt_v }
+            set __jt_r [{*}$args]
+            set __jt_o {}
+            foreach __jt_n $__jt_out {
+                if {[info exists $__jt_n]} { lappend __jt_o 1 [set $__jt_n] } else { lappend __jt_o 0 {} }
+            }
+            set __jt_d {}
+            foreach __jt_n [info vars] {
+                if {[string match __jt_* $__jt_n] || $__jt_n in $__jt_out || $__jt_n eq "args"
+                    || $__jt_n in [dict keys $__jt_ln] || [array exists $__jt_n]} continue
+                lappend __jt_d $__jt_n [set $__jt_n]
+            }
+            list $__jt_r $__jt_o $__jt_d
+        }}
+        lappend lambda $ns
+        set names [lmap v $locals {::jitc::tcl::analyze::VarName $P $v}]
+        append pre "Tcl_Obj *_mi = Tcl_NewListObj(0, NULL), *_ml = Tcl_NewListObj(0, NULL); Tcl_IncrRefCount(_mi); Tcl_IncrRefCount(_ml); "
+        foreach v $locals nm $names {
+            append pre "if (v$v) { Tcl_ListObjAppendElement(NULL, _mi, [lit $nm]); Tcl_ListObjAppendElement(NULL, _mi, v$v); } "
+        }
+        foreach v $links {
+            append pre "Tcl_ListObjAppendElement(NULL, _ml, [lit [::jitc::tcl::analyze::VarName $P $v]]); Tcl_ListObjAppendElement(NULL, _ml, v$v); "
+        }
+        append pre "if (!_jtdyn) { _jtdyn = Tcl_NewObj(); Tcl_IncrRefCount(_jtdyn); } "
+        append post " Tcl_DecrRefCount(_mi); Tcl_DecrRefCount(_ml);"
+        lappend ov [lit ::apply] [lit $lambda] _mi [lit $names] _ml _jtdyn
+    } elseif {$mirrored} {
         # the named variables live in the lambda's frame during the call:
         # links are upvar'd (#0 for absolute names, 1 = the jit::proc's
         # caller otherwise), locals are set from their values and read back
@@ -1873,7 +1949,7 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
     if {$mirrored} {
         # {result {set? value ...}}: write the locals back
         append c "    \{ Tcl_Size _mn, _on; Tcl_Obj **_me, **_oe, *_mr;\n"
-        append c "      if (Tcl_ListObjGetElements(interp, _r, &_mn, &_me) != TCL_OK || _mn != 2\n"
+        append c "      if (Tcl_ListObjGetElements(interp, _r, &_mn, &_me) != TCL_OK || _mn != [expr {$dyn ? 3 : 2}]\n"
         append c "          || Tcl_ListObjGetElements(interp, _me\[1\], &_on, &_oe) != TCL_OK || _on != [expr {2 * [llength $locals]}]) \{ Tcl_DecrRefCount(_r); goto [label E_out]; \}\n"
         set j 0
         foreach v $locals {
@@ -1881,6 +1957,7 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
             append c [RefreshVar $v]
             incr j
         }
+        if {$dyn} { append c "      JT_OSET(_jtdyn, _me\[2\]);\n" }
         append c "      _mr = _me\[0\]; Tcl_IncrRefCount(_mr); Tcl_DecrRefCount(_r); _r = _mr; \}\n"
     }
     set dl $cmdkv

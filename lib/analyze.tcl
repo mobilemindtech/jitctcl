@@ -114,6 +114,12 @@ proc ::jitc::tcl::analyze::LinkVarOf {op a} {
     if {$op in {unsetScalar unsetArray}} { return [lindex $a 1] }
     return [lindex $a 0]
 }
+# a *Stk access whose name is not a qualified literal
+proc ::jitc::tcl::analyze::StkComputed {op stack} {
+    lassign [AccessShape $op] m
+    set nm [lindex $stack end-[expr {$m-1}]]
+    expr {![HasA $nm text] || [string first :: [A $nm text]] < 0}
+}
 proc ::jitc::tcl::analyze::IsStkAccess {op} {
     variable access
     expr {[dict exists $access $op] && [lindex [dict get $access $op] 1]}
@@ -185,6 +191,28 @@ proc ::jitc::tcl::analyze::CatchAt {bc pc} {
         incr i
     }
     return $best
+}
+
+# every local of the proc, as literal words for Mirrors
+proc ::jitc::tcl::analyze::AllLocals {P} {
+    lmap x [dict get $P bc vars] {V obj text [dict get $x name]}
+}
+# mirror the variables named by margs (literal words) for the call at pc:
+# record them, and make the mirrored locals obj and possibly unset after it
+proc ::jitc::tcl::analyze::ApplyMirrors {P pc margs {all 0}} {
+    upvar 1 localT localT changed changed mirrors mirrors nullable nullable assigned assigned stack stack
+    set mi [Mirrors $P $localT $margs]
+    # all: names computed at run time -- variables the call creates that are
+    # not locals of the proc are kept between such calls (codegen _jtdyn)
+    dict set mi all $all
+    if {!$all && ![llength [dict get $mi locals]] && ![llength [dict get $mi links]]} return
+    dict set mirrors $pc $mi
+    foreach v [dict get $mi locals] {
+        SetVar $P $pc localT changed $v obj
+        dict set nullable $v 1
+        dict unset assigned $v
+        set stack [unalias $stack $v]
+    }
 }
 
 # eval/subst: the locals a script may use -- the identifiers of literal
@@ -400,9 +428,9 @@ proc ::jitc::tcl::analyze::resolve {P pc name registry argv} {
         }
         if {[llength [info commands $c]]} break
     }
-    FrameCheck $P $pc $name $argv
+    set fc [FrameCheck $P $pc $name $argv]
     Strict $P $pc "call out to Tcl command \"$name\""
-    return [list escape $name]
+    return [list escape $name $fc]
 }
 
 proc ::jitc::tcl::analyze::Strict {P pc what} {
@@ -434,7 +462,12 @@ proc ::jitc::tcl::analyze::FrameCheck {P pc name argv} {
     set opts [lrange $lit 0 end-[llength $rest]]
     set bad ""
     switch -- $cmd {
-        set - unset - incr - append - lappend - lassign - lset - upvar - global
+        set - unset - incr - append - lappend - lassign - lset {
+            # called as commands: the variable names are computed; every
+            # local is mirrored into the call's frame
+            return all
+        }
+        upvar - global
         - catch - try - if - while - for - foreach - lmap - array
         - trace - vwait - expr - time - timerate - tailcall {
             set bad "\"$cmd\" works on variables or scripts of the calling frame"
@@ -455,9 +488,8 @@ proc ::jitc::tcl::analyze::FrameCheck {P pc name argv} {
                 gets   { lrange $lit 1 1 }
                 binary { expr {$sub eq "scan" ? [lrange $lit 3 end] : {}} }
             }]
-            if {"?" in $names} {
-                set bad "\"$cmd\" with a computed variable name (the names of variables it writes must be literals)"
-            }
+            # computed names: every local is mirrored
+            if {"?" in $names} { return all }
         }
         info {
             if {$sub in {exists locals vars level frame default args body}} {
@@ -469,6 +501,7 @@ proc ::jitc::tcl::analyze::FrameCheck {P pc name argv} {
         }
     }
     if {$bad ne ""} { Err $P $pc "$bad (jit::proc variables live in C, not in a Tcl frame)" }
+    return ""
 }
 
 proc ::jitc::tcl::analyze::mathfunc {P pc fn argv} {
@@ -634,6 +667,22 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             set changed 1
             set work [linsert $work 0 $pc]
             continue
+        } elseif {[IsStkAccess $op] && [StkComputed $op $stack]} {
+            # access by a computed name (set $n v, $n through set $n, incr $n,
+            # info exists $n, unset $n): the Tcl command, with every local
+            # mirrored into its frame (it may name one of them)
+            variable access
+            lassign [dict get $access $op] kind stk key val
+            lassign [AccessShape $op] m rk
+            if {$key || $kind ni {get set incrImm incr append lappend exists unset}} {
+                Err $P $pc "array access by computed name is not supported (jit::proc variables live in C); use a qualified literal name, or jit::tcl"
+            }
+            foreach w [lrange $stack end-[expr {$m-1}] end] { needStr $P $pc $w "variable access" }
+            set stack [lrange $stack 0 end-$m]
+            dict set calls $pc [list stkcmd $kind [expr {$kind eq "unset" ? [lindex $a 0] & 1 : [lindex $a end]}]]
+            ApplyMirrors $P $pc [AllLocals $P] 1
+            if {$kind ne "unset"} { lappend stack [V obj] }
+            set op linked
         } elseif {($lv ne "" && [dict get $localT $lv] in {link larray}) || [IsStkAccess $op]} {
             variable access
             lassign [dict get $access $op] kind stk key val
@@ -642,9 +691,6 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             if {$m == 0} { set ops_ {} }
             if {$stk} {
                 set nm [lindex $ops_ 0]
-                if {![HasA $nm text] || [string first :: [A $nm text]] < 0} {
-                    Err $P $pc "variable access by computed name is not supported (jit::proc variables live in C); use a qualified literal name such as \$::ns::var"
-                }
                 dict set calls $pc [list qvar [NsVarName [dict get $P ns] [A $nm text]]]
             } elseif {[dict get $localT $lv] ne "larray" && ![dict exists $assigned $lv]} {
                 Err $P $pc "\"[VarName $P $lv]\" is used before variable/global/upvar links it"
@@ -891,6 +937,13 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 set stack [lreplace $stack end-1 end [V int]]
             }
             fallback { }
+            exprStk {
+                # expr $e: Tcl's expr; the expression may name any local
+                needStr $P $pc $top "expr"
+                dict set calls $pc [list escape ::expr]
+                ApplyMirrors $P $pc [AllLocals $P] 1
+                set stack [lreplace $stack end end [V obj]]
+            }
             infoLevelArgs {
                 # info level 0: this call's words (built at entry); else Tcl's
                 if {[HasA $top text] && [A $top text] eq "0"} {
@@ -1068,16 +1121,9 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                             set margs [lrange $words 1 end]
                             if {[lindex $res 1] in {jit::tcl ::jit::tcl}} { set margs [EscapeHatchNames $P $pc $margs] }
                             if {[lindex $res 1] in {eval ::eval subst ::subst}} { set margs [ScriptNames $P $margs] }
-                            set mi [Mirrors $P $localT $margs]
-                            if {[llength [dict get $mi locals]] || [llength [dict get $mi links]]} {
-                                dict set mirrors $pc $mi
-                                foreach v [dict get $mi locals] {
-                                    SetVar $P $pc localT changed $v obj
-                                    dict set nullable $v 1
-                                    dict unset assigned $v
-                                    set stack [unalias $stack $v]
-                                }
-                            }
+                            set all [expr {[lindex $res 2] eq "all" || ([lindex $res 1] in {eval ::eval subst ::subst} && [llength $margs] == [llength [dict get $P bc vars]])}]
+                            if {[lindex $res 2] eq "all"} { set margs [AllLocals $P] }
+                            ApplyMirrors $P $pc $margs $all
                         }
                         set rt obj
                         if {[lindex $res 0] eq "xcall"} { set rt [dict get $registry [lindex $res 1] sig ret] }

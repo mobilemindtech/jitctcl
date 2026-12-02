@@ -61,21 +61,15 @@ test frame-1.1 {commands that need the calling frame are rejected} {
     set r {}
     foreach body {
         { set b {set z 1}; if 1 $b; return 1 }
-        { set n v; scan "12" %d $n; return 1 }
-        { set n m; regexp {(a)} abc -> $n; return 1 }
         { return [info vars] }
         { set b {incr z}; while 0 $b; return 1 }
-        { set n v; binary scan abc a $n; return 1 }
     } {
         lappend r [lindex [split [lindex [compileError fr[llength $r] {} $body] 1] \n] 0]
     }
     join $r \n
 } {jit::proc ::ce::fr0::fr0: "if" works on variables or scripts of the calling frame (jit::proc variables live in C, not in a Tcl frame)
-jit::proc ::ce::fr1::fr1: "scan" with a computed variable name (the names of variables it writes must be literals) (jit::proc variables live in C, not in a Tcl frame)
-jit::proc ::ce::fr2::fr2: "regexp" with a computed variable name (the names of variables it writes must be literals) (jit::proc variables live in C, not in a Tcl frame)
-jit::proc ::ce::fr3::fr3: "info vars" inspects the calling frame, which a jit::proc does not have (jit::proc variables live in C, not in a Tcl frame)
-jit::proc ::ce::fr4::fr4: "while" works on variables or scripts of the calling frame (jit::proc variables live in C, not in a Tcl frame)
-jit::proc ::ce::fr5::fr5: "binary" with a computed variable name (the names of variables it writes must be literals) (jit::proc variables live in C, not in a Tcl frame)}
+jit::proc ::ce::fr1::fr1: "info vars" inspects the calling frame, which a jit::proc does not have (jit::proc variables live in C, not in a Tcl frame)
+jit::proc ::ce::fr2::fr2: "while" works on variables or scripts of the calling frame (jit::proc variables live in C, not in a Tcl frame)}
 test frame-1.2 {value forms are allowed} {
     difftest fv {s:string} - {
         list [regexp -inline {(b+)} $s] [regsub -all {b+} $s B] [scan "12 ab" "%d %s"]

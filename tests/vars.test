@@ -153,10 +153,16 @@ test var-2.4 {a local cannot become a link} {
     compileError l2 {} { set x 1; variable x; return $x }
 } {{JITC TCL COMPILE} {jit::proc ::ce::l2::l2: variable "x" is used as a local variable before being linked (variable/global/upvar)
     at line 1: variable x}}
-test var-2.5 {computed variable names are refused} {
-    compileError l3 {} { set n ::x; return [set $n] }
-} {{JITC TCL COMPILE} {jit::proc ::ce::l3::l3: variable access by computed name is not supported (jit::proc variables live in C); use a qualified literal name such as $::ns::var
-    at line 1: set $n}}
+test var-2.5 {computed variable names: the Tcl command, every local mirrored} {
+    set r {}
+    lappend r [difftest n1 {v} - { set a 1; set b 2; set $v 10; list $a $b [set $v] } {{a} {b} {c}}]
+    lappend r [difftest n2 {v} - { set a 1; incr $v; incr $v 5; append s x; lappend $v z; list $a [info exists $v] } {{a} {q}}]
+    lappend r [difftest n3 {v} - { set a 1; unset -nocomplain $v; list [info exists a] [catch {unset $v} m] $m } {{a} {zz}}]
+    lappend r [difftest n4 {s v} - { scan $s "%d %d" $v w; regexp {(\d+)} $s -> $v; list [set $v] $w } {{"12 34" n} {"5 6" w}}]
+    lappend r [difftest n5 {e} - { set x 3; set y 4; expr $e } {{{$x * $y}} {{$x + 1}} {{hypot($x,$y)}} {{$nope}}}]
+    lappend r [difftest n6 {v} - { set total 0; foreach i {1 2 3} { set $v [expr {[set $v] + $i}] }; set total } {{total}}]
+    string trim [join $r ""]
+} {}
 test var-2.6 {upvar levels other than 1 and #0 are refused} {
     compileError l4 {n} { upvar 2 $n v; return $v }
 } {{JITC TCL COMPILE} {jit::proc ::ce::l4::l4: upvar level 2: a jit::proc supports levels 1 and #0 only
