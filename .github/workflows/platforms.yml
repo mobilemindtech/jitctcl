@@ -1,0 +1,102 @@
+# Builds Tcl 9 from source (cached), the MIR backend, and runs the test
+# suites on the platforms other than x86_64 Linux: aarch64 Linux, macOS
+# (arm64 and x86_64) and Windows (MinGW-w64 under MSYS2).
+name: platforms
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**.md']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  TCL_VERSION: '9.0.4'
+jobs:
+  unix:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-14, macos-13]
+    env:
+      TCL_PREFIX: ${{ github.workspace }}/../tcl
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache Tcl
+        id: tcl-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.TCL_PREFIX }}
+          key: tcl-${{ env.TCL_VERSION }}-${{ matrix.os }}-v1
+
+      - name: Build Tcl
+        if: steps.tcl-cache.outputs.cache-hit != 'true'
+        run: |
+          tag=core-$(echo "$TCL_VERSION" | tr . -)
+          curl -sSL "https://github.com/tcltk/tcl/archive/refs/tags/$tag.tar.gz" | tar xz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/tcl-$tag/unix"
+          ./configure --prefix="$TCL_PREFIX" > /dev/null
+          make -j"$(getconf _NPROCESSORS_ONLN)" > /dev/null
+          make install > /dev/null
+
+      - name: Locate tclsh
+        run: |
+          tclsh=$(ls "$TCL_PREFIX"/bin/tclsh9.* | head -1)
+          echo "TCLSH=$tclsh" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$TCL_PREFIX/lib" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=$TCL_PREFIX/lib" >> "$GITHUB_ENV"
+          echo 'puts "[info patchlevel] $tcl_platform(os) $tcl_platform(machine)"' | "$tclsh"
+
+      - name: Build the MIR backend
+        run: make -C native TCLSH="$TCLSH"
+
+      - name: Tests
+        run: '"$TCLSH" tests/all.tcl'
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            make git tar
+            mingw-w64-x86_64-gcc
+
+      - name: Cache Tcl
+        id: tcl-cache
+        uses: actions/cache@v6
+        with:
+          path: C:/tcl
+          key: tcl-${{ env.TCL_VERSION }}-windows-mingw64-v1
+
+      - name: Build Tcl
+        if: steps.tcl-cache.outputs.cache-hit != 'true'
+        run: |
+          tag=core-$(echo "$TCL_VERSION" | tr . -)
+          curl -sSL "https://github.com/tcltk/tcl/archive/refs/tags/$tag.tar.gz" | tar xz -C /tmp
+          cd "/tmp/tcl-$tag/win"
+          ./configure --prefix=/c/tcl --enable-64bit > /dev/null
+          make -j4 > /dev/null
+          make install > /dev/null
+
+      - name: Locate tclsh
+        run: |
+          tclsh=$(ls /c/tcl/bin/tclsh9*.exe | head -1)
+          echo "TCLSH=$tclsh" >> "$GITHUB_ENV"
+          echo "PATH=/c/tcl/bin:$PATH" >> "$GITHUB_ENV"
+          echo 'puts "[info patchlevel] $tcl_platform(os) $tcl_platform(machine)"' | "$tclsh"
+
+      - name: Build the MIR backend
+        run: make -C native TCLSH="$TCLSH"
+
+      - name: Tests
+        run: '"$TCLSH" tests/all.tcl'

@@ -15,3 +15,4 @@ native/*.o
 lib/libjtmir.so
 research/c2mir-proto/mirfork/
 docs/book/book/
+native/gen.stamp

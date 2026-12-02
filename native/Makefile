@@ -17,6 +17,17 @@ TCL_INCLUDE_SPEC  := $(call tclvar,TCL_INCLUDE_SPEC)
 TCL_STUB_LIB_SPEC := $(call tclvar,TCL_STUB_LIB_SPEC)
 SHLIB_SUFFIX      := $(call tclvar,TCL_SHLIB_SUFFIX)
 
+# the generated code's Tcl header and symbol table, for this platform's
+# types (gen.stamp: regenerated on the first build of a checkout)
+GEN_CC = $(CC) $(TCL_INCLUDE_SPEC)
+
+UNAME := $(shell uname -s 2>/dev/null)
+ifneq (,$(findstring MINGW,$(UNAME))$(findstring MSYS,$(UNAME)))
+LIBS = -lm
+else
+LIBS = -lm -lpthread -ldl
+endif
+
 LIBDIR = ../lib
 TARGET = $(LIBDIR)/libjtmir$(SHLIB_SUFFIX)
 CFLAGS = -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -DUSE_TCL_STUBS $(TCL_INCLUDE_SPEC) -Imir -I$(LIBDIR)
@@ -29,17 +40,21 @@ mir/libmir.a:
 	git -C mir checkout --quiet $(MIR_COMMIT)
 	$(MAKE) -C mir libmir.a
 
-rt_impl.o: $(LIBDIR)/rt_impl.c $(LIBDIR)/rt.h
+gen.stamp: ../tools/gen_rt_tcl.tcl $(LIBDIR)/rt.h $(LIBDIR)/codegen.tcl
+	$(TCLSH) ../tools/gen_rt_tcl.tcl $(GEN_CC)
+	touch gen.stamp
+
+rt_impl.o: $(LIBDIR)/rt_impl.c $(LIBDIR)/rt.h gen.stamp
 	$(CC) $(CFLAGS) -DJT_AOT -DJT_FN= -DJT_DATA= -Wno-unused-variable -c -o $@ $(LIBDIR)/rt_impl.c
 
-jtmir.o: jtmir.c rt_syms.h $(LIBDIR)/rt.h mir/libmir.a
+jtmir.o: jtmir.c gen.stamp $(LIBDIR)/rt.h mir/libmir.a
 	$(CC) $(CFLAGS) -c -o $@ jtmir.c
 
 $(TARGET): jtmir.o rt_impl.o mir/libmir.a
-	$(CC) -shared -o $@ jtmir.o rt_impl.o mir/libmir.a $(TCL_STUB_LIB_SPEC) -lm -lpthread -ldl
+	$(CC) -shared -o $@ jtmir.o rt_impl.o mir/libmir.a $(TCL_STUB_LIB_SPEC) $(LIBS)
 
 clean:
-	rm -f jtmir.o rt_impl.o $(TARGET)
+	rm -f jtmir.o rt_impl.o gen.stamp $(TARGET)
 
 distclean: clean
 	rm -rf ./mir

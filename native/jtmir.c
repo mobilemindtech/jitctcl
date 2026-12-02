@@ -37,6 +37,33 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #endif
+
+/* a FILE whose output ends up in a malloc'd buffer: open_memstream, or a
+ * temporary file read back on close where there is none (Windows) */
+static FILE *MemOpen(char **buf, size_t *len) {
+#if defined(_WIN32)
+    *buf = NULL; *len = 0;
+    return tmpfile();
+#else
+    return open_memstream(buf, len);
+#endif
+}
+static void MemClose(FILE *f, char **buf, size_t *len) {
+#if defined(_WIN32)
+    long n;
+    fflush(f);
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    rewind(f);
+    *buf = malloc((size_t)(n > 0 ? n : 0) + 1);
+    *len = n > 0 ? fread(*buf, 1, (size_t)n, f) : 0;
+    (*buf)[*len] = 0;
+    fclose(f);
+#else
+    (void)buf; (void)len;
+    fclose(f);
+#endif
+}
 #include "mir-gen.h"
 #include "c2mir/c2mir.h"
 
@@ -384,7 +411,7 @@ static MIR_context_t Compile(Tcl_Interp *interp, const char *code, Tcl_Size mirL
     ts->mf = NULL; ts->msgs = NULL; ts->msgLen = 0;
     if (setjmp(ts->jmp)) {
         Tcl_Size n = 0;
-        if (ts->mf) { fclose(ts->mf); ts->mf = NULL; }
+        if (ts->mf) { MemClose(ts->mf, &ts->msgs, &ts->msgLen); ts->mf = NULL; }
         if (ts->missing) Tcl_ListObjLength(NULL, ts->missing, &n);
         if (n) {
             Tcl_SetObjResult(interp, Tcl_ObjPrintf("jtmir: undefined symbols: %s", Tcl_GetString(ts->missing)));
@@ -405,14 +432,14 @@ static MIR_context_t Compile(Tcl_Interp *interp, const char *code, Tcl_Size mirL
         ts->rb = NULL;
         goto loaded;
     }
-    ts->mf = open_memstream(&ts->msgs, &ts->msgLen);
+    ts->mf = MemOpen(&ts->msgs, &ts->msgLen);
     memset(&ops, 0, sizeof ops);
     ops.message_file = ts->mf;
     src.s = code;
     c2mir_init(ctx);
     ok = c2mir_compile(ctx, &ops, GetC, &src, "cdef", NULL);
     c2mir_finish(ctx);
-    fclose(ts->mf);
+    MemClose(ts->mf, &ts->msgs, &ts->msgLen);
     ts->mf = NULL;
     if (!ok) {
         Tcl_Obj *d = Diagnostics(ts->msgs ? ts->msgs : "", code);
@@ -575,14 +602,14 @@ static int DumpCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
         memcpy(ts->jmp, saved, sizeof saved);
         return TCL_ERROR;
     }
-    mf = open_memstream(&msgs, &msgLen);
+    mf = MemOpen(&msgs, &msgLen);
     memset(&ops, 0, sizeof ops);
     ops.message_file = mf;
     src.s = Tcl_GetString(objv[1]);
     c2mir_init(ctx);
     ok = c2mir_compile(ctx, &ops, GetC, &src, "cdef", NULL);
     c2mir_finish(ctx);
-    fclose(mf);
+    MemClose(mf, &msgs, &msgLen);
     if (!ok) {
         Tcl_SetObjResult(interp, Diagnostics(msgs ? msgs : "", Tcl_GetString(objv[1])));
         free(msgs);
@@ -592,10 +619,10 @@ static int DumpCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
     }
     free(msgs);
     JumpPeephole(ctx);
-    of = open_memstream(&out, &outLen);
+    of = MemOpen(&out, &outLen);
     for (m = DLIST_HEAD(MIR_module_t, *MIR_get_module_list(ctx)); m != NULL; m = DLIST_NEXT(MIR_module_t, m))
         MIR_output_module(ctx, of, m);
-    fclose(of);
+    MemClose(of, &out, &outLen);
     Tcl_SetObjResult(interp, Tcl_NewStringObj(out, (Tcl_Size)outLen));
     free(out);
     MIR_finish(ctx);
@@ -612,8 +639,12 @@ static int PerfMapCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const obj
         if (Tcl_GetBooleanFromObj(interp, objv[1], &on) != TCL_OK) return TCL_ERROR;
         Tcl_MutexLock(&perfLock);
         if (on && !perfMap) {
+#if defined(_WIN32)
+            (void)path;
+#else
             snprintf(path, sizeof path, "/tmp/perf-%ld.map", (long)getpid());
             perfMap = fopen(path, "a");
+#endif
         } else if (!on && perfMap) {
             fclose(perfMap);
             perfMap = NULL;
