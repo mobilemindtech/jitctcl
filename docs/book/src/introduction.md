@@ -60,7 +60,7 @@ fast or slow.
 - It doesn't change the Tcl core. It is a regular package that needs a C
   compiler only to build its backend.
 - A few constructs are refused, such as coroutines, `vwait`, and
-  `tailcall`. The `jit::tcl` hatch runs such a fragment interpreted
+  `info frame`. The `jit::tcl` hatch runs such a fragment interpreted
   inside a compiled procedure.
 
 ## Requirements

@@ -1116,6 +1116,68 @@ JT_FN int jt_callcode(Tcl_Interp *interp, int rc) {
     return rc;
 }
 
+/* tailcall cmd ?arg ...?: the words, the command resolved in the
+ * procedure's namespace ns (NULL: a qualified name), go to *pend, for the
+ * trampoline to run after the procedure returns: JT_TAILPEND */
+JT_FN int jt_tailcall(Tcl_Interp *interp, Tcl_Obj *ns, Tcl_Obj **pend, Tcl_Size objc, Tcl_Obj *const objv[]) {
+    Tcl_Namespace *nsPtr = ns ? Tcl_FindNamespace(interp, Tcl_GetString(ns), NULL, 0) : NULL;
+    Tcl_Command cmd = nsPtr ? Tcl_FindCommand(interp, Tcl_GetString(objv[0]), nsPtr, 0) : NULL;
+    if (*pend) Tcl_DecrRefCount(*pend);
+    *pend = Tcl_NewListObj(objc, objv);
+    Tcl_IncrRefCount(*pend);
+    if (cmd) {
+        Tcl_Obj *full = Tcl_NewObj();
+        Tcl_GetCommandFullName(interp, cmd, full);
+        Tcl_ListObjReplace(NULL, *pend, 0, 1, 1, &full);
+    }
+    return JT_TAILPEND;
+}
+
+/* Tcl 9.1's tailcallList: l is {namespace cmd ?arg ...?} */
+JT_FN int jt_tailcall_list(Tcl_Interp *interp, Tcl_Obj **pend, Tcl_Obj *l) {
+    Tcl_Size n;
+    Tcl_Obj **v;
+    if (Tcl_ListObjGetElements(interp, l, &n, &v) != TCL_OK) return TCL_ERROR;
+    if (n < 2) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("wrong # args: should be \"tailcall command ?arg ...?\"", -1));
+        return TCL_ERROR;
+    }
+    return jt_tailcall(interp, v[0], pend, n - 1, v + 1);
+}
+
+static int jt_tail_done(void *data[], Tcl_Interp *interp, int result) {
+    Tcl_DecrRefCount((Tcl_Obj *)data[0]);
+    return result;
+}
+
+/* run the deferred tailcall words cmd (a reference moved in) that are no
+ * procedure of the module: nr, after the calling command procedure
+ * returns, by Tcl's non-recursive engine (the code as it is); else now
+ * (a direct call: codes other than ok and error are errors, as for any
+ * command called out) */
+JT_FN int jt_tail_eval(Tcl_Interp *interp, Tcl_Obj *cmd, int nr) {
+    Tcl_Size n;
+    Tcl_Obj **v;
+    int rc;
+    if (nr) {
+        Tcl_NRAddCallback(interp, jt_tail_done, cmd, NULL, NULL, NULL);
+        return Tcl_NREvalObj(interp, cmd, 0);
+    }
+    Tcl_ListObjGetElements(NULL, cmd, &n, &v);
+    rc = Tcl_EvalObjv(interp, n, v, 0);
+    if (rc != TCL_OK) rc = jt_badcode(interp, rc, v[0]);
+    Tcl_DecrRefCount(cmd);
+    return rc;
+}
+
+/* the object command procedure of the command name, NULL if none */
+JT_FN void *jt_cmd_proc(Tcl_Interp *interp, Tcl_Obj *name) {
+    Tcl_Command tok = Tcl_GetCommandFromObj(interp, name);
+    Tcl_CmdInfo info;
+    if (!tok || !Tcl_GetCommandInfoFromToken(tok, &info)) return NULL;
+    return (void *)info.objProc;
+}
+
 /* local arrays (larray): a private Tcl array per call, in ::jitc::tcl::la */
 static _Thread_local unsigned long jt_larray_seq;
 JT_FN Tcl_Obj *jt_larray_new(const char *name) {

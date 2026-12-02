@@ -295,7 +295,7 @@ proc ::jitc::tcl::CompileModule {module} {
                 CachePut $key [dict create deps $deps infos $infos csrc $csrc mir $mir]
             }
             dict for {fq P} $procs {
-                Install $fq [list jtmir::bind $fq $h JTC[dict get $P idx]]
+                Install $fq [list jtmir::bind $fq $h JTC[dict get $P idx] JTN[dict get $P idx]]
             }
             jtmir::release $h
         } else {

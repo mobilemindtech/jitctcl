@@ -38,8 +38,6 @@ namespace eval ::jitc::tcl::analyze {
         yield "yield"
         verifyDict "dict operations (planned)"
         expandStart "argument expansion {*} (planned)"
-        tailcall "tailcall"
-        tailcallList "tailcall"
     }
 }
 
@@ -1027,6 +1025,45 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                     default { needStr $P $pc $top "return value" }
                 }
             }
+            tailcallList {
+                # Tcl 9.1, tailcall with {*}: one list {namespace cmd arg ...}
+                needStr $P $pc $top "tailcall"
+                if {[CatchAt $bc $pc] ne ""} { Err $P $pc "tailcall inside catch/try is not supported" }
+                set stack [lrange $stack 0 end-1]
+                dict set calls $pc [list tail]
+                lappend rets obj
+                set succ {}
+            }
+            tailcall {
+                # tailcall cmd ?arg ...? (words: "tailcall" cmd args): the
+                # procedure ends with the command's result (§37)
+                set n [lindex $a 0]
+                set words [lrange $stack end-[expr {$n-1}] end]
+                set stack [lrange $stack 0 end-$n]
+                if {[CatchAt $bc $pc] ne ""} { Err $P $pc "tailcall inside catch/try is not supported" }
+                set cmd [lindex $words 1]
+                set argv [lrange $words 2 end]
+                set res [list escape ""]
+                if {[K $cmd] eq "obj" && [HasA $cmd text]} {
+                    set r [resolve $P $pc [A $cmd text] $registry $argv]
+                    if {[lindex $r 0] eq "call"} { set res $r }
+                }
+                if {[lindex $res 0] eq "call"} {
+                    set tgt [Specialize [lindex $res 1] $argv $registry]
+                    set rv [CallType $P $pc $tgt $argv $registry $retTypes]
+                    dict set calls $pc [list tail call $tgt]
+                    # the callee's codes reach this procedure's caller as they are
+                    foreach x [dict getdef $exitsOf $tgt {}] {
+                        if {$x ni $exits} { lappend exits $x }
+                    }
+                    lappend rets [expr {[K $rv] eq "obj" && [HasA $rv text] && [A $rv text] eq "" ? "void" : [K $rv]}]
+                } else {
+                    foreach w [lrange $words 1 end] { needStr $P $pc $w "argument of tailcall" }
+                    dict set calls $pc [list tail escape]
+                    lappend rets obj
+                }
+                set succ {}
+            }
             returnImm {
                 lassign [NormReturn {*}$a] code level
                 if {$level == 0 && $code != 1} {
@@ -1123,17 +1160,27 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 set stack [lrange $stack 0 $xm-1]
                 set cmd [lindex $words 0]
                 foreach w $words { needStr $P $pc $w "argument" }
-                if {[K $cmd] eq "obj" && [HasA $cmd text] && ![HasA $cmd expand]} {
+                if {[K $cmd] eq "obj" && [HasA $cmd text] && [A $cmd text] in {tailcall ::tailcall} && [llength $words] > 1} {
+                    # tailcall with {*} words: called after the procedure,
+                    # in its caller's frame -- no locals passed
+                    if {[CatchAt $bc $pc] ne ""} { Err $P $pc "tailcall inside catch/try is not supported" }
+                    dict set calls $pc [list tail]
+                    lappend rets obj
+                    set succ {}
+                    set res tail
+                } elseif {[K $cmd] eq "obj" && [HasA $cmd text] && ![HasA $cmd expand]} {
                     set res [resolve $P $pc [A $cmd text] $registry [lrange $words 1 end]]
                     if {[lindex $res 0] ne "escape"} { set res [list escape [A $cmd text] ""] }
                 } else {
                     Strict $P $pc "call of a computed command"
                     set res [list escape "" ""]
                 }
+                if {$res ne "tail"} {
                 dict set calls $pc $res
                 set margs [lmap w [lrange $words 1 end] { expr {[HasA $w expand] ? [V obj] : $w} }]
                 ApplyMirrors $P $pc [expr {[lindex $res 2] eq "all" ? [AllLocals $P] : $margs}] [expr {[lindex $res 2] eq "all"}]
                 lappend stack [V obj]
+                }
             }
             regexp {
                 needStr $P $pc $top "regexp"; needStr $P $pc [lindex $stack end-1] "regexp"

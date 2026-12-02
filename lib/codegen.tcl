@@ -455,6 +455,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     variable curCatch ""
     variable curPc ""
     variable abn
+    variable tailObj {}; set tailSelf 0; set tailDefer 0
     set catchBase {}        ;# catch index -> stack depth at its beginCatch
     set bc [dict get $P bc]
     set lits_ [dict get $bc lits]
@@ -562,9 +563,19 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 set cw [lindex $stack $xm+1]
                 set res [dict get $calls $pc]
                 append c [Hz $pc [lmap av $argv {OE {*}$av}]]
+                if {[lindex $res 0] eq "tail"} {
+                    # tailcall with {*}: the words after "tailcall" (§37)
+                    set tailDefer 1
+                    set argv [lrange $argv 1 end]
+                    set cw [lindex $stack $xm+2]
+                    append c [Escape {tail ""} $xm [list [expr {$xm + 2}] $cw] $argv [dict get $P ns] {} {} $P]
+                    append c [Done $xm [::jitc::tcl::analyze::V obj] $rk]
+                    set fall 0
+                } else {
                 append c [Escape $res $xm [list [expr {$xm + 1}] $cw] $argv [dict get $P ns] {} \
                     [dict getdef [dict get $info mirrors] $pc {}] $P]
                 append c [RefreshAll]
+                }
             }
             exprStk {
                 append c [Escape [dict get $calls $pc] $k1 "" [list [list $k1 $top]] [dict get $P ns] {} \
@@ -890,6 +901,49 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 }]
                 append c "  \{ int _rc; ${pre}_rc = $call;$post if (_rc != TCL_OK) goto [label E_out];[Drops [Top $stack $m]] \}\n"
                 append c [RefreshVar $v]
+            }
+            tailcallList {
+                lassign [Obj $k1 $top] pre o post
+                label X_out; set tailDefer 1
+                append c "  \{ ${pre}_jtx = jt_tailcall_list(interp, &jt_tail_cmd, $o);$post goto X_out; \}\n"
+                set fall 0
+            }
+            tailcall {
+                set cnt [lindex $a 0]
+                set base [expr {$n - $cnt + 1}]   ;# the command word
+                set argv {}
+                for {set kk [expr {$base+1}]} {$kk < $n} {incr kk} {
+                    lappend argv [list $kk [lindex $stack $kk]]
+                }
+                lassign [dict get $calls $pc] - kind tgt
+                append c [Hz $pc [lmap av $argv {OE {*}$av}]]
+                if {$kind eq "call" && [dict get $procs $tgt idx] == $i} {
+                    # the procedure itself: a jump back to the start (§37)
+                    append c [Call $tgt $argv $base $infos $procs self]
+                    set tailSelf 1
+                } else {
+                    # any other: the words (command resolved in the procedure's
+                    # namespace; a procedure of the module by its command) go
+                    # to jt_tail_cmd, run after this procedure returns by the
+                    # module's trampoline (jt_tramp), in the caller's frame
+                    set ov {}; set pre ""; set post ""
+                    if {$kind eq "call"} {
+                        set ov [list [lit [lindex [split $tgt %] 0]]]
+                        set ns NULL
+                    } else {
+                        set ns [lit [dict get $P ns]]
+                    }
+                    set first [expr {$kind eq "call" ? $base + 1 : $base}]
+                    for {set kk $first} {$kk < $n} {incr kk} {
+                        lassign [Obj $kk [lindex $stack $kk]] p1 o p2
+                        append pre $p1; append post $p2; lappend ov $o
+                    }
+                    set m [llength $ov]
+                    label X_out; set tailDefer 1
+                    set j -1
+                    append c "  \{ Tcl_Obj *_ov\[$m\]; $pre[::join [lmap o $ov {set _ "_ov\[[incr j]\] = $o;"}] { }] _jtx = jt_tailcall(interp, $ns, &jt_tail_cmd, $m, _ov);$post goto X_out; \}\n"
+                }
+                set fall 0
             }
             returnImm {
               if {[::jitc::tcl::analyze::NormReturn {*}$a] eq {0 1}} {
@@ -1362,10 +1416,14 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         }
     }
     dict for {spc d} $fe { append cc "  Tcl_Size fi$spc = 0, fm$spc = 0;\n" }
+    if {$tailSelf} {
+        foreach k [dict keys $tailObj] { append cc "  Tcl_Obj *_tco$k = NULL;\n" }
+    }
     dict for {name t} $used {
         if {$t eq "obj"} { append cc "  Tcl_Obj *$name = NULL;\n"; lappend objvars $name } \
         else { append cc "  [ctype $t] $name;\n" }
     }
+    if {$tailSelf} { append cc "T_top: ;\n" }
     for {set k 0} {$k < $np} {incr k} {
         if {[dict get $localT $k] eq "obj"} {
             # a typed parameter whose variable also holds strings: boxed
@@ -1404,8 +1462,24 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     foreach v $larrays {
         append cc "  v$v = jt_larray_new([cstr [::jitc::tcl::analyze::VarName $P $v]]); Tcl_IncrRefCount(v$v);\n"
     }
+    variable lastDefer $tailDefer
+    if {$tailSelf} {
+        # tailcall of itself: every local unset, as in a new call
+        set reset [concat [lmap v $larrays {set _ "if (v$v) { jt_larray_free(interp, v$v); v$v = NULL; }"}] \
+                          [lmap v $linkvars {set _ "jt_tv_unref(vp$v); vp$v = NULL;"}] \
+                          [lmap v [dict keys $iters] {set _ "if (v$v) Tcl_DictObjDone(&ds$v);"}] \
+                          [lmap o $objvars {set _ "JT_DROP($o);"}]]
+        dict for {v t} $localT {
+            if {$t in {none link larray}} continue
+            if {$t ne "obj" && [dict exists $nullable $v]} { lappend reset "v${v}_ok = [expr {$v < $np}];" }
+            if {$t eq "obj" && [dict exists $ucache $v]} { lappend reset "v${v}d = 1;" }
+        }
+        dict for {spc d} $fe { lappend reset "fi$spc = 0; fm$spc = 0;" }
+        set body [string map [list @TAILRESET@ [::join $reset " "]] $body]
+    }
     append cc $body
     set cleanup [::join [concat [lmap v $larrays {set _ "if (v$v) jt_larray_free(interp, v$v);"}] \
+                                [lmap k [dict keys $tailObj] {set _ "JT_DROP(_tco$k);"}] \
                                 [lmap v $linkvars {set _ "jt_tv_unref(vp$v);"}] \
                                 [lmap v [dict keys $iters] {set _ "if (v$v) Tcl_DictObjDone(&ds$v);"}] \
                                 [lmap o $objvars {set _ "JT_DROP($o);"}]] " "]
@@ -1492,13 +1566,51 @@ proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
         uplevel - returnImm - errorPrefixEq - streq - strneq - strcmp - strindex - strfind - strrfind - strmatch
             - listIndex - listIn - listNotIn { return 2 }
         strrange - strmap { return 3 }
-        strcat - list - invokeStk { return [lindex $a 0] }
+        strcat - list - invokeStk - tailcall { return [lindex $a 0] }
+        tailcallList { return 1 }
         foreach_end {
             set spc [dict get $stepOf [expr {$pc - 1}]]
             return [expr {[llength [dict get $fe $spc lists]] + 2}]
         }
         default { return 2 }
     }
+}
+
+# tailcall of the procedure itself: the new arguments into p<k>, the
+# frame reset (every local unset, as in a new call), and a jump back to
+# the parameter copies (T_top).  Owned argument values are kept in _tco<k>
+# (released at the next jump and at exit).
+proc ::jitc::tcl::codegen::TailSelf {TP pre post cargs rk argv} {
+    variable tailObj
+    set cargs [lrange $cargs [expr {$rk eq "void" ? 1 : 2}] end]
+    set c "  \{ $pre"
+    set k 0
+    set assign ""
+    foreach p [dict get $TP sig params] e $cargs {
+        set t [vk [dict get $p type]]
+        if {$t eq "obj"} {
+            append c "Tcl_Obj *_tc$k = $e; Tcl_IncrRefCount(_tc$k); "
+            append assign "JT_DROP(_tco$k); _tco$k = _tc$k; p$k = _tc$k; "
+            dict set tailObj $k 1
+        } else {
+            append c "[ctype $t] _tc$k = $e; "
+            append assign "p$k = _tc$k; "
+        }
+        incr k
+    }
+    append c "$post\n    @TAILRESET@ $assign\n    goto T_top; \}\n"
+    return $c
+}
+
+# info of a procedure that may end with a tailcall other than of itself
+# (JT_TAILPEND)
+proc ::jitc::tcl::codegen::HasTail {info idx procs} {
+    foreach c [dict values [dict get $info calls]] {
+        if {[lindex $c 0] ne "tail"} continue
+        if {[lindex $c 1] eq "call" && [dict get $procs [lindex $c 2] idx] == $idx} continue
+        return 1
+    }
+    return 0
 }
 
 # a code other than ok in rcv, out of any catch: what the procedure
@@ -2020,7 +2132,7 @@ proc ::jitc::tcl::codegen::MathfuncNum {fn argv base} {
     return "$c \}\n"
 }
 
-proc ::jitc::tcl::codegen::Call {target argv base infos procs} {
+proc ::jitc::tcl::codegen::Call {target argv base infos procs {mode ""}} {
     set TP [dict get $procs $target]
     set ti [dict get $TP idx]
     set ret [dict get $infos $target ret]
@@ -2108,6 +2220,7 @@ proc ::jitc::tcl::codegen::Call {target argv base infos procs} {
         lappend cargs _va
         set argv [concat $argv $vargs]
     }
+    if {$mode eq "self"} { return [TailSelf $TP $pre $post $cargs $rk $argv] }
     set c "  { int _rc;"
     if {$rk ne "void"} {
         append c " [ctype $rk] _r[expr {$rk eq "obj" ? " = NULL" : ""}];"
@@ -2117,6 +2230,24 @@ proc ::jitc::tcl::codegen::Call {target argv base infos procs} {
     set fn [expr {[dict getdef $inlineMode $ti auto] eq "never" ? "JTp$ti" : "JT$ti"}]
     append c "    _rc = $fn\([::join $cargs {, }]); jt_depth--;$post\n"
     variable abn; variable curPc
+    if {[HasTail [dict get $infos $target] $ti $procs]} {
+        # the callee ended with a tailcall: run it now, its result typed
+        append c "    if (_rc == JT_TAILPEND) \{ _rc = jt_tramp(interp, 0);"
+        switch -- $rk {
+            void { }
+            obj { append c " if (_rc == TCL_OK) \{ _r = Tcl_GetObjResult(interp); Tcl_IncrRefCount(_r); \}" }
+            char { append c " if (_rc == TCL_OK) _rc = jt_get_char(interp, Tcl_GetObjResult(interp), &_r);" }
+            double { append c " if (_rc == TCL_OK) _rc = Tcl_GetDoubleFromObj(interp, Tcl_GetObjResult(interp), &_r);" }
+            default {
+                if {$ret eq "bool"} {
+                    append c " if (_rc == TCL_OK) \{ int _b; _rc = JT_GETBOOL(interp, Tcl_GetObjResult(interp), &_b); _r = _b; \}"
+                } else {
+                    append c " if (_rc == TCL_OK) _rc = Tcl_GetWideIntFromObj(interp, Tcl_GetObjResult(interp), &_r);"
+                }
+            }
+        }
+        append c " \}\n"
+    }
     switch -- [dict getdef $abn $curPc ""] {
         catch {
             variable curCatch
@@ -2409,7 +2540,7 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
             append pre "if (v$v) \{ _ln\[2*_nk\] = [lit [::jitc::tcl::analyze::VarName $P $v]]; _ln\[2*_nk+1\] = v$v; _nk++; \} "
         }
         set nk _nk
-    } elseif {$kind ne "builtin"} {
+    } elseif {$kind ni {builtin tail}} {
         # resolved in the proc's namespace, from a frame of its own (as in
         # a proc body; the jit::proc itself pushes no frame)
         set fast 1
@@ -2462,7 +2593,11 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
         if {$fast} {
             append c "    _rc = jt_call_ns(interp, $lam, $nl, _in, $nk, _ln, _xn, _xv, &_r, _out);$post Tcl_DecrRefCount(_xl);\n"
         } else {
-            append c "    _rc = jt_escape(interp, _xn, _xv, &_r);$post Tcl_DecrRefCount(_xl);\n"
+            if {$kind eq "tail"} {
+                append c "    _rc = jt_tailcall(interp, [lit $ns], &jt_tail_cmd, _xn, _xv);$post Tcl_DecrRefCount(_xl);\n"
+            } else {
+                append c "    _rc = jt_escape(interp, _xn, _xv, &_r);$post Tcl_DecrRefCount(_xl);\n"
+            }
         }
     } else {
     set set ""
@@ -2484,6 +2619,11 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
             append c [RefreshVar $v]
             incr j
         }
+    }
+    if {$kind eq "tail"} {
+        # called from Tcl: the command runs after this one returns (§37)
+        label X_out
+        append c "    if (_rc == JT_TAILPEND) \{ _jtx = _rc; goto X_out; \}\n"
     }
     append c "    if (_rc != TCL_OK) goto [label E_out];\n"
     if {$fast && $mirrored} {
@@ -2591,7 +2731,14 @@ proc ::jitc::tcl::codegen::entry {i P ret} {
         if {$variadic && [dict get $p name] eq "args"} { lappend usage "?arg ...?" } \
         elseif {[dict get $p hasDefault]} { lappend usage "?[dict get $p name]?" } else { incr req; lappend usage [dict get $p name] }
     }
-    set c "int JTC$i\(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]) {\n  (void)cd;\n"
+    # a procedure with tailcalls (§37): an NR command, JTN<i>, that runs the
+    # deferred command after the procedure returns (no C recursion: a
+    # tailcall chain of any length); JTC<i> calls it for non-NR callers
+    variable lastDefer
+    set defer $lastDefer
+    variable deferIdx
+    if {$defer} { lappend deferIdx $i }
+    set c "[expr {$defer ? "static " : ""}]int JT[expr {$defer ? "B" : "C"}]$i\(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]) {\n  (void)cd;\n"
     append c "  if (!jt_inited) jt_init();\n"
     set tooMany [expr {$variadic ? "" : " || objc > [expr {$np+1}]"}]
     append c "  if (objc < [expr {$req+1}]$tooMany) { Tcl_WrongNumArgs(interp, 1, objv, [cstr [::join $usage { }]]); return TCL_ERROR; }\n"
@@ -2624,7 +2771,13 @@ proc ::jitc::tcl::codegen::entry {i P ret} {
         lappend cargs a$k
         incr k
     }
-    append c "  { int _rc = JT$i\([::join $cargs {, }]); if (_rc != TCL_OK) return _rc; }\n"
+    if {$defer} {
+        append c "  { int _rc = JT$i\([::join $cargs {, }]);\n"
+        append c "    if (_rc == JT_TAILPEND) return _rc;\n"
+        append c "    if (_rc != TCL_OK) return _rc; }\n"
+    } else {
+        append c "  { int _rc = JT$i\([::join $cargs {, }]); if (_rc != TCL_OK) return _rc; }\n"
+    }
     switch -- $ret {
         void   { append c "  Tcl_ResetResult(interp);\n" }
         double { append c "  Tcl_SetObjResult(interp, Tcl_NewDoubleObj(r));\n" }
@@ -2634,6 +2787,12 @@ proc ::jitc::tcl::codegen::entry {i P ret} {
         default { append c "  Tcl_SetObjResult(interp, r); Tcl_DecrRefCount(r);\n" }
     }
     append c "  return TCL_OK;\n}\n\n"
+    if {$defer} {
+        append c "int JTN$i\(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]) {\n"
+        append c "  int _rc = JTB$i\(cd, interp, objc, objv);\n  return _rc == JT_TAILPEND ? jt_tramp(interp, 1) : _rc;\n}\n\n"
+        append c "int JTC$i\(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]) {\n"
+        append c "  return Tcl_NRCallObjProc(interp, JTN$i, cd, objc, objv);\n}\n\n"
+    }
     return $c
 }
 
@@ -2657,11 +2816,30 @@ proc ::jitc::tcl::codegen::module {procs infos} {
     }
     append c "\n"
     set bodies ""
+    variable deferIdx {}
     dict for {fq P} $procs {
         set i [dict get $P idx]
         append bodies "/* ---- $fq ---- */\n"
         append bodies [proc1 $i $P [dict get $infos $fq] $infos $procs]
         if {![dict exists $P variant]} { append bodies [entry $i $P [dict get $infos $fq ret]] }
+    }
+    if {[llength $deferIdx]} {
+        # tailcall chains (§37): a deferred command that is a procedure of
+        # this module runs here, in a loop; any other through Tcl (NR)
+        set tr "static int jt_tramp(Tcl_Interp *interp, int nr) {\n  for (;;) {\n"
+        append tr "    Tcl_Obj *_t = jt_tail_cmd, **_v; Tcl_Size _n; int _rc; void *_p;\n    jt_tail_cmd = NULL;\n"
+        append tr "    Tcl_ListObjGetElements(NULL, _t, &_n, &_v);\n    _p = jt_cmd_proc(interp, _v\[0\]);\n"
+        set sep "    "
+        foreach i $deferIdx {
+            append tr "${sep}if (_p == (void *)JTC$i) _rc = JTB$i\(NULL, interp, (int)_n, _v);\n"
+            set sep "    else "
+        }
+        append tr "    else return jt_tail_eval(interp, _t, nr);\n"
+        append tr "    Tcl_DecrRefCount(_t);\n    if (_rc != JT_TAILPEND) return _rc;\n  }\n}\n\n"
+        append bodies $tr
+        set fwd "static int jt_tramp(Tcl_Interp *interp, int nr);\n"
+        foreach i $deferIdx { append fwd "int JTC$i\(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]);\n" }
+        set bodies "$fwd$bodies"
     }
     # literal table (filled while generating the bodies)
     set nl [dict size $lits]

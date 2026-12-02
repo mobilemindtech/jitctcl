@@ -220,7 +220,7 @@ frame, so frames are created only where they are needed:
   `set $name`, `expr $e`) mirror *all* locals. This is correct but slow,
   and confined to the procedures that use these constructs, which are
   typically glue code.
-- **Constructs that need the frame to persist** (`yield`, `tailcall`,
+- **Constructs that need the frame to persist** (`yield`,
   `info frame`, `trace`/`vwait` on locals) are refused
   with a clear message. The `jit::tcl` hatch covers the rest.
 
@@ -287,7 +287,7 @@ as Tcl, or it fails loudly.**
 - **Glue code doesn't gain.** Code that mostly calls Tcl commands (regexp,
   string map, lsort) runs at about interpreter speed, sometimes a little
   slower when it passes variables by name in a loop.
-- **Missing pieces.** These include `dict update`/`dict with`, `tailcall`,
+- **Missing pieces.** These include `dict update`/`dict with`,
   debugging information
   that maps machine code back to Tcl lines, and builds for macOS, Windows,
   and non-x86_64 platforms.

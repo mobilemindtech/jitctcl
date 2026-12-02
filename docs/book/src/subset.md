@@ -32,7 +32,8 @@ each bytecode operation becomes. There are three possible outcomes:
   `continue`, `return` (including `return -options`, and `return -code`
   / `-level` with literal values: `return -level 2`, `return -code break`,
   custom codes, passed between compiled procedures as in Tcl), `error`,
-  `throw`, `catch`, `try/on/trap/finally`.
+  `throw`, `catch`, `try/on/trap/finally`, `tailcall` (see
+  [Calling Tcl](calls.md#tailcall)).
 - **Strings**: `string index|range|length|first|last|equal|compare|cat`,
   `string is <class>`, `string map` with a single pair, `eq`/`ne`/`in`/`ni`,
   indexes such as `end-1` and `$i+1`.
@@ -63,7 +64,7 @@ the call.
 | construct | why | what to do |
 |---|---|---|
 | `yield`, `yieldto` | compiled code can't be suspended | keep the coroutine body as a proc |
-| `tailcall` | needs the proc's own frame | `return [cmd ...]` |
+| `tailcall` inside `catch`/`try` | the caught script would have to end the procedure | move it out of the `catch` |
 | `info frame`, `info locals`, `info vars` | inspect the proc's frame | `jit::tcl` hatch or a plain proc |
 | `vwait`, `trace` on a local | need a Tcl variable that lives in a frame | use a namespace variable |
 | a call, inside a loop, of a `jit::proc` that may `return -code break`/`continue` | the loop would have to be left from the middle of the call | a plain proc, or `catch` around the call |

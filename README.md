@@ -59,7 +59,7 @@ The core language becomes native code: arithmetic and `expr`, control flow
 strings, lists, dicts, local and namespace variables, arrays, `upvar`, and
 direct C calls between `jit::proc`s. Any other command is called through
 the Tcl interpreter, with the same semantics. A few constructs that need the
-procedure's own Tcl frame (`yield`, `tailcall`, `info frame`, ...) are
+procedure's own Tcl frame (`yield`, `info frame`, ...) are
 refused with a clear message. The `jit::tcl` hatch runs such a fragment
 interpreted inside a compiled procedure.
 

@@ -42,6 +42,8 @@ typedef struct {
     size_t epoch;
     Tcl_Dict dictionaryPtr;
 } Tcl_DictSearch;
+typedef int (Tcl_ObjCmdProc) (void *clientData, Tcl_Interp *interp,
+ int objc, struct Tcl_Obj *const *objv);
 #define TCL_OK 0
 #define TCL_ERROR 1
 #define TCL_RETURN 2
@@ -84,6 +86,7 @@ extern int Tcl_ListObjAppendElement(Tcl_Interp *interp, Tcl_Obj *listPtr, Tcl_Ob
 extern int Tcl_ListObjAppendList(Tcl_Interp *interp, Tcl_Obj *listPtr, Tcl_Obj *elemListPtr);
 extern int Tcl_ListObjGetElements(Tcl_Interp *interp, Tcl_Obj *listPtr, Tcl_Size *objcPtr, Tcl_Obj ***objvPtr);
 extern int Tcl_ListObjLength(Tcl_Interp *interp, Tcl_Obj *listPtr, Tcl_Size *lengthPtr);
+extern int Tcl_NRCallObjProc(Tcl_Interp *interp, Tcl_ObjCmdProc *objProc, void *clientData, Tcl_Size objc, Tcl_Obj *const objv[]);
 extern Tcl_Obj * Tcl_NewDictObj(void);
 extern Tcl_Obj * Tcl_NewDoubleObj(double doubleValue);
 extern Tcl_Obj * Tcl_NewListObj(Tcl_Size objc, Tcl_Obj *const objv[]);

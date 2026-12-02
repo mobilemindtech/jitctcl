@@ -53,6 +53,8 @@ set obj [one {(typedef struct Tcl_Obj \{.*?\} Tcl_Obj;)} $pp Tcl_Obj]
 # dict for: a search lives in the generated function's frame
 set dictT [one {(typedef struct Tcl_Dict_ \*Tcl_Dict;)} $pp Tcl_Dict]
 set dsearch [one {(typedef struct \{[^\{\}]*\} Tcl_DictSearch;)} $pp Tcl_DictSearch]
+# tailcall: the NR entry (Tcl_NRCallObjProc)
+set cmdproc [one {(typedef int \(Tcl_ObjCmdProc\) \([^;]*\);)} $pp Tcl_ObjCmdProc]
 if {[regexp {#define TCL_MEM_DEBUG} $macros]} { error "gen_rt_tcl: TCL_MEM_DEBUG builds are not supported" }
 
 set out "/* rt_tcl.h -- minimal Tcl declarations for generated code.
@@ -72,6 +74,7 @@ $irep
 $obj
 $dictT
 $dsearch
+$cmdproc
 "
 foreach m {TCL_OK TCL_ERROR TCL_RETURN TCL_BREAK TCL_CONTINUE TCL_APPEND_VALUE TCL_LIST_ELEMENT TCL_LEAVE_ERR_MSG} {
     append out "#define $m [one "#define $m (\[^\\n\]+)" $macros $m]\n"

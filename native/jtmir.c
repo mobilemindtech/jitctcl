@@ -475,14 +475,21 @@ static int BindCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
     Tcl_HashEntry *e;
     Unit *u;
     void *f;
-    if (objc != 4) { Tcl_WrongNumArgs(interp, 1, objv, "cmdName handle symbol"); return TCL_ERROR; }
+    void *nre = NULL;
+    if (objc != 4 && objc != 5) { Tcl_WrongNumArgs(interp, 1, objv, "cmdName handle symbol ?nrSymbol?"); return TCL_ERROR; }
     e = Tcl_FindHashEntry(&d->units, Tcl_GetString(objv[2]));
     if (!e) { Tcl_SetObjResult(interp, Tcl_ObjPrintf("no jtmir unit \"%s\"", Tcl_GetString(objv[2]))); return TCL_ERROR; }
     u = Tcl_GetHashValue(e);
     f = FindFunc(u, Tcl_GetString(objv[3]));
     if (!f) { Tcl_SetObjResult(interp, Tcl_ObjPrintf("no exported function \"%s\"", Tcl_GetString(objv[3]))); return TCL_ERROR; }
+    /* nrSymbol, if the unit exports it: the NR implementation (tailcall) */
+    if (objc == 5) nre = FindFunc(u, Tcl_GetString(objv[4]));
     u->refs++;
-    Tcl_CreateObjCommand(interp, Tcl_GetString(objv[1]), (Tcl_ObjCmdProc *)f, u, CmdDeleted);
+    if (nre) {
+        Tcl_NRCreateCommand(interp, Tcl_GetString(objv[1]), (Tcl_ObjCmdProc *)f, (Tcl_ObjCmdProc *)nre, u, CmdDeleted);
+    } else {
+        Tcl_CreateObjCommand(interp, Tcl_GetString(objv[1]), (Tcl_ObjCmdProc *)f, u, CmdDeleted);
+    }
     return TCL_OK;
 }
 

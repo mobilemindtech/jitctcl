@@ -454,4 +454,48 @@ test rcode-1.2 {a call that may return -code break inside a loop is refused} -bo
     list [catch {::rck::lp} m] [lindex [split $m \n] 0]
 } -result {1 {jit::proc ::rck::lp: ::rck::brk may return -code break, inside a loop}}
 
+test tail-1.1 {tailcall: same results as Tcl (itself as a loop, other procedures, other commands, {*})} -body {
+    set defs {
+        proc sum {n acc} { if {$n == 0} { return $acc }; tailcall sum [expr {$n-1}] [expr {$acc+$n}] }
+        proc cat {l s} { if {![llength $l]} { return $s }; set h [lindex $l 0]; if {[info exists tmp]} { return BAD }; set tmp 1; tailcall cat [lrange $l 1 end] "$s$h" }
+        proc even {n} { if {$n == 0} { return 1 }; tailcall odd [expr {$n-1}] }
+        proc odd {n} { if {$n == 0} { return 0 }; tailcall even [expr {$n-1}] }
+        proc tl {x} { tailcall string toupper $x }
+        proc tset {} { tailcall set ::tcg 42 }
+        proc terr {} { tailcall error boom }
+        proc va {n args} { if {$n == 0} { return $args }; tailcall va [expr {$n-1}] {*}$args $n }
+        proc tlist {a b} { set q [list $a $b]; tailcall list {*}$q z }
+        proc tup {} { set y 9; tailcall uplevel 1 {incr y 10} }
+    }
+    namespace eval ::tci $defs
+    namespace eval ::tcj [string map {"proc " "jit::proc "} $defs]
+    # the caller of tup, whose frame uplevel 1 from it must not reach
+    proc ::tci::wrap {} { set y 1; tup; return $y }
+    proc ::tcj::wrap {} { set y 1; tup; return $y }
+    set bad {}
+    foreach c {{sum 100000 0} {cat {a b c d} ""} {even 10} {odd 7} {even 900} {tl abc} {tset} {terr} {va 3} {tlist p q} {wrap}} {
+        set a [list [catch {::tci::[lindex $c 0] {*}[lrange $c 1 end]} m] $m]
+        set b [list [catch {::tcj::[lindex $c 0] {*}[lrange $c 1 end]} m] $m]
+        if {$a ne $b} { lappend bad $c $a $b }
+    }
+    set bad
+} -result {}
+
+testConstraint mirBackend [expr {[dict get $::jitc::tcl::config -backend] eq "mir"}]
+test tail-1.2 {a tailcall chain of any length, also under a direct call between jit::procs} -constraints mirBackend -body {
+    namespace eval ::tck {
+        jit::proc ev {n:int} int { if {$n == 0} { return 1 }; tailcall od [expr {$n-1}] }
+        jit::proc od {n:int} int { if {$n == 0} { return 0 }; tailcall ev [expr {$n-1}] }
+        jit::proc use {n:int} { set r [ev $n]; return [list $r [expr {$r + 1}]] }
+        jit::proc loop {n:int acc:int} int { if {$n == 0} { return $acc }; tailcall loop [expr {$n-1}] [expr {$acc+1}] }
+    }
+    list [::tck::ev 200000] [::tck::use 200001] [::tck::loop 1000000 0] \
+        [dict get [lindex [dict get [jit::report ::tck::use] calls] 0] kind]
+} -result {1 {0 1} 1000000 direct}
+
+test tail-1.3 {tailcall inside catch is refused} -body {
+    namespace eval ::tcl3 { jit::proc f {} { catch { tailcall list a } } }
+    list [catch {::tcl3::f} m] [lindex [split $m \n] 0]
+} -result {1 {jit::proc ::tcl3::f: tailcall inside catch/try is not supported}}
+
 cleanupTests

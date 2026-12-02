@@ -62,6 +62,31 @@ Commands whose variable names are computed (`set $name`, `eval $script`,
 be named. This is correct but slower, and it forces those locals to be
 generic Tcl values in that procedure.
 
+## tailcall
+
+`tailcall cmd ?arg ...?` works as in Tcl: the procedure ends, and `cmd`
+runs in its caller's frame, resolved in the procedure's namespace. Its
+result is the procedure's result.
+
+- **A tailcall of the procedure itself** is a jump back to its start, with
+  every local unset as in a new call. A tail-recursive loop runs at native
+  speed and in constant stack:
+
+  ```tcl
+  jit::proc count {n:int acc:int} int {
+      if {$n == 0} { return $acc }
+      tailcall count [expr {$n - 1}] [expr {$acc + 1}]
+  }
+  count 1000000 0   ;# 2.7 ms; interpreted, 1.1 s
+  ```
+
+- **A tailcall of any other command** runs after the procedure has
+  returned, so a chain of tailcalls between procedures (a state machine,
+  mutual recursion) also runs in constant stack. With the `mir` backend
+  the chain has no length limit, as in Tcl; with the `jitc` backend it
+  is bounded by Tcl's nesting limit (about 1000).
+- `tailcall` inside `catch` or `try` is refused.
+
 ## The jit::tcl hatch
 
 ```

@@ -1736,3 +1736,58 @@ espelhamento (`_ln`) passam a existir.
 
 Levantamento do tcllib: 3501 → 3525 procs compilam (97,6%), nenhum erro
 de compilador.
+
+## 37. tailcall
+
+O Tcl compila `tailcall cmd args` em `tailcall n` (palavras "tailcall",
+cmd, args) e, no 9.1, com `{*}`, em `tailcallList` (uma lista
+`{namespace cmd args}`); no 9.0 a forma com `{*}` chega como
+`invokeExpanded` com a palavra "tailcall". Semântica: o proc termina e o
+comando, resolvido no namespace do proc, roda no frame de quem chamou,
+com o resultado e o código dele.
+
+### Para si mesmo: laço
+
+`tailcall` da própria proc (mesmo índice, mesma variante) vira um salto
+para `T_top`, antes das cópias dos parâmetros: os argumentos novos vão
+para `p<k>` (os `obj` com referência própria em `_tco<k>`, solta no
+salto seguinte e na saída), e o "frame" é zerado como numa chamada nova
+— os `obj` soltos, `v<i>_ok` dos numéricos anuláveis, caches Unicode
+sujos, contadores de foreach, arrays locais e links recriados. Um laço
+de cauda tipado vira um `goto` sem nenhuma chamada (1M iterações:
+2,7 ms; interpretado, 1,1 s).
+
+### Para outros: adiado, com trampolim
+
+Qualquer outro `tailcall` guarda as palavras em `jt_tail_cmd` (estático
+do módulo; comando resolvido no namespace do proc com `Tcl_FindCommand`,
+procs do módulo pelo nome qualificado) e a função retorna `JT_TAILPEND`
+pela saída `X_out`. Quem resolve é `jt_tramp`, gerado por módulo:
+
+- procs do módulo (o `objProc` do comando é o `JTC<i>` do módulo) rodam
+  em laço pelo `JTB<i>` (a entrada sem o tratamento de `JT_TAILPEND`):
+  uma cadeia `even`/`odd` de qualquer tamanho não cresce nem a pilha C
+  nem o aninhamento do Tcl;
+- outro comando: vindo do Tcl, `Tcl_NREvalObj` depois que o comando
+  retorna (o wrapper das procs com tailcall é um comando NR:
+  `Tcl_NRCreateCommand(JTC<i>, JTN<i>)` pelo `jtmir::bind`, e `JTC<i>`
+  chama `Tcl_NRCallObjProc`); numa chamada direta, na hora, com
+  `Tcl_EvalObjv`.
+
+A chamada direta (C) a uma proc que pode terminar em tailcall trata
+`JT_TAILPEND` rodando o trampolim ali e convertendo o resultado do interp
+para o tipo de retorno do alvo.
+
+Como nenhum jit::proc tem frame, rodar o comando "no frame de quem
+chamou" é só não empilhar nada: `tailcall uplevel 1 ...` e `tailcall set
+x 1` se comportam como no Tcl, e as locais não são espelhadas (já não
+existem no Tcl nesse ponto).
+
+### Limites
+
+- `tailcall` dentro de catch/try é recusado.
+- No backend jitc, o `bind` é do jitc (sem NR, e o endereço do comando
+  não bate com o da função vista no módulo): a cadeia entre procs fica
+  limitada pelo aninhamento do Tcl (~1000).
+- `jitc` (C23) reserva `defer`: o parâmetro de `jt_tailcall` não pode ter
+  esse nome.

@@ -147,7 +147,11 @@ JT_FN int jt_err_depth(Tcl_Interp *interp);
 #define JT_MAX_DEPTH 10000
 #ifndef JT_AOT
 static int jt_depth;      /* per module: the recursion limit of direct calls */
+/* tailcall: the words in jt_tail_cmd, run by the module's trampoline
+ * after the procedure returns JT_TAILPEND (design.md §37) */
+static Tcl_Obj *jt_tail_cmd;
 #endif
+#define JT_TAILPEND (-77)
 
 /* ======================================================================
  * Phase 2: strings and lists
@@ -354,6 +358,10 @@ JT_FN int jt_err_retkind(Tcl_Interp *interp);
 JT_FN void jt_set_return_opts(Tcl_Interp *interp, int code, int level);
 JT_FN int jt_return_imm(Tcl_Interp *interp, Tcl_Obj *value, Tcl_Obj *opts, int code, int level);
 JT_FN int jt_callcode(Tcl_Interp *interp, int rc);
+JT_FN int jt_tailcall(Tcl_Interp *interp, Tcl_Obj *ns, Tcl_Obj **pend, Tcl_Size objc, Tcl_Obj *const objv[]);
+JT_FN int jt_tail_eval(Tcl_Interp *interp, Tcl_Obj *cmd, int nr);
+JT_FN int jt_tailcall_list(Tcl_Interp *interp, Tcl_Obj **pend, Tcl_Obj *l);
+JT_FN void *jt_cmd_proc(Tcl_Interp *interp, Tcl_Obj *name);
 /* local arrays: a private Tcl array per call */
 JT_FN Tcl_Obj *jt_larray_new(const char *name);
 JT_FN void jt_larray_free(Tcl_Interp *interp, Tcl_Obj *n);

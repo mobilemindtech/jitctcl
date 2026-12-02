@@ -33,7 +33,7 @@ namespace eval ::jitc::tcl::frontend {
         break continue infoLevelArgs infoLevelNumber resolveCmd exprStk
         expandStart expandStkTop invokeExpanded lmap_collect regexp strmap
         isEmpty jumpTableNum errorPrefixEq uplevel
-        dictFirst dictNext dictIncrImm dictLappend dictAppend
+        dictFirst dictNext dictIncrImm dictLappend dictAppend tailcall tailcallList
     }
 }
 
