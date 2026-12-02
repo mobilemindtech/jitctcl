@@ -299,8 +299,12 @@ proc ::jitc::tcl::analyze::needStr {P pc v what} {
 # index operand: int value or constant index text
 proc ::jitc::tcl::analyze::needIndex {P pc v what} {
     switch -- [K $v] {
-        int - none { return }
-        obj - double {
+        int - none - num { return }
+        obj {
+            # a constant index, or any string: parsed at run time (jt_index)
+            return
+        }
+        double {
             if {[HasA $v text] && [parseIndex [A $v text]] ne ""} return
         }
     }

@@ -623,3 +623,43 @@ JT_FN Tcl_Obj *jt_trycvt(Tcl_Interp *interp, Tcl_Obj *o) {
     Tcl_IncrRefCount(r);
     return r;
 }
+
+/* an index given as a string (end-1, 2+1...) or as a double, for a sequence
+ * of n elements: JT_WMIN with Tcl's error when it is not an index */
+JT_FN Tcl_WideInt jt_index(Tcl_Interp *interp, Tcl_Obj *o, Tcl_WideInt n) {
+    Tcl_Size i;
+    if (Tcl_GetIntForIndex(interp, o, (Tcl_Size)(n - 1), &i) != TCL_OK) return JT_WMIN;
+    return (Tcl_WideInt)i;
+}
+JT_FN Tcl_WideInt jt_index_d(Tcl_Interp *interp, double d, Tcl_WideInt n) {
+    Tcl_Obj *o = Tcl_NewDoubleObj(d);
+    Tcl_WideInt r;
+    Tcl_IncrRefCount(o);
+    r = jt_index(interp, o, n);
+    Tcl_DecrRefCount(o);
+    return r;
+}
+
+/* lindex with an index that is a string: one index (fast), or an index
+ * list (nested, or empty: the list itself) through ::lindex.  A new
+ * reference, or NULL with an error */
+JT_FN Tcl_Obj *jt_lindex(Tcl_Interp *interp, Tcl_Obj *l, Tcl_Obj *i) {
+    Tcl_Size n, idx;
+    Tcl_Obj **e, *r, *ov[3];
+    int rc;
+    if (Tcl_ListObjGetElements(interp, l, &n, &e) != TCL_OK) return NULL;
+    if (Tcl_GetIntForIndex(NULL, i, n - 1, &idx) == TCL_OK) {
+        r = (idx >= 0 && idx < n) ? e[idx] : jt_empty();
+        Tcl_IncrRefCount(r);
+        return r;
+    }
+    ov[0] = Tcl_NewStringObj("::lindex", -1); ov[1] = l; ov[2] = i;
+    Tcl_IncrRefCount(ov[0]);
+    rc = Tcl_EvalObjv(interp, 3, ov, 0);
+    Tcl_DecrRefCount(ov[0]);
+    if (rc != TCL_OK) return NULL;
+    r = Tcl_GetObjResult(interp);
+    Tcl_IncrRefCount(r);
+    Tcl_ResetResult(interp);
+    return r;
+}

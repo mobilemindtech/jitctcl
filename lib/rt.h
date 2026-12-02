@@ -301,3 +301,8 @@ JT_FN void jt_append_num(Tcl_Obj *r, int t, Tcl_WideInt i, double d);
 JT_FN int jt_err_novar(Tcl_Interp *interp, const char *name, int op);
 /* expr {$s}: numeric strings become canonical numbers */
 JT_FN Tcl_Obj *jt_trycvt(Tcl_Interp *interp, Tcl_Obj *o);
+/* an index given as a string or a double: JT_WMIN with an error if invalid */
+JT_FN Tcl_WideInt jt_index(Tcl_Interp *interp, Tcl_Obj *o, Tcl_WideInt n);
+JT_FN Tcl_WideInt jt_index_d(Tcl_Interp *interp, double d, Tcl_WideInt n);
+/* lindex with a string index (an index list in Tcl) */
+JT_FN Tcl_Obj *jt_lindex(Tcl_Interp *interp, Tcl_Obj *l, Tcl_Obj *i);

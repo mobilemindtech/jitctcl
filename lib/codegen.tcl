@@ -338,12 +338,25 @@ proc ::jitc::tcl::codegen::RefreshVar {v} {
 }
 
 # index expression for an index operand: int value or constant spec
+# C expression of an index operand for a sequence of n elements.  Dynamic
+# ones (strings that are not constant indexes, nums) evaluate to JT_WMIN
+# after an error: see IndexCheck.
 proc ::jitc::tcl::codegen::Index {k v n} {
     if {[K $v] eq "int" && ![HasA $v text]} { return [E $k $v] }
-    set spec [::jitc::tcl::analyze::parseIndex [A $v text]]
+    if {[K $v] eq "num"} {
+        lassign [NumSlot $k] nt ni nd
+        return "($nt ? jt_index_d(interp, $nd, $n) : $ni)"
+    }
+    set spec [expr {[HasA $v text] ? [::jitc::tcl::analyze::parseIndex [A $v text]] : ""}]
+    if {$spec eq ""} { return "jt_index(interp, [E $k $v], $n)" }
     lassign $spec kind x
     if {$kind eq "abs"} { return "((Tcl_WideInt)$x)" }
     return "((Tcl_WideInt)($n) - 1 + ($x))"
+}
+# "if (var == JT_WMIN) ..." when the index expression can fail
+proc ::jitc::tcl::codegen::IndexCheck {expr var post} {
+    if {[string match *jt_index* $expr]} { return " if ($var == JT_WMIN) {$post goto [label E_out]; }" }
+    return ""
 }
 proc ::jitc::tcl::codegen::IndexSpec {spec n} {
     lassign [::jitc::tcl::analyze::parseIndex $spec] kind x
@@ -676,15 +689,20 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 }
             }
             strindex {
+                append c [Hz $pc [list [OE $k1 $top]]]
                 lassign [Uni $k2 $sec] pre u nn post
                 set ix [Index $k1 $top $nn]
-                append c "  { ${pre}Tcl_WideInt _i = $ix; Tcl_WideInt _r = (_i >= 0 && _i < $nn) ? (Tcl_WideInt)$u\[_i\] : -1;$post[Drops [list $k2 $sec]] [slot $k2 char] = _r; }\n"
+                append c "  { ${pre}Tcl_WideInt _i = $ix;[IndexCheck $ix _i $post] Tcl_WideInt _r = (_i >= 0 && _i < $nn) ? (Tcl_WideInt)$u\[_i\] : -1;$post[Drops [list $k2 $sec $k1 $top]] [slot $k2 char] = _r; }\n"
+                append c [RefreshFor]
             }
             strrange {
                 set k3 [expr {$n-3}]; set third [lindex $stack end-2]
+                append c [Hz $pc [list [OE $k2 $sec] [OE $k1 $top]]]
                 lassign [Uni $k3 $third] pre u nn post
                 set f [Index $k2 $sec $nn]; set l [Index $k1 $top $nn]
-                append c "  { ${pre}Tcl_Obj *_r = jt_range($u, $nn, $f, $l); Tcl_IncrRefCount(_r);$post[Drops [list $k3 $third]] [slot $k3 obj] = _r; }\n"
+                append c "  { ${pre}Tcl_WideInt _f = $f;[IndexCheck $f _f $post] Tcl_WideInt _l = $l;[IndexCheck $l _l $post]"
+                append c " Tcl_Obj *_r = jt_range($u, $nn, _f, _l); Tcl_IncrRefCount(_r);$post[Drops [list $k1 $top $k2 $sec $k3 $third]] [slot $k3 obj] = _r; }\n"
+                append c [RefreshFor]
             }
             strrangeImm {
                 lassign [Uni $k1 $top] pre u nn post
@@ -771,17 +789,27 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 append c [RefreshFor]
             }
             listIndex - listIndexImm {
+                if {$op eq "listIndex" && [K $top] eq "obj"
+                        && !([HasA $top text] && [::jitc::tcl::analyze::parseIndex [A $top text]] ne "")} {
+                    # the index is an index list in Tcl: jt_lindex
+                    append c [Hz $pc [list [OE $k2 $sec] [OE $k1 $top]]]
+                    lassign [Obj $k2 $sec] pre o post
+                    append c "  \{ ${pre}Tcl_Obj *_r = jt_lindex(interp, $o, [E $k1 $top]);$post if (!_r) goto [label E_out];[Drops [Top $stack 2]] [slot $k2 obj] = _r; \}\n"
+                    append c [RefreshFor]
+                } else {
                 if {$op eq "listIndex"} {
                     set lk $k2; set lv $sec; set ix [Index $k1 $top _n]; set dropped [Top $stack 2]
+                    append c [Hz $pc [list [OE $lk $lv] [OE $k1 $top]]]
                 } else {
                     set lk $k1; set lv $top; set ix [IndexSpec [lindex $a 0] _n]; set dropped [Top $stack 1]
+                    append c [Hz $pc [list [OE $lk $lv]]]
                 }
-                append c [Hz $pc [list [OE $lk $lv]]]
                 lassign [Obj $lk $lv] pre o post
                 append c "  { ${pre}Tcl_Size _n; Tcl_Obj **_e; Tcl_Obj *_r; int _rc = Tcl_ListObjGetElements(interp, $o, &_n, &_e);"
                 append c " if (_rc != TCL_OK) {$post goto [label E_out]; }"
-                append c " { Tcl_WideInt _i = $ix; _r = (_i >= 0 && _i < _n) ? _e\[_i\] : jt_empty(); } Tcl_IncrRefCount(_r);$post[Drops $dropped] [slot $lk obj] = _r; }\n"
+                append c " { Tcl_WideInt _i = $ix;[IndexCheck $ix _i $post] _r = (_i >= 0 && _i < _n) ? _e\[_i\] : jt_empty(); } Tcl_IncrRefCount(_r);$post[Drops $dropped] [slot $lk obj] = _r; }\n"
                 append c [RefreshFor]
+                }
             }
             listRangeImm {
                 append c [Hz $pc [list [OE $k1 $top]]]
