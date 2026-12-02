@@ -737,3 +737,15 @@ JT_FN Tcl_Obj *jt_tv_rel(const char *procNs, Tcl_Obj *n) {
     if (strcmp(procNs, "::") == 0) return Tcl_ObjPrintf("::%s", s);
     return Tcl_ObjPrintf("%s::%s", procNs, s);
 }
+
+/* regexp PATTERN STRING compiled by Tcl into an opcode (cflags: advanced,
+ * nocase...): 1 / 0 in *res */
+JT_FN int jt_regexp(Tcl_Interp *interp, Tcl_Obj *pat, Tcl_Obj *s, int cflags, Tcl_WideInt *res) {
+    Tcl_RegExp re = Tcl_GetRegExpFromObj(interp, pat, cflags);
+    int m;
+    if (!re) return TCL_ERROR;
+    m = Tcl_RegExpExecObj(interp, re, s, 0, 0, 0);
+    if (m < 0) return TCL_ERROR;
+    *res = m;
+    return TCL_OK;
+}

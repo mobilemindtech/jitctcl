@@ -196,16 +196,6 @@ test fb-1.9 {-strict rejects opcodes without C code} {
     compileError fbs {s:string} { string trim $s } -strict
 } {{JITC TCL COMPILE} {jit::proc ::ce::fbs::fbs: "strtrim" (no C translation yet, runs ::tcl::string::trim) is not allowed with -strict
     at line 1: string trim $s}}
-test fb-1.10 {operations on variables still need C code} {
-    set r {}
-    foreach body {
-        { return [lmap x {a b} { string toupper $x }] }
-    } {
-        lappend r [lindex [split [lindex [compileError fbv[llength $r] {} $body] 1] \n] 0]
-    }
-    join $r \n
-} {jit::proc ::ce::fbv0::fbv0: lmap (planned; use foreach and lappend) is not supported yet}
-
 # ---------------------------------------------------------------- args
 test args-1.1 {args collects the remaining words as a list} {
     difftest va1 {a:int args} - { list $a [llength $args] $args } {{1} {1 x} {1 x y z} {1 {a b} ""}}
@@ -335,5 +325,23 @@ test misc-1.5 {variable with a computed namespace} -body {
     namespace eval ::ini { jit::proc sec {fh} { variable ::ini::${fh}::sections; return $sections } }
     ::ini::sec h1
 } -result {a b}
+
+# ---------------------------------------------------------------- {*} and lmap
+proc ::cb {args} { return "cb:[join $args ,]" }
+test expand-1.1 {argument expansion, built at run time} {
+    set r {}
+    lappend r [difftest x1 {l:list m:list} - { list [cb a {*}$l b {*}$m] [string cat {*}$l] } {{{1 2} {}} {{} {x y z}}}]
+    lappend r [difftest x2 {l:list} - { set r {}; lappend r {*}$l; lappend r {*}$l; return $r } {{{a b}} {{}}}]
+    lappend r [difftest x3 {c:list a} - { {*}$c $a } {{{cb p q} z} {{string toupper} abc}}]
+    lappend r [difftest x4 {l:list n:int} - { list [cb {*}$l $n {*}[list $n $n]] } {{{a b} 3}}]
+    lappend r [difftest x5 {l} - { cb {*}$l } {{{a {b c}}} {{a "b}}}]
+    string trim [join $r ""]
+} {}
+test lmap-1.1 {lmap: one and several lists, continue, nested} {
+    set r {}
+    lappend r [difftest x7 {l:list} - { list [lmap x $l { string toupper $x }] [lmap {a b} $l { list $b $a }] [lmap x $l y {1 2 3} { expr {$y * 2} }] [lmap x $l { if {$x eq "b"} continue; set x }] } {{{a b c}} {{}}}]
+    lappend r [difftest x8 {n:int} - { lmap i [lrepeat $n x] { lmap j {1 2} { list $i $j } } } {{2}}]
+    string trim [join $r ""]
+} {}
 
 cleanupTests

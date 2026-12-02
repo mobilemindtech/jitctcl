@@ -41,7 +41,6 @@ namespace eval ::jitc::tcl::analyze {
         dictAppend "dict append on a variable (planned)"
         dictLappend "dict lappend on a variable (planned)"
         dictFirst "dict for / dict map (planned)"
-        lmap_collect "lmap (planned; use foreach and lappend)"
         expandStart "argument expansion {*} (planned)"
     }
 }
@@ -937,6 +936,50 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 set stack [lreplace $stack end-1 end [V int]]
             }
             fallback { }
+            expandStart {
+                # {*}: a marker on the abstract stack (no C value)
+                lappend stack [V xmark]
+            }
+            expandStkTop {
+                needStr $P $pc $top "{*} argument"
+                set stack [lreplace $stack end end [list [K $top] [dict merge [lindex $top 1] {expand 1}]]]
+            }
+            invokeExpanded {
+                # a command with {*} words: a call out, words built at run time
+                set xm [lsearch -exact -index 0 -all $stack xmark]
+                set xm [lindex $xm end]
+                set words [lrange $stack $xm+1 end]
+                set stack [lrange $stack 0 $xm-1]
+                set cmd [lindex $words 0]
+                foreach w $words { needStr $P $pc $w "argument" }
+                if {[K $cmd] eq "obj" && [HasA $cmd text] && ![HasA $cmd expand]} {
+                    set res [resolve $P $pc [A $cmd text] $registry [lrange $words 1 end]]
+                    if {[lindex $res 0] ne "escape"} { set res [list escape [A $cmd text] ""] }
+                } else {
+                    Strict $P $pc "call of a computed command"
+                    set res [list escape "" ""]
+                }
+                dict set calls $pc $res
+                set margs [lmap w [lrange $words 1 end] { expr {[HasA $w expand] ? [V obj] : $w} }]
+                ApplyMirrors $P $pc [expr {[lindex $res 2] eq "all" ? [AllLocals $P] : $margs}] [expr {[lindex $res 2] eq "all"}]
+                lappend stack [V obj]
+            }
+            regexp {
+                needStr $P $pc $top "regexp"; needStr $P $pc [lindex $stack end-1] "regexp"
+                set stack [lreplace $stack end-1 end [V int]]
+            }
+            lmap_collect {
+                # lmap: append the body's value to the accumulator below the
+                # foreach state and its lists
+                needStr $P $pc $top "lmap value"
+                set stack [lrange $stack 0 end-1]
+                set f [lsearch -exact -index 0 -all $stack fe]
+                set f [lindex $f end-1]
+                set nl [llength [dict get $fe [A [lindex $stack $f] spc] lists]]
+                set ai [expr {$f - $nl - 1}]
+                if {$ai < 0 || [K [lindex $stack $ai]] ne "obj"} { Err $P $pc "lmap: unexpected stack layout" }
+                set stack [lreplace $stack $ai $ai [V obj]]
+            }
             exprStk {
                 # expr $e: Tcl's expr; the expression may name any local
                 needStr $P $pc $top "expr"
@@ -1037,7 +1080,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 set d [dict get $fe $pc]
                 set nl [llength [dict get $d lists]]
                 foreach x [lrange $stack end-[expr {$nl-1}] end] { needStr $P $pc $x "foreach list" }
-                lappend stack [V fe] [V fe]
+                lappend stack [V fe spc $pc] [V fe spc $pc]
                 set succ [list [dict get $d stepPc]]
                 dict set targets [dict get $d stepPc] 1
             }

@@ -450,6 +450,40 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                     append c [LinkC $linkOp $a $pc $stack $P $calls]
                 }
             }
+            expandStart - expandStkTop { }
+            regexp {
+                append c [Hz $pc [list [OE $k2 $sec] [OE $k1 $top]]]
+                lassign [Obj $k2 $sec] pre po post
+                lassign [Obj $k1 $top] pre2 so post2
+                append c "  \{ $pre${pre2}Tcl_WideInt _m; int _rc = jt_regexp(interp, $po, $so, [lindex $a 0], &_m);$post$post2 if (_rc != TCL_OK) goto [label E_out];[Drops [list $k2 $sec $k1 $top]] [slot $k2 int] = _m; \}\n"
+                append c [RefreshFor]
+            }
+            lmap_collect {
+                set f [lindex [lsearch -exact -index 0 -all $stack fe] end-1]
+                set nl [llength [dict get $fe [::jitc::tcl::analyze::A [lindex $stack $f] spc] lists]]
+                set ai [expr {$f - $nl - 1}]
+                set acc [lindex $stack $ai]
+                set s0 [slot $ai obj]
+                lassign [Obj $k1 $top] pre o post
+                append c "  \{ $pre"
+                if {[borrowed $acc]} {
+                    append c "$s0 = Tcl_DuplicateObj([E $ai $acc]); Tcl_IncrRefCount($s0); "
+                } else {
+                    append c "if (Tcl_IsShared($s0)) \{ Tcl_Obj *_d = Tcl_DuplicateObj($s0); Tcl_IncrRefCount(_d); Tcl_DecrRefCount($s0); $s0 = _d; \} "
+                }
+                append c "Tcl_ListObjAppendElement(NULL, $s0, $o);$post[Drops [list $k1 $top]] \}\n"
+            }
+            invokeExpanded {
+                set xm [lindex [lsearch -exact -index 0 -all $stack xmark] end]
+                set argv {}
+                for {set kk [expr {$xm + 2}]} {$kk < $n} {incr kk} { lappend argv [list $kk [lindex $stack $kk]] }
+                set cw [lindex $stack $xm+1]
+                set res [dict get $calls $pc]
+                append c [Hz $pc [lmap av $argv {OE {*}$av}]]
+                append c [Escape $res $xm [list [expr {$xm + 1}] $cw] $argv [dict get $P ns] {} \
+                    [dict getdef [dict get $info mirrors] $pc {}] $P]
+                append c [RefreshAll]
+            }
             exprStk {
                 append c [Escape [dict get $calls $pc] $k1 "" [list [list $k1 $top]] [dict get $P ns] {} \
                     [dict getdef [dict get $info mirrors] $pc {}] $P]
@@ -1185,6 +1219,10 @@ proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
             - pushReturnOpts - break - continue { return 0 }
         syntax - returnStk { return 2 }
         exprStk { return 1 }
+        expandStart - expandStkTop { return 0 }
+        lmap_collect { return 1 }
+        regexp { return 2 }
+        invokeExpanded { return [expr {[llength $stack] - [lindex [lsearch -exact -index 0 -all $stack xmark] end]}] }
         dictSet { return [expr {[lindex $a 0] + 1}] }
         numericType - jtBoolOr - variable - upvar - nsupvar - loadArray - incrArrayImm - originCmd
             - resolveCmd - infoLevelArgs
@@ -1917,17 +1955,19 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
     } elseif {$kind ne "builtin"} {
         lappend ov [lit ::apply] [lit [list args {{*}$args} $ns]]
     }
-    if {$cmdkv eq ""} {
-        lappend ov [lit $name]
-    } else {
+    set expand [lrepeat [llength $ov] 0]     ;# {*}: words whose elements are the words
+    if {$cmdkv eq "" && $name ne ""} {
+        lappend ov [lit $name]; lappend expand 0
+    } elseif {$cmdkv ne ""} {
         lassign [Obj {*}$cmdkv] p1 cmd p2
         append pre $p1; append post $p2
-        lappend ov $cmd
+        lappend ov $cmd; lappend expand [::jitc::tcl::analyze::HasA [lindex $cmdkv 1] expand]
     }
     set subst [lindex $res 4]
     set j 0
     foreach av $argv {
         lassign $av kk v
+        lappend expand [::jitc::tcl::analyze::HasA $v expand]
         if {[dict exists $subst $j]} {
             # a linked local named as an argument: pass the link's name
             lappend ov v[dict get $subst $j]
@@ -1939,12 +1979,26 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
         incr j
     }
     set n [llength $ov]
+    if {1 in $expand} {
+        # {*}: the words are built at run time in a list
+        set c "  \{ Tcl_Obj *_xl = Tcl_NewListObj(0, NULL), **_xv, *_r = NULL; Tcl_Size _xn; int _rc;\n    Tcl_IncrRefCount(_xl); $pre\n"
+        foreach o $ov x $expand {
+            if {$x} {
+                append c "    if (Tcl_ListObjAppendList(interp, _xl, $o) != TCL_OK) \{$post Tcl_DecrRefCount(_xl); goto [label E_out]; \}\n"
+            } else {
+                append c "    Tcl_ListObjAppendElement(NULL, _xl, $o);\n"
+            }
+        }
+        append c "    Tcl_ListObjGetElements(NULL, _xl, &_xn, &_xv);\n"
+        append c "    _rc = jt_escape(interp, _xn, _xv, &_r);$post Tcl_DecrRefCount(_xl);\n"
+    } else {
     set set ""
     set j 0
     foreach o $ov { append set " _ov\[$j\] = $o;"; incr j }
     # boxing (pre) declares the temporaries the vector refers to
-    set c "  { Tcl_Obj *_ov\[$n\]; Tcl_Obj *_r = NULL; int _rc;\n    $pre\n   $set\n"
+    set c "  \{ Tcl_Obj *_ov\[$n\]; Tcl_Obj *_r = NULL; int _rc;\n    $pre\n   $set\n"
     append c "    _rc = jt_escape(interp, $n, _ov, &_r);$post\n"
+    }
     append c "    if (_rc != TCL_OK) goto [label E_out];\n"
     if {$mirrored} {
         # {result {set? value ...}}: write the locals back
@@ -1981,7 +2035,7 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
         }
         default { append c "    [slot $base obj] = _r;\n" }
     }
-    append c "  }\n"
+    append c "  \}\n"
     return $c
 }
 

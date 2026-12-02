@@ -315,3 +315,4 @@ JT_FN Tcl_Obj *jt_larray_new(const char *name);
 JT_FN void jt_larray_free(Tcl_Interp *interp, Tcl_Obj *n);
 JT_FN Tcl_Obj *jt_tv_zero(Tcl_Interp *interp, Tcl_Obj *n);
 JT_FN Tcl_Obj *jt_tv_rel(const char *procNs, Tcl_Obj *n);
+JT_FN int jt_regexp(Tcl_Interp *interp, Tcl_Obj *pat, Tcl_Obj *s, int cflags, Tcl_WideInt *res);

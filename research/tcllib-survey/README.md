@@ -238,4 +238,12 @@ Evolução desde o primeiro levantamento (mesmos 3611 procs):
 | locais não definidas, variáveis por nome | 2370 (65,6%) |
 | índices de strings, `catch`/`try` | 2575 (71,3%) |
 | `jit::tcl`, arrays locais, `uplevel` | 2827 (78,3%) |
-| `eval`/`subst`, `info level`, `rand()`, retornos mistos | **3314 (91,8%)** |
+| `eval`/`subst`, `info level`, `rand()`, retornos mistos | 3314 (91,8%) |
+| nomes calculados, `expr $e`, `{*}`, `lmap`, opcode `regexp` | **3467 (96,0%)** |
+
+## Re-levantamento após a cauda longa
+
+3314 → **3467 (96,0%)**, sem bugs de compilador. As 144 recusas restantes:
+`vwait` (26), `switch` com padrões escapados (25), `return -level 2` e
+outros códigos (27), variáveis em formas não suportadas (28), `trace` (6),
+`dict append/lappend` em variáveis (4) e casos isolados.

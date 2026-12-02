@@ -228,4 +228,8 @@ test idx-1.4 {string index variables alongside a cached string} {
     } {{héllo}}
 } {}
 
+test regexp-1.1 {regexp with a literal pattern (Tcl's regexp opcode)} {
+    difftest re {s} - { list [regexp {a+b} $s] [regexp -nocase {A+B} $s] [regexp {^[0-9]+$} $s] [regexp {(} $s] } {{xaab} {AB} {123} {z}}
+} {}
+
 cleanupTests

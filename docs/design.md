@@ -1151,3 +1151,35 @@ recusas por variáveis caíram de 357 para 22.
 ### Efeito no tcllib
 
 2827 → **3314 procs compilando (91,8%)**, sem bugs de compilador.
+
+## 25. Cauda longa: nomes calculados, expr $e, {*}, lmap, regexp
+
+- **Nomes de variável calculados** (`set $n v`, `set $n`, `incr $n`,
+  `append`/`lappend $n`, `info exists $n`, `unset $n`, e `regexp`/`scan`/
+  `regsub`/`gets`/`binary scan` ou `set`/`incr`… chamados como comando com
+  nomes calculados): o comando Tcl roda com **todas** as locais espelhadas no
+  seu quadro (§20), já que o nome pode ser o de qualquer uma. Variáveis que
+  essas chamadas criam e que não são locais do proc (`set $v 10` com `v` =
+  `c`) ficam num dicionário por execução (`_jtdyn`), repassado às próximas
+  chamadas desse tipo, como o quadro do Tcl as manteria.
+- **expr $e** (`exprStk`): o `expr` do Tcl, com todas as locais espelhadas.
+- **{*}**: um marcador na pilha abstrata no `expandStart`, as palavras
+  expandidas marcadas no `expandStkTop`, e o `invokeExpanded` vira uma saída
+  para o Tcl cujo vetor é montado em tempo de execução
+  (`Tcl_ListObjAppendList`), inclusive com o próprio comando expandido
+  (`{*}$callback $dados`) e com a mensagem do Tcl para uma lista inválida.
+- **lmap**: o laço do `foreach`, mais o acumulador; o `lmap_collect` acha o
+  acumulador pelo laço que os valores de estado do foreach marcam.
+- **regexp com padrão literal** (o opcode `regexp` do Tcl): em C, com
+  `Tcl_GetRegExpFromObj` e `Tcl_RegExpExecObj`.
+
+### Continua recusado
+
+`switch` com padrões escapados (o Tcl não o compila, e as cláusulas são
+scripts no quadro do proc), `return -level 2` e outros códigos (exigem
+quadros reais), `vwait` e `trace` em variáveis, `dict append/lappend/incr`
+em variáveis. Para esses casos, há a escotilha `jit::tcl` (§22).
+
+### Efeito no tcllib
+
+3314 → **3467 procs compilando (96,0%)**, sem bugs de compilador.
