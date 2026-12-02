@@ -194,6 +194,13 @@ proc ::jitc::tcl::analyze::CatchAt {bc pc} {
     return $best
 }
 
+# a linked variable passed to a command by name must be linked on every path
+proc ::jitc::tcl::analyze::NeedLinked {P pc localT assigned v} {
+    if {[dict get $localT $v] eq "link" && ![dict exists $assigned $v]} {
+        Err $P $pc "\"[VarName $P $v]\" is passed by name where variable/global/upvar may not have linked it yet"
+    }
+}
+
 # every local of the proc, as literal words for Mirrors
 proc ::jitc::tcl::analyze::AllLocals {P} {
     lmap x [dict get $P bc vars] {V obj text [dict get $x name]}
@@ -659,6 +666,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
     set work {0}
     set calls {}; set incrInit {}; set rets {}; set targets {}; set outs {}; set ucache {}
     set nullable {}; set checks {}  ;# locals that may be unset; reads that check
+    set unlinked {}                 ;# accesses to a link that may not be linked yet
     set mirrors {}                  ;# pc -> {locals {v ..} links {v ..}} (Mirrors)
     set changed 0
 
@@ -764,7 +772,11 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 set nm [lindex $ops_ 0]
                 dict set calls $pc [list qvar [NsVarName [dict get $P ns] [A $nm text]]]
             } elseif {[dict get $localT $lv] ne "larray" && ![dict exists $assigned $lv]} {
-                Err $P $pc "\"[VarName $P $lv]\" is used before variable/global/upvar links it"
+                # linked on some paths only (`if {$m} { upvar $n v }` ... `if
+                # {$m} { set v .. }`): checked at run time.  Unlinked, the
+                # variable is an unset local -- a jit::proc keeps no plain
+                # copy of a linked variable: reads fail as in Tcl, writes fail
+                dict set unlinked $pc 1
             }
             set i 0
             foreach w $ops_ {
@@ -1246,6 +1258,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                           && [set ares [ArrayCmd $P $localT [A $cmd text] [lrange $words 1 end]]] ne ""} {
                     # array SUB name ...: on a linked or qualified variable
                     foreach w [lrange $words 1 end] { needStr $P $pc $w "argument of [A $cmd text]" }
+                    foreach v [dict values [lindex $ares 4]] { NeedLinked $P $pc $localT $assigned $v }
                     dict set calls $pc $ares
                     lappend stack [V obj]
                 } elseif {[K $cmd] eq "obj" && [HasA $cmd text]} {
@@ -1349,7 +1362,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
         }
     }
     dict create localT $localT states $states outs $outs calls $calls incrInit $incrInit \
-        nullable $nullable checks $checks mirrors $mirrors \
+        nullable $nullable checks $checks mirrors $mirrors unlinked $unlinked \
         rets $rets targets $targets changed $changed ucache $ucache fe $fe
 }
 

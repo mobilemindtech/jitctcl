@@ -270,6 +270,11 @@ JT_FN Tcl_Obj *jt_tv_get(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem, const
 /* set (flags: TCL_APPEND_VALUE, TCL_LIST_ELEMENT): the new value
  * (borrowed), or NULL with an error */
 JT_FN Tcl_Obj *jt_tv_set(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem, Tcl_Obj *v, int flags, const char *local);
+/* the same through the variable resolved on the first access and held
+ * until jt_tv_unref (*vp: NULL before) */
+JT_FN Tcl_Obj *jt_tv_pget(Tcl_Interp *interp, void **vp, Tcl_Obj *name, const char *local);
+JT_FN Tcl_Obj *jt_tv_pset(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_Obj *v, int flags, const char *local);
+JT_FN void jt_tv_unref(void *p);
 
 /* lappend name {*}list */
 JT_FN Tcl_Obj *jt_tv_lappendlist(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem, Tcl_Obj *list, const char *local);
@@ -324,6 +329,8 @@ JT_FN void jt_append_num(Tcl_Obj *r, int t, Tcl_WideInt i, double d);
 
 /* a local variable that is not set: op 0 read, 1 unset */
 JT_FN int jt_err_novar(Tcl_Interp *interp, const char *name, int op);
+/* write to a variable linked (upvar...) on other paths only */
+JT_FN int jt_err_unlinked(Tcl_Interp *interp, const char *name);
 /* expr {$s}: numeric strings become canonical numbers */
 JT_FN Tcl_Obj *jt_trycvt(Tcl_Interp *interp, Tcl_Obj *o);
 /* an index given as a string or a double: JT_WMIN with an error if invalid */

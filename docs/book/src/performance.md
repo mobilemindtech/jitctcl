@@ -43,27 +43,29 @@ compared with the interpreted run; all results are identical.
 
 | package | interpreted | jit::proc | speedup | compile time | procs compiled |
 |---|---:|---:|---:|---:|---:|
-| sha256 | 216 ms | 63 ms | **3.4x** | 0.31 s | 33/35 |
-| blowfish | 44 ms | 17 ms | **2.6x** | 0.23 s | 17/18 |
-| aes | 303 ms | 126 ms | **2.4x** | 0.36 s | 30/31 |
-| statistics | 44 ms | 29 ms | **1.5x** | 3.2 s | 164/169 |
-| rc4 | 58 ms | 39 ms | **1.5x** | 0.17 s | 12/13 |
-| ascii85 | 29 ms | 21 ms | **1.4x** | 0.15 s | 6/6 |
-| uuencode | 84 ms | 59 ms | **1.4x** | 0.15 s | 6/6 |
-| json | 220 ms | 194 ms | 1.1x | 0.10 s | 13/20 |
-| des | 71 ms | 71 ms | 1.0x | 0.65 s | 16/20 |
-| base32 | 14 ms | 14 ms | 0.9x | 0.13 s | 8/9 |
-| soundex | 13 ms | 14 ms | 0.9x | 0.03 s | 1/1 |
-| csv | 75 ms | 89 ms | 0.8x | 0.29 s | 14/14 |
+| sha256 | 236 ms | 44 ms | **5.4x** | 0.39 s | 33/35 |
+| aes | 322 ms | 107 ms | **3.0x** | 0.46 s | 30/31 |
+| blowfish | 47 ms | 18 ms | **2.6x** | 0.33 s | 17/18 |
+| des | 79 ms | 39 ms | **2.0x** | 1.1 s | 17/20 |
+| statistics | 47 ms | 30 ms | **1.6x** | 4.2 s | 164/169 |
+| rc4 | 61 ms | 40 ms | **1.5x** | 0.22 s | 12/13 |
+| ascii85 | 30 ms | 20 ms | **1.5x** | 0.18 s | 6/6 |
+| uuencode | 89 ms | 62 ms | **1.4x** | 0.18 s | 6/6 |
+| json | 233 ms | 200 ms | 1.2x | 0.15 s | 13/20 |
+| csv | 77 ms | 71 ms | 1.1x | 0.37 s | 14/14 |
+| base32 | 14 ms | 15 ms | 1.0x | 0.16 s | 8/9 |
+| soundex | 16 ms | 16 ms | 1.0x | 0.05 s | 1/1 |
 
 md5, sha1, crc32, and crc16 run into the [64-bit limit](errors.md): their
 code relies on Tcl's bignums to hold intermediate values.
 
 How to read this table:
 
-- **Arithmetic-heavy code gains the most** (sha256, blowfish, aes), even
-  without types. The compiler infers integer types from the operations and
-  the masks.
+- **Arithmetic-heavy code gains the most** (sha256, aes, blowfish, des),
+  even without types. The compiler infers integer types from the operations
+  and the masks. Their lookup tables are namespace variables (`variable
+  K`): a compiled procedure resolves such a variable once per call and
+  then reads it through a pointer, as Tcl's own compiled locals do.
 - **Code that mostly calls Tcl commands gains little.** json and csv spend
   their time in `regexp`, `string map`, `split`, and `lsort`, which run the
   same C code either way: profiled, both spend most of their time in Tcl's
@@ -71,7 +73,7 @@ How to read this table:
   by name with `upvar`, so they stay interpreted.
 - **Compile time is paid once per module**, and then once per program
   change: it is usually well under a second; `statistics` compiles 164
-  procedures in 3.2 s, and loads them from the
+  procedures in 3–4 s, and loads them from the
   [compile cache](writing.md#the-compile-cache) in 0.9 s on later runs.
 
 ## Making code fast

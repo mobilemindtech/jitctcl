@@ -429,20 +429,38 @@ static int jt_here(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
  * directly costs a fraction of an [apply]. */
 typedef int (JtPushFn)(Tcl_Interp *, Tcl_CallFrame *, Tcl_Namespace *, int);
 typedef void (JtPopFn)(Tcl_Interp *);
+/* Variables by pointer (links, see jt_tv_ref): TclObjLookupVar,
+ * TclPtrGetVar, TclPtrSetVar and TclCleanupVar, internal stubs 230, 252,
+ * 253 and 176 -- the same in Tcl 9.0 and 9.1, and exported. */
+typedef struct JtVar { int flags; void *value; } JtVar;     /* Tcl's Var */
+typedef struct { JtVar var; Tcl_Size refCount; } JtVarInHash;
+#define JT_VAR_IN_HASHTABLE 0x4
+typedef JtVar *(JtLookupFn)(Tcl_Interp *, Tcl_Obj *, const char *, int, const char *, int, int, JtVar **);
+typedef Tcl_Obj *(JtPGetFn)(Tcl_Interp *, void *, void *, Tcl_Obj *, Tcl_Obj *, int);
+typedef Tcl_Obj *(JtPSetFn)(Tcl_Interp *, void *, void *, Tcl_Obj *, Tcl_Obj *, Tcl_Obj *, int);
+typedef void (JtCleanupFn)(void *, void *);
 #ifdef USE_TCL_STUBS
-typedef struct { int magic; void *hooks; void (*fn[130])(void); } JtIntStubs;
-static JtPushFn *jt_pushf(void) {
+typedef struct { int magic; void *hooks; void (*fn[260])(void); } JtIntStubs;
+static void (*jt_intfn(int i))(void) {
     const JtIntStubs *s = tclStubsPtr->hooks ? (const JtIntStubs *)tclStubsPtr->hooks->tclIntStubs : NULL;
-    return s && s->magic == TCL_STUB_MAGIC ? (JtPushFn *)s->fn[129] : NULL;
+    return s && s->magic == TCL_STUB_MAGIC ? s->fn[i] : NULL;
 }
-static JtPopFn *jt_popf(void) {
-    return (JtPopFn *)((const JtIntStubs *)tclStubsPtr->hooks->tclIntStubs)->fn[128];
-}
+static JtPushFn *jt_pushf(void) { return (JtPushFn *)jt_intfn(129); }
+static JtPopFn *jt_popf(void) { return (JtPopFn *)jt_intfn(128); }
+#define JT_LOOKUPVAR ((JtLookupFn *)jt_intfn(230))
+#define JT_PTRGETVAR ((JtPGetFn *)jt_intfn(252))
+#define JT_PTRSETVAR ((JtPSetFn *)jt_intfn(253))
+#define JT_CLEANUPVAR ((JtCleanupFn *)jt_intfn(176))
 #else
 extern int Tcl_PushCallFrame(Tcl_Interp *, Tcl_CallFrame *, Tcl_Namespace *, int);
 extern void Tcl_PopCallFrame(Tcl_Interp *);
 static JtPushFn *jt_pushf(void) { return Tcl_PushCallFrame; }
 static JtPopFn *jt_popf(void) { return Tcl_PopCallFrame; }
+/* without stubs (jitc backend): links go by name */
+#define JT_LOOKUPVAR ((JtLookupFn *)NULL)
+#define JT_PTRGETVAR ((JtPGetFn *)NULL)
+#define JT_PTRSETVAR ((JtPSetFn *)NULL)
+#define JT_CLEANUPVAR ((JtCleanupFn *)NULL)
 #endif
 
 JT_FN int jt_call_ns(Tcl_Interp *interp, Tcl_Obj *lambda, Tcl_Size nin, Tcl_Obj *in[], Tcl_Size nln,
@@ -580,6 +598,48 @@ JT_FN Tcl_Obj *jt_tv_get(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem, const
     Tcl_Obj *r = Tcl_ObjGetVar2(interp, name, elem, TCL_LEAVE_ERR_MSG);
     if (!r) { jt_tv_fixerr(interp, name, local); return NULL; }
     Tcl_IncrRefCount(r);
+    return r;
+}
+
+/* The variable a link names, resolved once (on the first access) instead
+ * of looking the name up at each one: a reference to it is held as Tcl's
+ * upvar holds one (the hash entry's refCount), so it stays even if it is
+ * unset or its namespace deleted, until jt_tv_unref at the procedure's
+ * exit or when the local is linked again.  JT_BYNAME: the name is used
+ * (an array element, no internal stubs). */
+#define JT_BYNAME ((void *)1)
+static void *jt_tv_ref(Tcl_Interp *interp, Tcl_Obj *name) {
+    JtLookupFn *look = JT_LOOKUPVAR;
+    JtVar *v, *arr = NULL;
+    if (!look || !JT_PTRGETVAR || !JT_PTRSETVAR || !JT_CLEANUPVAR) return JT_BYNAME;
+    v = look(interp, name, NULL, 0, "access", 1, 1, &arr);
+    if (!v || arr) return JT_BYNAME;
+    if (v->flags & JT_VAR_IN_HASHTABLE) ((JtVarInHash *)v)->refCount++;
+    return v;
+}
+JT_FN void jt_tv_unref(void *p) {
+    JtVar *v = p;
+    if (!v || p == JT_BYNAME || !(v->flags & JT_VAR_IN_HASHTABLE)) return;
+    ((JtVarInHash *)v)->refCount--;
+    JT_CLEANUPVAR(v, NULL);
+}
+/* get through the held variable: a new reference, or NULL with an error */
+JT_FN Tcl_Obj *jt_tv_pget(Tcl_Interp *interp, void **vp, Tcl_Obj *name, const char *local) {
+    Tcl_Obj *r;
+    if (!*vp) *vp = jt_tv_ref(interp, name);
+    if (*vp == JT_BYNAME) return jt_tv_get(interp, name, NULL, local);
+    r = JT_PTRGETVAR(interp, *vp, NULL, name, NULL, TCL_LEAVE_ERR_MSG);
+    if (!r) { jt_tv_fixerr(interp, name, local); return NULL; }
+    Tcl_IncrRefCount(r);
+    return r;
+}
+/* set, append, lappend (flags) through the held variable: as jt_tv_set */
+JT_FN Tcl_Obj *jt_tv_pset(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_Obj *v, int flags, const char *local) {
+    Tcl_Obj *r;
+    if (!*vp) *vp = jt_tv_ref(interp, name);
+    if (*vp == JT_BYNAME) return jt_tv_set(interp, name, NULL, v, flags, local);
+    r = JT_PTRSETVAR(interp, *vp, NULL, name, NULL, v, flags | TCL_LEAVE_ERR_MSG);
+    if (!r) jt_tv_fixerr(interp, name, local);
     return r;
 }
 
@@ -834,6 +894,14 @@ JT_FN void jt_append_num(Tcl_Obj *r, int t, Tcl_WideInt i, double d) {
 JT_FN int jt_err_novar(Tcl_Interp *interp, const char *name, int op) {
     Tcl_SetObjResult(interp, Tcl_ObjPrintf("can't %s \"%s\": no such variable", op ? "unset" : "read", name));
     Tcl_SetErrorCode(interp, "TCL", op ? "UNSET" : "READ", "VARNAME", (char *)NULL);
+    return TCL_ERROR;
+}
+
+JT_FN int jt_err_unlinked(Tcl_Interp *interp, const char *name) {
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("can't set \"%s\": the variable is linked by "
+        "upvar/global/variable on other paths only, and a jit::proc keeps no local "
+        "variable of that name", name));
+    Tcl_SetErrorCode(interp, "JITC", "TCL", "UNLINKED", (char *)NULL);
     return TCL_ERROR;
 }
 

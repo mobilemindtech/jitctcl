@@ -1461,3 +1461,69 @@ interpretados. O ganho é para laços próprios: `foreach l $lines { if
 ms (espelhando) para ~105 ms; interpretado, ~115 ms. O resto é o motor de
 regex.
 
+## 31. Variáveis ligadas por ponteiro; ligação condicional
+
+O des do tcllib rodava a 1×. Dois motivos.
+
+### O proc quente era recusado
+
+`des::block` faz `if {$mode == 1} { upvar $iv ivec }` e, depois do laço,
+`if {$mode == 1} { set ivec ... }`. A análise não é sensível a caminho:
+no segundo `if` vê um caminho sem o link e recusava ("used before
+variable/global/upvar links it").
+
+Agora o acesso compila com uma checagem em tempo de execução (`unlinked`
+na análise; `if (!v<i>)` no `LinkC`). Sem link, a variável é uma local
+não definida, porque um jit::proc não guarda cópia local de uma variável
+ligada: leitura dá o erro do Tcl ("can't read"), `info exists` dá 0,
+`unset -nocomplain` não faz nada. Escrita é erro (`JITC TCL UNLINKED`),
+a única divergência, e só no caminho que o Tcl trataria como local
+comum. Nas chamadas com espelhamento (`eval $script` espelha todos os
+locais), um link não ligado fica de fora em tempo de execução (`_nk`
+conta os ligados). `array ... $nome` num link exige link garantido
+(`NeedLinked`), porque o nome do link é o argumento.
+
+Levantamento do tcllib: 3467 → 3469 procs compilam (des::block e
+map::slippy::tile::valid), nenhum erro de compilador.
+
+### Cada acesso resolvia o nome
+
+Com o proc compilado, ficou mais lento (104 ms contra 72): o laço lê
+`$spfunction1..8` (`variable`) 128 vezes por bloco, e cada leitura era
+`Tcl_ObjGetVar2` com o nome absoluto: analisar o nome, achar o namespace,
+procurar na tabela (`TclGetNamespaceForQualName`, `ObjFindNamespaceVar`,
+`CreateHashEntry` no topo do perfil). O Tcl interpretado liga a local
+compilada ao `Var*` uma vez.
+
+Agora o mesmo, por stubs internos estáveis em 9.0 e 9.1 (e exportados):
+`TclObjLookupVar` (230) resolve o nome no primeiro acesso, `TclPtrGetVar`
+(252) e `TclPtrSetVar` (253) leem e escrevem pelo ponteiro (com traces,
+erros e mensagens do Tcl), `TclCleanupVar` (176) solta. O `Var*` fica em
+`vp<i>`, ao lado do nome em `v<i>`.
+
+- **Vida**: como o `upvar` do Tcl, o link segura uma referência
+  (`refCount` do `VarInHash`, se a variável está numa tabela; uma local
+  de frame vive mais que a chamada). Liberada na saída do proc e quando a
+  local é ligada de novo (`upvar` num laço). Uma variável apagada (`unset`)
+  continua sendo a mesma para quem a recria pelo nome, e um namespace
+  apagado deixa o `Var` marcado como morto, como com `upvar`.
+- **Só escalares**: `get`, `set`, `append`, `lappend`; elementos de array
+  e o resto (`incr`, `exists`, `unset`) seguem pelo nome. Um nome de
+  elemento (`a(x)`) ou a falta dos stubs (backend jitc, ligado direto à
+  libtcl) marcam `JT_BYNAME` e tudo vai pelo nome.
+- O layout de `Var`/`VarInHash` (`flags`, `refCount` logo depois do
+  `Var`) e `VAR_IN_HASHTABLE = 0x4` são os mesmos em 9.0 e 9.1.
+
+### Efeito
+
+des 1,0× → **2,0×**; sha256 3,5× → 5,4× e aes 2,5× → 3,0×, que também
+leem tabelas de namespace no laço.
+
+### Achado de passagem
+
+`namespace delete` de um namespace com dois `jit::proc`s do mesmo módulo
+derrubava o tclsh: o trace de remoção do primeiro invalida o módulo, e o
+`Install` recriava o stub do segundo dentro do namespace que estava
+morrendo. Durante a destruição `namespace exists` já dá 0; o `Install`
+agora não faz nada nesse caso (o trace do próprio proc o tira do registro).
+

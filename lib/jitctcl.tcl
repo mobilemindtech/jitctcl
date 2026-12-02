@@ -183,6 +183,11 @@ variable ::jitc::tcl::internal 0
 
 proc ::jitc::tcl::Install {fq script} {
     variable internal
+    # its namespace is being deleted (namespace delete: the first proc's
+    # trace invalidates the module): nothing can be created in it, and the
+    # proc's own trace takes it out of the registry
+    set ns [namespace qualifiers $fq]
+    if {$ns ne "" && ![namespace exists $ns]} return
     incr internal
     try {
         uplevel #0 $script

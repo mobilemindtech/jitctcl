@@ -17,7 +17,11 @@ each bytecode operation becomes. There are three possible outcomes:
 
 - **Variables**: `set`, `incr`, `append`, `lappend`, `unset`,
   `info exists`, on locals, namespace variables (`variable`, `global`,
-  `::ns::x`), and variables of other frames (`upvar`).
+  `::ns::x`), and variables of other frames (`upvar`). A variable linked
+  on some paths only (`if {$m} { upvar 1 $name v }`) also compiles: where
+  it is not linked it is an unset local, so reading it fails as in Tcl and
+  `info exists` gives 0, but writing it there is an error
+  (`JITC TCL UNLINKED`).
 - **Arrays**: local arrays (`set a($k) ...`, `incr count($c)`,
   `array set/get/names/size/exists`) and namespace or global arrays.
 - **Expressions**: every `expr` operator, the common math functions, and
@@ -71,6 +75,6 @@ procedure, move it to its own `-module`, wrap the fragment in
 ## Coverage on real code
 
 As a check of coverage, every procedure of tcllib 2.0 (3611 procs, no type
-annotations) was declared as a `jit::proc` and compiled: **3467 compile
-(96.0%)** and none triggers a compiler error. The rest use the constructs in
+annotations) was declared as a `jit::proc` and compiled: **3469 compile
+(96.1%)** and none triggers a compiler error. The rest use the constructs in
 the table above.

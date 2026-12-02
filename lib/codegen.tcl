@@ -456,6 +456,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     set fe [dict get $info fe]
     # locals that may be unset: obj ones use NULL, numeric ones a flag v<i>_ok
     variable nullable [dict get $info nullable]
+    variable unlinked [dict get $info unlinked]
     set checks [dict get $info checks]
     set stepOf {}
     dict for {spc d} $fe { dict set stepOf [dict get $d stepPc] $spc }
@@ -1258,10 +1259,15 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         append cc "  Tcl_Obj *_jtdyn = NULL;\n"; lappend objvars _jtdyn
     }
     set larrays {}          ;# local arrays: private Tcl arrays, one per call (§23)
+    set linkvars {}
     if {[dict size $catchBase]} { append cc "  int _jtcode = TCL_OK;\n" }
     dict for {v t} $localT {
         if {$t eq "none"} continue
-        if {$t eq "link"} { append cc "  Tcl_Obj *v$v = NULL;\n"; lappend objvars v$v; continue }
+        if {$t eq "link"} {
+            # vp: the variable, resolved on the first access (jt_tv_pget)
+            append cc "  Tcl_Obj *v$v = NULL;\n  void *vp$v = NULL;\n"; lappend objvars v$v; lappend linkvars $v
+            continue
+        }
         if {$t eq "larray"} { append cc "  Tcl_Obj *v$v = NULL;\n"; lappend larrays $v; continue }
         if {$t ne "obj" && [dict exists $nullable $v]} { append cc "  int v${v}_ok = [expr {$v < $np}];\n" }
         if {$t eq "num"} { append cc "  int v${v}t = 0; Tcl_WideInt v${v}i = 0; double v${v}d = 0.0;\n"; continue }
@@ -1312,6 +1318,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     }
     append cc $body
     set cleanup [::join [concat [lmap v $larrays {set _ "if (v$v) jt_larray_free(interp, v$v);"}] \
+                                [lmap v $linkvars {set _ "jt_tv_unref(vp$v);"}] \
                                 [lmap o $objvars {set _ "JT_DROP($o);"}]] " "]
 
     foreach {lab fn} {E_ovf jt_err_overflow E_div0 jt_err_divzero E_dom jt_err_domain
@@ -2048,29 +2055,32 @@ proc ::jitc::tcl::codegen::Amount {k v} {
 }
 
 proc ::jitc::tcl::codegen::LinkC {op a pc stack P calls} {
+    upvar 1 localT localT
     set n [llength $stack]; set k1 [expr {$n-1}]; set k2 [expr {$n-2}]
     set top [lindex $stack end]; set sec [lindex $stack end-1]
     set E_out [label E_out]
     if {$op in {variable upvar nsupvar}} {
         lassign [dict get $calls $pc] - v mode data
+        # linked (again): the variable held for the previous link is let go
+        set rl [expr {[dict get $localT $v] eq "link" ? "  jt_tv_unref(vp$v); vp$v = NULL;\n" : ""}]
         switch -- $mode {
-            abs { return "  JT_OSET(v$v, [lit $data]);\n" }
+            abs { return "$rl  JT_OSET(v$v, [lit $data]);\n" }
             rel {
                 lassign [Obj $k1 $top] pre o post
-                return "  \{ ${pre}JT_OSET(v$v, jt_tv_rel([cstr $data], $o));$post[Drops [list $k1 $top]] \}\n"
+                return "$rl  \{ ${pre}JT_OSET(v$v, jt_tv_rel([cstr $data], $o));$post[Drops [list $k1 $top]] \}\n"
             }
             global - frame - zero {
                 lassign [Obj $k1 $top] pre o post
                 set e [dict get [list global "jt_tv_abs($o)" frame $o zero "jt_tv_zero(interp, $o)"] $mode]
                 if {$mode eq "zero"} {
-                    return "  \{ ${pre}Tcl_Obj *_z = $e;$post if (!_z) goto [label E_out]; JT_OSET(v$v, _z);[Drops [list $k1 $top]] \}\n"
+                    return "$rl  \{ ${pre}Tcl_Obj *_z = $e;$post if (!_z) goto [label E_out]; JT_OSET(v$v, _z);[Drops [list $k1 $top]] \}\n"
                 }
-                return "  { ${pre}JT_OSET(v$v, $e);$post[Drops [list $k1 $top]] }\n"
+                return "$rl  { ${pre}JT_OSET(v$v, $e);$post[Drops [list $k1 $top]] }\n"
             }
             ns {
                 lassign [Obj $k1 $top] pre o post
                 lassign [Obj $k2 $sec] pre2 o2 post2
-                return "  { $pre${pre2}JT_OSET(v$v, jt_tv_ns([cstr [dict get $P ns]], $o2, $o));$post$post2[Drops [list $k1 $top]] }\n"
+                return "$rl  { $pre${pre2}JT_OSET(v$v, jt_tv_ns([cstr [dict get $P ns]], $o2, $o));$post$post2[Drops [list $k1 $top]] }\n"
             }
         }
     }
@@ -2103,14 +2113,31 @@ proc ::jitc::tcl::codegen::LinkC {op a pc stack P calls} {
         lappend dl $k [lindex $stack $k]
     }
     set imm [expr {$kind eq "incrImm" ? [clit int [lindex $a end]] : ""}]
+    # a scalar of a link: through the variable held (jt_tv_pget)
+    set ptr [expr {!$stk && !$key && [dict get $localT $v] eq "link"}]
     set c "  \{ "
+    variable unlinked
+    if {!$stk && [dict exists $unlinked $pc]} {
+        # linked on some paths only: unlinked, an unset local (analysis)
+        set u [switch -- $kind {
+            get { format {jt_err_novar(interp, %s, 0); goto %s;} $L $E_out }
+            unset {
+                expr {[lindex $a 0] & 1 ? "jt_err_novar(interp, $L, 1); goto $E_out;" : "[Drops $dl]"}
+            }
+            exists - arrexists { format {%s = 0;%s} [slot $r int] [Drops $dl] }
+            default { format {jt_err_unlinked(interp, %s); goto %s;} $L $E_out }
+        }]
+        set c "  if (!$N) \{ $u \} else \{ "
+    }
     switch -- $kind {
         get {
-            append c "${pre}Tcl_Obj *_r = jt_tv_get(interp, $N, $ko, $L);$post if (!_r) goto $E_out;[Drops $dl] [slot $r obj] = _r;"
+            set call [expr {$ptr ? "jt_tv_pget(interp, &vp$v, $N, $L)" : "jt_tv_get(interp, $N, $ko, $L)"}]
+            append c "${pre}Tcl_Obj *_r = $call;$post if (!_r) goto $E_out;[Drops $dl] [slot $r obj] = _r;"
         }
         set {
             lassign [Obj $pv $vv] p1 o p2
-            append c "$pre${p1}if (!jt_tv_set(interp, $N, $ko, $o, 0, $L)) {$post$p2 goto $E_out; }$post$p2[Drops $dl][Move $pv $r $vv]"
+            set call [expr {$ptr ? "jt_tv_pset(interp, &vp$v, $N, $o, 0, $L)" : "jt_tv_set(interp, $N, $ko, $o, 0, $L)"}]
+            append c "$pre${p1}if (!$call) {$post$p2 goto $E_out; }$post$p2[Drops $dl][Move $pv $r $vv]"
         }
         incrImm - incr {
             if {$kind eq "incr"} { lassign [Amount $pv $vv] p1 amt } else { set p1 ""; set amt $imm }
@@ -2119,8 +2146,14 @@ proc ::jitc::tcl::codegen::LinkC {op a pc stack P calls} {
         append - lappend - lappendList {
             lassign [Obj $pv $vv] p1 o p2
             set call [switch -- $kind {
-                append      { format {jt_tv_set(interp, %s, %s, %s, TCL_APPEND_VALUE, %s)} $N $ko $o $L }
-                lappend     { format {jt_tv_set(interp, %s, %s, %s, TCL_APPEND_VALUE | TCL_LIST_ELEMENT, %s)} $N $ko $o $L }
+                append {
+                    expr {$ptr ? "jt_tv_pset(interp, &vp$v, $N, $o, TCL_APPEND_VALUE, $L)"
+                               : "jt_tv_set(interp, $N, $ko, $o, TCL_APPEND_VALUE, $L)"}
+                }
+                lappend {
+                    expr {$ptr ? "jt_tv_pset(interp, &vp$v, $N, $o, TCL_APPEND_VALUE | TCL_LIST_ELEMENT, $L)"
+                               : "jt_tv_set(interp, $N, $ko, $o, TCL_APPEND_VALUE | TCL_LIST_ELEMENT, $L)"}
+                }
                 lappendList { format {jt_tv_lappendlist(interp, %s, %s, %s, %s)} $N $ko $o $L }
             }]
             append c "$pre${p1}Tcl_Obj *_r = $call;$post$p2 if (!_r) goto $E_out; Tcl_IncrRefCount(_r);[Drops $dl] [slot $r obj] = _r;"
@@ -2232,8 +2265,9 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
         foreach v $locals nm $names {
             append pre "if (v$v) { Tcl_ListObjAppendElement(NULL, _mi, [lit $nm]); Tcl_ListObjAppendElement(NULL, _mi, v$v); } "
         }
+        # a link not linked on this path (analysis unlinked) is left out
         foreach v $links {
-            append pre "Tcl_ListObjAppendElement(NULL, _ml, [lit [::jitc::tcl::analyze::VarName $P $v]]); Tcl_ListObjAppendElement(NULL, _ml, v$v); "
+            append pre "if (v$v) \{ Tcl_ListObjAppendElement(NULL, _ml, [lit [::jitc::tcl::analyze::VarName $P $v]]); Tcl_ListObjAppendElement(NULL, _ml, v$v); \} "
         }
         append pre "if (!_jtdyn) { _jtdyn = Tcl_NewObj(); Tcl_IncrRefCount(_jtdyn); } "
         append post " Tcl_DecrRefCount(_mi); Tcl_DecrRefCount(_ml);"
@@ -2258,11 +2292,12 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
             append pre "_in\[[expr {2*$j}]\] = [lit [::jitc::tcl::analyze::VarName $P $v]]; _in\[[expr {2*$j+1}]\] = v$v; $move "
             incr j
         }
-        set j 0
+        # links: those linked on this path (analysis unlinked), counted in _nk
+        append pre "Tcl_Size _nk = 0; "
         foreach v $links {
-            append pre "_ln\[[expr {2*$j}]\] = [lit [::jitc::tcl::analyze::VarName $P $v]]; _ln\[[expr {2*$j+1}]\] = v$v; "
-            incr j
+            append pre "if (v$v) \{ _ln\[2*_nk\] = [lit [::jitc::tcl::analyze::VarName $P $v]]; _ln\[2*_nk+1\] = v$v; _nk++; \} "
         }
+        set nk _nk
     } elseif {$kind ne "builtin"} {
         # resolved in the proc's namespace, from a frame of its own (as in
         # a proc body; the jit::proc itself pushes no frame)

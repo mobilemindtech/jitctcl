@@ -329,4 +329,58 @@ test vform-1.3 {not the value form: a namespace's own regexp, linked and array v
     list [::vf3::f a] [::vf4::g ab] [jit::dump c ::vf4::g]
 } -match glob -result {0 {a b} *jt_call_ns*}
 
+test vptr-1.1 {links through the variable held: traces, unset and set again, relinked in a loop} -body {
+    namespace eval ::vp { variable n 0; variable log {}; variable a 1; variable b 2 }
+    trace add variable ::vp::n read {apply {args { lappend ::vp::log r }}}
+    jit::proc ::vp::f {} {
+        variable n; variable log
+        set x $n; set y $n
+        unset n                     ;# also removes the trace, as in Tcl
+        set z [info exists n]
+        ::vp::setn                  ;# sets ::vp::n again from Tcl
+        list $x $y $z $n [llength $log]
+    }
+    proc ::vp::setn {} { set ::vp::n 7 }
+    jit::proc ::vp::g {} {
+        set r {}
+        foreach nm {a b a} {
+            upvar #0 ::vp::$nm v
+            append v x
+            lappend r $v
+        }
+        return $r
+    }
+    list [::vp::f] [::vp::g] $::vp::a $::vp::b
+} -cleanup { namespace delete ::vp } -result {{0 0 0 7 2} {1x 2x 1xx} 1xx 2x}
+
+test vptr-1.2 {a variable linked on some paths only} -body {
+    jit::proc ::vp2 {mode name} {
+        if {$mode} { upvar 1 $name iv }
+        set r [info exists iv]
+        if {$mode} { set iv [string toupper $iv]; lappend r $iv }
+        if {$mode == 2} { set iv }
+        return $r
+    }
+    proc ::vp2call {mode} { set v abc; list [::vp2 $mode v] $v }
+    list [::vp2call 1] [::vp2call 0] [catch {::vp2 2 nosuch} m] $m
+} -result {{{1 ABC} ABC} {0 abc} 1 {can't read "iv": no such variable}}
+
+test vptr-1.4 {eval mirrors every local: a link not linked on this path is left out} -body {
+    jit::proc ::vp4 {names} {
+        foreach n $names { upvar 1 $n A; set A 1 }
+        eval [list set r [info exists A]]
+        return $r
+    }
+    proc ::vp4call {} { list [::vp4 {}] [::vp4 x] [info exists x] }
+    ::vp4call
+} -result {0 1 1}
+
+test vptr-1.3 {written where it is not linked: an error} -body {
+    jit::proc ::vp3 {mode} {
+        if {$mode} { global vp3g }
+        set vp3g 1
+    }
+    list [::vp3 1] [catch {::vp3 0} m] $m $::errorCode
+} -match glob -result {1 1 {can't set "vp3g": the variable is linked*} {JITC TCL UNLINKED}}
+
 cleanupTests
