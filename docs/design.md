@@ -912,3 +912,64 @@ O Makefile acha o `tclConfig.sh` pelo `tclsh` (`TCLSH=…` para outro) e usa
 - Build em Windows e macOS (o Makefile assume um toolchain Unix).
 - O MIR suporta x86_64, aarch64, ppc64, s390x e riscv64. Só x86_64 foi
   testado.
+
+## 20. Variáveis possivelmente não definidas e variáveis passadas por nome
+
+### Locais que podem não estar definidos
+
+- Ler uma variável local que não foi definida em todos os caminhos deixa de
+  ser erro de compilação. A leitura checa em tempo de execução e falha com o
+  erro do Tcl (`can't read "x": no such variable`, `TCL READ VARNAME`).
+  Variáveis `obj` usam `NULL` para "não definida"; as numéricas, uma flag
+  `v<i>_ok`, criada só para as variáveis que precisam dela.
+- `info exists` e `unset ?-nocomplain?` em locais (eram recusados), com as
+  mensagens do Tcl (`can't unset "x"…`, `TCL UNSET VARNAME`).
+- **Bug corrigido:** `if {$c} { set n 5 }; incr n` começava do 0 mesmo
+  quando `n` estava definido (resultado errado em silêncio). Agora usa o
+  valor, se houver.
+
+### Locais passados por nome a comandos Tcl
+
+Uma saída para o Tcl roda num quadro descartável (§16). Um comando que
+escreve na variável de quem chama (`getByte data tag`, com `upvar 1`)
+escrevia nesse quadro, e o valor se perdia. **Isso era um resultado errado
+em silêncio**, não uma recusa.
+
+Agora, quando um argumento literal de uma saída é o nome de uma variável
+local (ou `NOME` / `NOME(...)` de uma variável ligada), a chamada passa por
+um lambda que:
+
+1. faz `upvar` das ligações (`#0` para nomes absolutos; `1`, o quadro de
+   quem chamou o `jit::proc`, para os outros);
+2. cria as locais no seu quadro, com os valores atuais (as não definidas
+   ficam não definidas);
+3. chama o comando;
+4. devolve `{resultado {definida? valor ...}}`, e o C grava os valores de
+   volta nas locais (ou as marca como não definidas).
+
+A análise trata essas locais como `obj` e possivelmente não definidas
+depois da chamada. Isso cobre procs com `upvar`, `binary scan`, `regexp`
+com variáveis de captura, `regsub` com variável, `scan` com variáveis e
+`gets chan var`. A checagem de quadro (§16) só recusa essas formas quando o
+nome da variável é calculado.
+
+Custo e limites: só as chamadas que nomeiam locais pagam o espelhamento. Um
+literal igual ao nome de uma local é espelhado mesmo que não seja usado
+como nome (é correto, só custa). `uplevel` com um script que menciona
+variáveis continua recusado.
+
+### Outros
+
+- `expr {$s}` (opcode `tryCvtToNumeric`) sobre uma string: se ela é
+  numérica, vira o número na forma canônica (`0x10` → `16`); se não, fica
+  como está; NaN é erro de domínio; bignum fica como está. Era recusado.
+- **Bug corrigido:** um parâmetro tipado (`n:int`) cuja variável também
+  recebe strings gerava C inválido (`v0 = p0`, inteiro num ponteiro). O
+  MIR aceitava em silêncio; o `JT_LINT` pegou. Agora o parâmetro é
+  encaixotado na entrada.
+
+### Efeito no tcllib
+
+2017 → **2370 procs compilando (65,6%)**, sem bugs de compilador. As
+recusas por variável possivelmente não definida sumiram (eram 290), e as
+por comandos que escrevem variáveis caíram de 216 para 42.

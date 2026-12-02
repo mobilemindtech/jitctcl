@@ -180,4 +180,37 @@ test unset-1.1 {variables set on some paths only, read, incr'd, tested} {
     string trim [join $r ""]
 } {}
 
+# ---------------------------------------------------------------- locals passed by name
+proc ::getb {var} { upvar 1 $var v; set v 42 }
+proc ::fill {a b} { upvar 1 $a x $b y; set x [list $x 1]; unset -nocomplain y }
+namespace eval ::lk { variable st; array set st {} }
+test byname-1.1 {a proc that sets a local through upvar (was silently lost)} {
+    difftest bn {} - { set tag 0; getb tag; return $tag } {{}}
+} {}
+test byname-1.2 {set and unset by the callee} {
+    difftest bn4 {} - { set p 7; set q 8; fill p q; list $p [info exists q] } {{}}
+} {}
+test byname-1.3 {binary scan, regexp and scan with variables} {
+    difftest bn5 {s:string} - {
+        binary scan $s cu* bytes
+        regexp {(\w+)\s+(\w+)} $s -> a b
+        scan "12 ab" "%d %s" n w
+        list $bytes [info exists a] [expr {[info exists a] ? "$a/$b" : ""}] $n $w
+    } {{"hi there"} {"x"}}
+} {}
+test byname-1.4 {elements of a linked array as targets} {
+    difftest bn6 {s:string} - {
+        upvar #0 ::lk::st state
+        binary scan $s a* state(raw)
+        regexp {(.)} $s -> state(first)
+        list $state(raw) $state(first)
+    } {{hello}}
+} {}
+test byname-1.5 {typed parameters that also hold strings} {
+    difftest bn3 {n:int d:double c:char} - { set n abc; set d x; set c yy; list $n $d $c } {{1 1.5 a}}
+} {}
+test expr-1.1 {expr of a string: canonical number, or the string} {
+    difftest tc {s} - { expr {$s} } {{abc} {0x10} {" 12 "} {1.50} {1e3} {nan} {99999999999999999999} {""} {{1 2}} {true} {007}}
+} {}
+
 cleanupTests

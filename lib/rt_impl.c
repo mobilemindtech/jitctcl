@@ -607,3 +607,19 @@ JT_FN int jt_err_novar(Tcl_Interp *interp, const char *name, int op) {
     Tcl_SetErrorCode(interp, "TCL", op ? "UNSET" : "READ", "VARNAME", (char *)NULL);
     return TCL_ERROR;
 }
+
+/* expr {$s}: a numeric string becomes its canonical number, anything else
+ * stays as it is (a bignum too); NaN is a domain error.  A new reference,
+ * or NULL with an error */
+JT_FN Tcl_Obj *jt_trycvt(Tcl_Interp *interp, Tcl_Obj *o) {
+    void *p;
+    int type;
+    Tcl_Obj *r = o;
+    if (!jt_isempty(o) && Tcl_GetNumberFromObj(NULL, o, &p, &type) == TCL_OK) {
+        if (type == TCL_NUMBER_NAN) { jt_err_domain(interp); return NULL; }
+        if (type == TCL_NUMBER_INT) r = Tcl_NewWideIntObj(*(Tcl_WideInt *)p);
+        else if (type == TCL_NUMBER_DOUBLE) r = Tcl_NewDoubleObj(*(double *)p);
+    }
+    Tcl_IncrRefCount(r);
+    return r;
+}

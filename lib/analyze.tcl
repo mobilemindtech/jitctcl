@@ -151,6 +151,28 @@ proc ::jitc::tcl::analyze::ArrayCmd {P localT cmd argv} {
     list builtin ::tcl::array::$sub obj [expr {[llength $argv] + 1}] $subst
 }
 
+# Arguments of a call out to Tcl that name variables of the jit::proc: a
+# command may read or write them through upvar (getByte data tag, binary
+# scan, regexp ... -> m).  Literal words equal to a local's name, and
+# NAME or NAME(..) for a linked one.  {locals {v ...} links {v ...}}
+proc ::jitc::tcl::analyze::Mirrors {P localT argv} {
+    set names [lmap x [dict get $P bc vars] {dict get $x name}]
+    set locals {}; set links {}
+    foreach w $argv {
+        if {![HasA $w text]} continue
+        set t [A $w text]
+        set base [expr {[regexp {^([^(]+)\(} $t -> b] ? $b : $t}]
+        set v [lsearch -exact $names $base]
+        if {$v < 0} continue
+        if {[dict get $localT $v] eq "link"} {
+            if {$v ni $links} { lappend links $v }
+        } elseif {$base eq $t && $v ni $locals} {
+            lappend locals $v
+        }
+    }
+    dict create locals $locals links $links
+}
+
 # absolute name of a namespace variable named in proc namespace ns
 proc ::jitc::tcl::analyze::NsVarName {ns name} {
     if {[string match ::* $name]} { return $name }
@@ -366,22 +388,20 @@ proc ::jitc::tcl::analyze::FrameCheck {P pc name argv} {
                 set bad "\"dict $sub\" works on a variable or a script; use the value forms (dict replace, dict merge, dict remove...) and set the result"
             }
         }
-        regexp {
-            if {[llength $rest] > 2 && [lsearch $opts -inline] < 0} {
-                set bad "\"regexp\" with match variables writes variables of the calling frame; use regexp -inline"
+        regexp - regsub - scan - gets - binary {
+            # commands that write variables named by their arguments: the
+            # named locals are mirrored into the call's frame (codegen
+            # Escape), which needs the names to be literals
+            set names [switch -- $cmd {
+                regexp { expr {[lsearch $opts -inline] < 0 ? [lrange $rest 2 end] : {}} }
+                regsub { lrange $rest 3 3 }
+                scan   { lrange $rest 2 end }
+                gets   { lrange $lit 1 1 }
+                binary { expr {$sub eq "scan" ? [lrange $lit 3 end] : {}} }
+            }]
+            if {"?" in $names} {
+                set bad "\"$cmd\" with a computed variable name (the names of variables it writes must be literals)"
             }
-        }
-        regsub {
-            if {[llength $rest] > 3} { set bad "\"regsub\" with a variable name writes the calling frame; use the 3-argument form and set the result" }
-        }
-        scan {
-            if {[llength $rest] > 2} { set bad "\"scan\" with variable names writes the calling frame; use the 2-argument form (returns a list)" }
-        }
-        gets {
-            if {[llength $argv] > 1} { set bad "\"gets\" with a variable name writes the calling frame; use the 1-argument form" }
-        }
-        binary {
-            if {$sub eq "scan"} { set bad "\"binary scan\" writes variables of the calling frame" }
         }
         info {
             if {$sub in {exists locals vars level frame default args body}} {
@@ -482,6 +502,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
     set work {0}
     set calls {}; set incrInit {}; set rets {}; set targets {}; set outs {}; set ucache {}
     set nullable {}; set checks {}  ;# locals that may be unset; reads that check
+    set mirrors {}                  ;# pc -> {locals {v ..} links {v ..}} (Mirrors)
     set changed 0
 
     while {[llength $work]} {
@@ -646,8 +667,11 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             }
             nop - startCommand { }
             tryCvtToNumeric {
-                if {[K $top] eq "obj"} { Err $P $pc "expr of a string value (Tcl converts it at run time); use int() or double()" }
+                # expr {$s}: a numeric string becomes its canonical number (run time)
                 needStr $P $pc $top "expr"
+                if {[K $top] in {obj char} && !([HasA $top text] && ![string is double -strict [A $top text]])} {
+                    set stack [lreplace $stack end end [V obj]]
+                }
             }
             uplus {
                 # +$s checks that $s is a number
@@ -890,6 +914,20 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                     call { lappend stack [CallType $P $pc [lindex $res 1] [lrange $words 1 end] $registry $retTypes] }
                     xcall - escape {
                         foreach w [lrange $words 1 end] { needStr $P $pc $w "argument of [lindex $res 1]" }
+                        if {[lindex $res 0] eq "escape"} {
+                            # locals passed by name: mirrored into the call's frame and
+                            # read back after it (they may be set or unset by it)
+                            set mi [Mirrors $P $localT [lrange $words 1 end]]
+                            if {[llength [dict get $mi locals]] || [llength [dict get $mi links]]} {
+                                dict set mirrors $pc $mi
+                                foreach v [dict get $mi locals] {
+                                    SetVar $P $pc localT changed $v obj
+                                    dict set nullable $v 1
+                                    dict unset assigned $v
+                                    set stack [unalias $stack $v]
+                                }
+                            }
+                        }
                         set rt obj
                         if {[lindex $res 0] eq "xcall"} { set rt [dict get $registry [lindex $res 1] sig ret] }
                         switch -- $rt {
@@ -942,7 +980,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
         }
     }
     dict create localT $localT states $states outs $outs calls $calls incrInit $incrInit \
-        nullable $nullable checks $checks \
+        nullable $nullable checks $checks mirrors $mirrors \
         rets $rets targets $targets changed $changed ucache $ucache fe $fe
 }
 

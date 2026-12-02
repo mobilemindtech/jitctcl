@@ -299,3 +299,5 @@ JT_FN void jt_append_num(Tcl_Obj *r, int t, Tcl_WideInt i, double d);
 
 /* a local variable that is not set: op 0 read, 1 unset */
 JT_FN int jt_err_novar(Tcl_Interp *interp, const char *name, int op);
+/* expr {$s}: numeric strings become canonical numbers */
+JT_FN Tcl_Obj *jt_trycvt(Tcl_Interp *interp, Tcl_Obj *o);

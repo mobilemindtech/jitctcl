@@ -574,7 +574,15 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 }
                 append c " }\n"
             }
-            nop - startCommand - tryCvtToNumeric { }
+            nop - startCommand { }
+            tryCvtToNumeric {
+                if {[K $top] in {obj char} && [K [lindex $out end]] eq "obj" && ![HasA [lindex $out end] text]} {
+                    append c [Hz $pc [list [OE $k1 $top]]]
+                    lassign [Obj $k1 $top] pre o post
+                    append c "  \{ ${pre}Tcl_Obj *_t = jt_trycvt(interp, $o);$post if (!_t) goto [label E_out];[Drops [list $k1 $top]] [slot $k1 obj] = _t; \}\n"
+                    append c [RefreshFor]
+                }
+            }
             jump {
                 append c "  [Goto $out [lindex $a 0]]\n"
                 set fall 0
@@ -876,7 +884,10 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 switch -- [lindex $res 0] {
                     mathfunc { append c [Mathfunc [lindex $res 1] $argv $base] }
                     call { append c [Call [lindex $res 1] $argv $base $infos $procs] }
-                    xcall - escape { append c [Escape $res $base [list $base [lindex $stack $base]] $argv [dict get $P ns]] }
+                    xcall - escape {
+                        append c [Escape $res $base [list $base [lindex $stack $base]] $argv [dict get $P ns] {} \
+                            [dict getdef [dict get $info mirrors] $pc {}] $P]
+                    }
                     upvarStk { append c [UpvarStk $res $base $stack] }
                     builtin {
                         append c [Escape $res $base "" $argv [dict get $P ns] [list $base [lindex $stack $base]]]
@@ -972,7 +983,10 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     }
     for {set k 0} {$k < $np} {incr k} {
         if {[dict get $localT $k] eq "obj"} {
-            append cc "  v$k = p$k; Tcl_IncrRefCount(v$k);\n"
+            # a typed parameter whose variable also holds strings: boxed
+            set box [dict getdef {int "Tcl_NewWideIntObj(p%d)" bool "Tcl_NewWideIntObj(p%d)" double "Tcl_NewDoubleObj(p%d)"
+                               char "jt_box_char(p%d)"} [dict get [lindex [dict get $P sig params] $k] type] "p%d"]
+            append cc "  v$k = [format $box $k]; Tcl_IncrRefCount(v$k);\n"
             append cc [RefreshVar $k]
         } elseif {[dict get $localT $k] eq "num"} {
             set pt [vk [dict get [lindex [dict get $P sig params] $k] type]]
@@ -1621,11 +1635,41 @@ proc ::jitc::tcl::codegen::UpvarStk {res base stack} {
 #   builtin  runtime helper / Tcl command for an opcode without C code
 # escape and xcall run through {::apply {args {{*}$args} NS}} (see runtime.h);
 # builtins are called directly.  extra: more stack positions to drop.
-proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}}} {
+proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}} {P {}}} {
     lassign $res kind name rt
     set pre ""; set post ""
     set ov {}
-    if {$kind ne "builtin"} {
+    set locals [dict getdef $mirror locals {}]
+    set links [dict getdef $mirror links {}]
+    set mirrored [expr {[llength $locals] || [llength $links]}]
+    if {$mirrored} {
+        # the named variables live in the lambda's frame during the call:
+        # links are upvar'd (#0 for absolute names, 1 = the jit::proc's
+        # caller otherwise), locals are set from their values and read back
+        set lambda {{__jt_in __jt_out __jt_ln args} {
+            foreach {__jt_n __jt_t} $__jt_ln {
+                upvar [expr {[string match ::* $__jt_t] ? "#0" : 1}] $__jt_t $__jt_n
+            }
+            foreach {__jt_n __jt_v} $__jt_in { set $__jt_n $__jt_v }
+            set __jt_r [{*}$args]
+            set __jt_o {}
+            foreach __jt_n $__jt_out {
+                if {[info exists $__jt_n]} { lappend __jt_o 1 [set $__jt_n] } else { lappend __jt_o 0 {} }
+            }
+            list $__jt_r $__jt_o
+        }}
+        lappend lambda $ns
+        set names [lmap v $locals {::jitc::tcl::analyze::VarName $P $v}]
+        append pre "Tcl_Obj *_mi = Tcl_NewListObj(0, NULL), *_ml = Tcl_NewListObj(0, NULL); Tcl_IncrRefCount(_mi); Tcl_IncrRefCount(_ml); "
+        foreach v $locals nm $names {
+            append pre "if (v$v) { Tcl_ListObjAppendElement(NULL, _mi, [lit $nm]); Tcl_ListObjAppendElement(NULL, _mi, v$v); } "
+        }
+        foreach v $links {
+            append pre "Tcl_ListObjAppendElement(NULL, _ml, [lit [::jitc::tcl::analyze::VarName $P $v]]); Tcl_ListObjAppendElement(NULL, _ml, v$v); "
+        }
+        append post " Tcl_DecrRefCount(_mi); Tcl_DecrRefCount(_ml);"
+        lappend ov [lit ::apply] [lit $lambda] _mi [lit $names] _ml
+    } elseif {$kind ne "builtin"} {
         lappend ov [lit ::apply] [lit [list args {{*}$args} $ns]]
     }
     if {$cmdkv eq ""} {
@@ -1657,6 +1701,19 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}}} {
     set c "  { Tcl_Obj *_ov\[$n\]; Tcl_Obj *_r = NULL; int _rc;\n    $pre\n   $set\n"
     append c "    _rc = jt_escape(interp, $n, _ov, &_r);$post\n"
     append c "    if (_rc != TCL_OK) goto [label E_out];\n"
+    if {$mirrored} {
+        # {result {set? value ...}}: write the locals back
+        append c "    \{ Tcl_Size _mn, _on; Tcl_Obj **_me, **_oe, *_mr;\n"
+        append c "      if (Tcl_ListObjGetElements(interp, _r, &_mn, &_me) != TCL_OK || _mn != 2\n"
+        append c "          || Tcl_ListObjGetElements(interp, _me\[1\], &_on, &_oe) != TCL_OK || _on != [expr {2 * [llength $locals]}]) \{ Tcl_DecrRefCount(_r); goto [label E_out]; \}\n"
+        set j 0
+        foreach v $locals {
+            append c "      if (Tcl_GetString(_oe\[[expr {2*$j}]\])\[0\] == '1') JT_OSET(v$v, _oe\[[expr {2*$j+1}]\]); else JT_DROP(v$v);\n"
+            append c [RefreshVar $v]
+            incr j
+        }
+        append c "      _mr = _me\[0\]; Tcl_IncrRefCount(_mr); Tcl_DecrRefCount(_r); _r = _mr; \}\n"
+    }
     set dl $cmdkv
     foreach av $argv { lappend dl {*}$av }
     lappend dl {*}$extra

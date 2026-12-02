@@ -168,3 +168,18 @@ calculados 199, `catch`/`try` 189, e "outros" 432, entre eles índices
 string em `lindex`/`string index`/`string range` (~135), `return` com
 opções calculadas (83), `info level` (40), proc devolvendo números e
 strings sem tipo declarado (40), `rand()` (25) e `{*}` (23).
+
+## Re-levantamento após locais não definidas e variáveis por nome
+
+| | antes | depois |
+|---|---:|---:|
+| compilam | 2017 (55,9%) | **2370 (65,6%)** |
+| … sem saída para o Tcl | 639 | 668 |
+| bugs de compilador | 0 | 0 |
+
+Recusas agora (1241 procs): variáveis que vivem no Tcl 299 (arrays locais,
+`uplevel`, `variable` como comando), `eval` e nomes calculados 215,
+`catch`/`try` 189, comandos que escrevem variáveis 42, e "outros" 496: índices
+string em `lindex`/`string index`/`string range` (~156), `return` com opções
+calculadas (91), proc que devolve números e strings sem tipo declarado (64),
+`info level` (41), `subst` (35), `rand()` (25).
