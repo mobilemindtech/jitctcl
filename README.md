@@ -109,3 +109,8 @@ Every test runs compiled and interpreted and compares the results.
 - [docs/estudo.md](docs/estudo.md): the initial study and prototype
   (Portuguese).
 
+
+## License
+
+MIT, see [LICENSE](LICENSE). The MIR backend fetched by `native/Makefile` is
+MIT as well.
