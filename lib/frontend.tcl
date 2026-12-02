@@ -8,8 +8,10 @@
 #   args : literal / local indexes as integers, jump targets as absolute pcs
 
 namespace eval ::jitc::tcl::frontend {
-    # Opcodes understood by the analyser on Tcl 9.0.  Anything else is
-    # reported as outside the subset.
+    # Opcodes understood by the analyser (Tcl 9.0 and 9.1).  Anything else
+    # is reported as outside the subset.  9.1 renamed the 4-byte forms
+    # (push4 -> push), which the suffix normalisation already covers, and
+    # added isEmpty, jumpTableNum, errorPrefixEq and uplevel; swap becomes reverse 2.
     variable supported90 {
         push loadScalar storeScalar incrScalarImm incrScalar pop dup over reverse nop
         startCommand jump jumpTrue jumpFalse jumpTable done returnImm invokeStk
@@ -30,12 +32,13 @@ namespace eval ::jitc::tcl::frontend {
         beginCatch endCatch pushResult pushReturnCode pushReturnOpts syntax returnStk dictSet
         break continue infoLevelArgs infoLevelNumber resolveCmd exprStk
         expandStart expandStkTop invokeExpanded lmap_collect regexp strmap
+        isEmpty jumpTableNum errorPrefixEq uplevel
     }
 }
 
 proc ::jitc::tcl::frontend::supported {} {
     variable supported90
-    if {[package vsatisfies [info tclversion] 9.0-9.1]} { return $supported90 }
+    if {[package vsatisfies [info tclversion] 9.0-9.2]} { return $supported90 }
     return -code error -errorcode {JITC TCL UNSUPPORTED VERSION} \
         "jitc::tcl: Tcl [info patchlevel] is not supported yet (bytecode front-end exists for 9.0)"
 }
@@ -49,6 +52,7 @@ proc ::jitc::tcl::frontend::load {arglist body ns} {
     dict for {pc i} [dict get $d instructions] {
         set op [lindex $i 0]
         regsub {^(.*[a-zA-Z_])(1|4)(Imm)?$} $op {\1\3} op
+        if {$op eq "swap"} { lappend ins $pc reverse 2; continue }   ;# 9.1
         set args {}
         foreach a [lrange $i 1 end] {
             switch -regexp -matchvar m -- $a {
@@ -130,3 +134,4 @@ proc ::jitc::tcl::frontend::BoolPeephole {ins lits} {
     }
     return $out
 }
+

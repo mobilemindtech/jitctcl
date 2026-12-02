@@ -354,4 +354,11 @@ test frame-1.1 {a command called out runs from a frame of the proc's namespace, 
     ::frcaller
 } -result {{::fr 0} 0}
 
+test out-2.1 {values passed to commands are shared, as on Tcl's stack: literals and variables are not changed in place} {
+    list [difftest sh1 {n} - { set l [list a b c $n]; set m [linsert $l 0 x]; list $l $m } {{9}}] \
+         [difftest sh2 {} - { set e [dict replace {} b 2]; set f [dict replace {} c 3]; list $e $f } {{}}] \
+         [difftest sh3 {} - { set l {a b c}; set m [lreplace $l 0 0 x]; set k [lreplace {a b c} 1 1 y]; list $l $m $k [lreplace {a b c} 2 2 z] } {{}}] \
+         [difftest sh4 {x} - { try { error "bad $x" "" {MY OTHER} } on error {m o} { list $m [dict get $o -errorcode] } } {{1}}]
+} {{} {} {} {}}
+
 cleanupTests

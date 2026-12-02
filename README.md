@@ -1,5 +1,8 @@
 # jitc-tcl
 
+[![tests](https://github.com/mobilemindtech/jitctcl/actions/workflows/tests.yml/badge.svg)](https://github.com/mobilemindtech/jitctcl/actions/workflows/tests.yml)
+[![book](https://github.com/mobilemindtech/jitctcl/actions/workflows/book.yml/badge.svg)](https://github.com/mobilemindtech/jitctcl/actions/workflows/book.yml)
+
 Compile Tcl procedures to native code at run time. Write plain Tcl, declare
 the procedure with `jit::proc` instead of `proc`, and it runs as machine
 code, generated through C and [MIR](https://github.com/vnmakarov/mir).
@@ -73,7 +76,9 @@ jit::configure -onfail interp
 
 ## Building
 
-Requires Tcl 9.0, a C compiler, and git. Only x86_64 Linux is tested so far.
+Requires Tcl 9.0 or 9.1, a C compiler, and git. CI tests Tcl 9.0.0, 9.0.4, and
+9.1.0; one build of the library works with any of them. Only x86_64 Linux is
+tested so far.
 
 ```sh
 cd native && make      # fetches MIR at a pinned commit, builds lib/libjtmir.so
@@ -86,8 +91,8 @@ alternative backend (`jit::configure -backend jitc` or `JT_BACKEND=jitc`).
 ## Tests and benchmarks
 
 ```sh
-for t in signature compile strings calls vars numbers; do tclsh9.0 tests/$t.test; done
-JT_LINT=1 tclsh9.0 tests/strings.test     # also compiles the generated C with gcc -Wall
+tclsh9.0 tests/all.tcl                    # every suite; exit status 1 on any failure
+JT_LINT=1 tclsh9.0 tests/all.tcl          # also compiles the generated C with gcc -Wall
 tclsh9.0 bench/numeric.tcl
 tclsh9.0 bench/json.tcl ?KB?
 tclsh9.0 bench/tcllib.tcl ?TCLLIB_MODULES? ?case ...?

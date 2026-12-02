@@ -281,8 +281,11 @@ proc ::jitc::tcl::RuntimeText {backend} {
         set t ""
         if {$backend eq "mir"} {
             set f [open [file join $dir rt_tcl.h]]; set h [read $f]; close $f
-            if {![regexp {JT_RT_TCL_VERSION "([^"]+)"} $h -> v] || $v ne [info patchlevel]} {
-                # header generated for another Tcl: use the real one (slower)
+            # the header holds public types and prototypes only, which Tcl
+            # keeps binary compatible within a major version (9.0.x, 9.1...)
+            if {![regexp {JT_RT_TCL_VERSION "([^"]+)"} $h -> v]
+                    || [lindex [split $v .] 0] ne [lindex [split [info patchlevel] .] 0]} {
+                # header generated for another major Tcl: use the real one (slower)
                 set files {rt.h}
                 append t "#include <tcl.h>\n#define JT_FN extern\n"
             } else {

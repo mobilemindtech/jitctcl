@@ -12,9 +12,11 @@ cd jitctcl/native
 make            # produces ../lib/libjtmir.so
 ```
 
-The build needs `cc`, `git`, and the `tclConfig.sh` of Tcl 9.0. The Makefile
-finds it through `tclsh9.0`; set `TCLSH=...` or `TCLCONFIG=...` to choose
-another.
+The build needs `cc`, `git`, and the `tclConfig.sh` of Tcl 9.0 or 9.1. The
+Makefile finds it through `tclsh9.0`; set `TCLSH=...` (for example
+`TCLSH=tclsh9.1`) or `TCLCONFIG=...` to choose another. The library uses Tcl
+stubs and only stub slots present in every Tcl 9, so one build works with
+any Tcl 9.0.x or 9.1.x.
 
 The package itself is plain Tcl in `lib/`. Put that directory on your
 `auto_path`:
@@ -70,12 +72,11 @@ where compiled code calls back into the Tcl interpreter. See
 ## Running the tests
 
 ```sh
-tclsh9.0 tests/compile.test
-tclsh9.0 tests/strings.test
-tclsh9.0 tests/calls.test
-tclsh9.0 tests/vars.test
-tclsh9.0 tests/numbers.test
-tclsh9.0 tests/signature.test
-JT_LINT=1 tclsh9.0 tests/strings.test   # also compiles the generated C with gcc -Wall
-JT_BACKEND=jitc tclsh9.0 tests/calls.test   # with the jitc backend
+tclsh9.0 tests/all.tcl                  # every suite; exit status 1 on any failure
+tclsh9.0 tests/all.tcl calls vars       # some suites
+JT_LINT=1 tclsh9.0 tests/all.tcl        # also compiles the generated C with gcc -Wall
+JT_BACKEND=jitc tclsh9.0 tests/all.tcl  # with the jitc backend
 ```
+
+The GitHub workflow `tests` runs every suite, with `JT_LINT=1`, on Tcl
+9.0.0, 9.0.4, and 9.1.0.

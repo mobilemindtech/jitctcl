@@ -1,0 +1,58 @@
+# Builds Tcl 9 from source (cached), the MIR backend, and runs every test
+# suite with the generated C also checked by gcc -Wall (JT_LINT=1).
+name: tests
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**.md']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tcl: ['9.0.0', '9.0.4', '9.1.0']
+    env:
+      TCL_PREFIX: ${{ github.workspace }}/../tcl-${{ matrix.tcl }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Tcl ${{ matrix.tcl }}
+        id: tcl-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TCL_PREFIX }}
+          key: tcl-${{ matrix.tcl }}-${{ runner.os }}-v1
+
+      - name: Build Tcl ${{ matrix.tcl }}
+        if: steps.tcl-cache.outputs.cache-hit != 'true'
+        run: |
+          tag=core-$(echo "${{ matrix.tcl }}" | tr . -)
+          curl -sSL "https://github.com/tcltk/tcl/archive/refs/tags/$tag.tar.gz" | tar xz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/tcl-$tag/unix"
+          ./configure --prefix="$TCL_PREFIX" > /dev/null
+          make -j"$(nproc)" > /dev/null
+          make install > /dev/null
+
+      - name: Locate tclsh
+        run: |
+          tclsh=$(ls "$TCL_PREFIX"/bin/tclsh9.* | head -1)
+          echo "TCLSH=$tclsh" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$TCL_PREFIX/lib" >> "$GITHUB_ENV"
+          echo 'puts [info patchlevel]' | "$tclsh"
+
+      - name: Cache MIR
+        uses: actions/cache@v4
+        with:
+          path: native/mir
+          key: mir-${{ hashFiles('native/Makefile') }}-${{ runner.os }}
+
+      - name: Build the MIR backend
+        run: make -C native TCLSH="$TCLSH"
+
+      - name: Tests
+        run: JT_LINT=1 "$TCLSH" tests/all.tcl

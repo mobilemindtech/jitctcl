@@ -1265,3 +1265,71 @@ erro de overflow documentado (nunca um resultado errado).
   `errorInfo`, uma linha por proc compilado na pilha.
 - Os patches locais no gerador do MIR deixaram de ser necessários com o
   `-big`, e o build volta a usar o MIR sem alterações.
+
+## 27. Versões do Tcl 9, CI e argumentos compartilhados
+
+### Uma build para todo Tcl 9
+
+A `libjtmir` usa stubs, então uma build serve para qualquer Tcl 9 desde
+que o código só use slots que existam em todos. Testado com a lib
+compilada no 9.0.2 rodando no 9.0.0 e no 9.1.0:
+
+- **Cabeçalho mínimo** (`rt_tcl.h`): era aceito só no patchlevel exato
+  em que foi gerado; em outro, o módulo incluía o `<tcl.h>` completo, e
+  esse caminho quebrava no MIR (`Tcl_Panic` não resolvido). Ele só tem
+  tipos e protótipos públicos, que o Tcl mantém compatíveis dentro da
+  versão maior, então agora vale para qualquer 9.x.
+- **Slots removidos no 9.1**: `Tcl_GetBooleanFromObj` (32) e
+  `Tcl_GetString` (340) viraram macros sobre `Tcl_GetBoolFromObj` e
+  `Tcl_GetStringFromObj`, que existem no 9.0 também. O código gerado
+  passou a usar estes (`JT_GETBOOL` no `rt.h`). As outras 37 funções do
+  Tcl que o código gerado chama têm o mesmo slot no 9.0 e no 9.1, e os
+  slots internos 128/129 (`Tcl_PopCallFrame`/`Tcl_PushCallFrame`) também.
+  Cuidado: o `gen_rt_tcl.tcl` recolhe todo nome `Tcl_*` do `rt.h`,
+  inclusive de comentários.
+
+### Bytecode do 9.1
+
+O 9.1 tirou o sufixo das formas de 4 bytes (`push4` → `push`), que a
+normalização já removia, e trouxe opcodes novos:
+
+| opcode | uso | tratamento |
+|---|---|---|
+| `swap` | `try`, `return` | `reverse 2` no front-end |
+| `isEmpty` | `$x eq ""` | em C: tamanho zero (char: `-1`; números nunca) |
+| `jumpTableNum` | `try` (código de retorno) | tabela de saltos com chaves inteiras |
+| `errorPrefixEq N` | `try … trap` | helper `jt_errprefix` |
+| `uplevel` | `uplevel nível script` | a mesma saída para o Tcl do 9.0, com o nome `uplevel` |
+| `dictPut` | `try`, `error … info code` | fallback de opcodes: `dict replace` |
+| `tailcallList` | `tailcall` | recusado, como no 9.0 |
+
+As 6 suítes passam, com `JT_LINT=1`, no 9.0.0, no 9.0.2 e no 9.1.0.
+
+### Bug corrigido: argumentos alterados no lugar
+
+Numa saída para o Tcl, literais e valores de variáveis iam emprestados,
+com uma única referência (a da variável ou da tabela de literais). O
+comando chamado os via como não compartilhados e podia alterá-los no
+lugar, como o Tcl permite: `linsert $l 0 x` mudava `l`, e
+`dict replace {} b 2` mudava o literal `{}` do módulo, o que mudava o
+resultado das chamadas seguintes. **Era resultado errado em silêncio**,
+também no 9.0; apareceu no 9.1 porque o `try` passou a usar `dictPut`
+sobre o literal `{}`, que acabou contendo a si mesmo. Agora cada argumento
+emprestado ganha uma referência durante a chamada, como na pilha do
+interpretador. Temporários próprios continuam podendo ser alterados no
+lugar. Teste: `calls.test` out-2.1.
+
+### CI
+
+- `tests.yml`: compila o Tcl (9.0.0, 9.0.4 e 9.1.0, em cache) e o
+  backend, e roda `tests/all.tcl` com `JT_LINT=1`. O `all.tcl` roda cada
+  suíte num processo e sai com status 1 se houver falha ou relatório do
+  lint (o `cleanupTests` do tcltest não muda o status de saída).
+- `book.yml`: compila o livro (`docs/book`) com o mdBook e publica no
+  GitHub Pages.
+
+### Correção
+
+Os benchmarks e o levantamento usam o **tcllib 2.0** instalado
+(`/usr/share/tcl9.0/tcllib-2.0`), não os fontes em `../tcllib` (1.21),
+cujos `pkgIndex.tcl` exigem Tcl 8.5–8.x e não carregam no Tcl 9.

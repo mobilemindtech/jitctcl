@@ -695,7 +695,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                     num    { lassign [NumSlot $k1] nt ni nd; set cond "($nt ? $nd != 0.0 : $ni != 0)" }
                     obj {
                         append c [Hz $pc [list [OE $k1 $top]]]
-                        append c "  int _b$pc; if (Tcl_GetBooleanFromObj(interp, [E $k1 $top], &_b$pc) != TCL_OK) goto [label E_out];\n"
+                        append c "  int _b$pc; if (JT_GETBOOL(interp, [E $k1 $top], &_b$pc) != TCL_OK) goto [label E_out];\n"
                         append c "  [string trim [Drops [list $k1 $top]]]\n"
                         append c [RefreshFor]
                         set cond "_b$pc"
@@ -708,6 +708,23 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 set aux [lindex [dict get $bc aux] [lindex $a 0]]
                 set mapping [dict get $aux mapping]
                 append c [JumpTable $pc $k1 $top $mapping $out]
+            }
+            jumpTableNum {
+                # Tcl 9.1: integer keys; a non-integer value is an error
+                set mapping [dict get [lindex [dict get $bc aux] [lindex $a 0]] mapping]
+                if {[K $top] eq "int"} {
+                    set w [E $k1 $top]
+                    append c "  \{\n"
+                } else {
+                    lassign [Obj $k1 $top] pre o post
+                    set w _w$pc
+                    append c "  \{ Tcl_WideInt $w; int _rc$pc; ${pre}_rc$pc = Tcl_GetWideIntFromObj(interp, $o, &$w);$post[Drops [list $k1 $top]]\n"
+                    append c "    if (_rc$pc != TCL_OK) goto [label E_out];\n"
+                }
+                foreach {key off} $mapping {
+                    append c "    if ($w == [clit int $key]) [Goto $out [expr {$pc + $off}]]\n"
+                }
+                append c "  \}\n"
             }
             done {
                 append c [Done $k1 $top $rk]
@@ -813,7 +830,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                     num { lassign [NumSlot $k1] nt ni nd; append c "  $d = ($nt ? $nd == 0.0 : $ni == 0);\n" }
                     obj {
                         append c [Hz $pc [list [OE $k1 $top]]]
-                        append c "  { int _b; if (Tcl_GetBooleanFromObj(interp, [E $k1 $top], &_b) != TCL_OK) goto [label E_out];[Drops [list $k1 $top]] $d = !_b; }\n"
+                        append c "  { int _b; if (JT_GETBOOL(interp, [E $k1 $top], &_b) != TCL_OK) goto [label E_out];[Drops [list $k1 $top]] $d = !_b; }\n"
                         append c [RefreshFor]
                     }
                 }
@@ -835,6 +852,25 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 lassign [Obj $k1 $top] p3 o3 q3
                 append c "  \{ $p1$p2${p3}Tcl_Obj *_r = jt_strmap($o1, $o2, $o3); Tcl_IncrRefCount(_r);$q1$q2$q3[Drops [list $k3 $third $k2 $sec $k1 $top]] [slot $k3 obj] = _r; \}\n"
                 append c [RefreshFor]
+            }
+            errorPrefixEq {
+                # Tcl 9.1, try ... trap: the first N words of two lists
+                set d [slot $k2 int]
+                lassign [Obj $k2 $sec] pre a1 post
+                lassign [Obj $k1 $top] pre2 a2 post2
+                append c "  { int _r; $pre${pre2}_r = jt_errprefix(interp, $a1, $a2, [lindex $a 0]);$post$post2 if (_r < 0) goto [label E_out];[Drops [list $k1 $top $k2 $sec]] $d = _r; }\n"
+            }
+            isEmpty {
+                # Tcl 9.1: $x eq "" (numbers are never empty)
+                set d [slot $k1 int]
+                switch -- [K $top] {
+                    char { append c "  $d = [E $k1 $top] < 0;\n" }
+                    int - double - num { append c "  $d = 0;\n" }
+                    default {
+                        lassign [Obj $k1 $top] pre o post
+                        append c "  { ${pre}int _r = ($o)->bytes ? ($o)->length == 0 : Tcl_GetCharLength($o) == 0;$post[Drops [list $k1 $top]] $d = _r; }\n"
+                    }
+                }
             }
             strlen {
                 set d [slot $k1 int]
@@ -918,7 +954,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
             strmatch {
                 lassign [Obj $k2 $sec] pre1 p post1
                 lassign [Obj $k1 $top] pre2 s post2
-                append c "  { $pre1$pre2 Tcl_WideInt _r = Tcl_StringCaseMatch(Tcl_GetString($s), Tcl_GetString($p), [lindex $a 0]);$post1$post2[Drops [Top $stack 2]] [slot $k2 int] = _r; }\n"
+                append c "  { $pre1$pre2 Tcl_WideInt _r = Tcl_StringCaseMatch(Tcl_GetStringFromObj($s, NULL), Tcl_GetStringFromObj($p, NULL), [lindex $a 0]);$post1$post2[Drops [Top $stack 2]] [slot $k2 int] = _r; }\n"
             }
             strcaseLower - strcaseUpper - strcaseTitle {
                 set mode [dict get {strcaseLower 0 strcaseUpper 1 strcaseTitle 2} $op]
@@ -1059,6 +1095,15 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 set spc [dict get $stepOf [expr {$pc - 1}]]
                 set nl [llength [dict get $fe $spc lists]]
                 append c "  [string trim [Drops [Top $stack [expr {$nl + 2}]]]]\n"
+            }
+            uplevel {
+                # Tcl 9.1: {level script} -> result, the uplevel command called out
+                set base [expr {$n - 2}]
+                set argv [list [list $base [lindex $stack $base]] [list $k1 $top]]
+                append c [Hz $pc [lmap av $argv {OE {*}$av}]]
+                append c [Escape [dict get $calls $pc] $base "" $argv [dict get $P ns] {} \
+                    [dict getdef [dict get $info mirrors] $pc {}] $P]
+                append c [RefreshAll]
             }
             invokeStk {
                 set cnt [lindex $a 0]
@@ -1291,10 +1336,10 @@ proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
             - tryCvtToNumeric - uplus - jump - foreach_start - foreach_step { return 0 }
         reverse { return [lindex $a 0] }
         incrScalar - appendScalar - lappendScalar - lappendList - pop - jumpTrue - jumpFalse
-            - jumpTable - done - uminus - not - bitnot - strlen - strrangeImm - strclass
+            - jumpTable - jumpTableNum - isEmpty - done - uminus - not - bitnot - strlen - strrangeImm - strclass
             - strcaseLower - strcaseUpper - strcaseTitle - listLength - listIndexImm
             - listRangeImm { return 1 }
-        returnImm - streq - strneq - strcmp - strindex - strfind - strrfind - strmatch
+        uplevel - returnImm - errorPrefixEq - streq - strneq - strcmp - strindex - strfind - strrfind - strmatch
             - listIndex - listIn - listNotIn { return 2 }
         strrange - strmap { return 3 }
         strcat - list - invokeStk { return [lindex $a 0] }
@@ -1878,7 +1923,7 @@ proc ::jitc::tcl::codegen::Call {target argv base infos procs} {
                             lassign [Obj $kk $v] p1 o p2
                             set get [dict get {int {Tcl_WideInt %s; int _r%s = Tcl_GetWideIntFromObj(interp, %s, &%s);}
                                                double {double %s; int _r%s = Tcl_GetDoubleFromObj(interp, %s, &%s);}
-                                               bool {Tcl_WideInt %s; int _b%s, _r%s = Tcl_GetBooleanFromObj(interp, %s, &_b%s); %s = _b%s;}} $dt]
+                                               bool {Tcl_WideInt %s; int _b%s, _r%s = JT_GETBOOL(interp, %s, &_b%s); %s = _b%s;}} $dt]
                             if {$dt eq "bool"} {
                                 set get [format $get $a $kk $kk $o $kk $a $kk]
                             } else {
@@ -2193,6 +2238,13 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
         } else {
             lassign [Obj $kk $v] p1 o p2
             append pre $p1; append post $p2
+            # a borrowed value (a literal, or the value of a variable) gets a
+            # reference for the call, as on Tcl's stack: with only the
+            # variable's or the literal table's, the command would see it
+            # unshared and change it in place (dict replace {} ..., linsert $l)
+            if {[K $v] in {obj int double} && ([HasA $v src] || [HasA $v text])} {
+                append pre "Tcl_IncrRefCount($o); "; append post " Tcl_DecrRefCount($o);"
+            }
             lappend ov $o
         }
         incr j
@@ -2244,7 +2296,7 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
         append c "          || Tcl_ListObjGetElements(interp, _me\[1\], &_on, &_oe) != TCL_OK || _on != [expr {2 * [llength $locals]}]) \{ Tcl_DecrRefCount(_r); goto [label E_out]; \}\n"
         set j 0
         foreach v $locals {
-            append c "      if (Tcl_GetString(_oe\[[expr {2*$j}]\])\[0\] == '1') JT_OSET(v$v, _oe\[[expr {2*$j+1}]\]); else JT_DROP(v$v);\n"
+            append c "      if (Tcl_GetStringFromObj(_oe\[[expr {2*$j}]\], NULL)\[0\] == '1') JT_OSET(v$v, _oe\[[expr {2*$j+1}]\]); else JT_DROP(v$v);\n"
             append c [RefreshVar $v]
             incr j
         }
@@ -2318,7 +2370,7 @@ proc ::jitc::tcl::codegen::entry {i P ret} {
         set conv [switch -- $t {
             int    { format {if (Tcl_GetWideIntFromObj(interp, %s, &a%d) != TCL_OK) return TCL_ERROR;} $o $k }
             double { format {if (Tcl_GetDoubleFromObj(interp, %s, &a%d) != TCL_OK) return TCL_ERROR;} $o $k }
-            bool   { format {{ int _b; if (Tcl_GetBooleanFromObj(interp, %s, &_b) != TCL_OK) return TCL_ERROR; a%d = _b; }} $o $k }
+            bool   { format {{ int _b; if (JT_GETBOOL(interp, %s, &_b) != TCL_OK) return TCL_ERROR; a%d = _b; }} $o $k }
             char   { format {if (jt_get_char(interp, %s, &a%d) != TCL_OK) return TCL_ERROR;} $o $k }
             default { format {a%d = %s;} $k $o }
         }]

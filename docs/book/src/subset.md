@@ -70,7 +70,7 @@ procedure, move it to its own `-module`, wrap the fragment in
 
 ## Coverage on real code
 
-As a check of coverage, every procedure of tcllib 1.21 (3611 procs, no type
+As a check of coverage, every procedure of tcllib 2.0 (3611 procs, no type
 annotations) was declared as a `jit::proc` and compiled: **3467 compile
 (96.0%)** and none triggers a compiler error. The rest use the constructs in
 the table above.

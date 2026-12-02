@@ -84,7 +84,10 @@ reference implementation of them. Starting from bytecode means that
 arrive already resolved into operations, and everything left as a command
 call really is one. The cost is that the bytecode format is an internal
 interface that changes between Tcl versions. The front-end isolates it, so
-a new Tcl version means updating one file.
+a new Tcl version means updating one file. Porting to Tcl 9.1 took six
+new opcodes (`isEmpty`, `swap`, `jumpTableNum`, `errorPrefixEq`,
+`uplevel`, `dictPut`); the operand-width renames (`push4` → `push`) were
+already normalized away.
 
 ### Analysis: abstract interpretation
 
@@ -155,7 +158,8 @@ Several details keep compilation fast:
   it uses. A tool checks it against the installed `<tcl.h>`.
 - **Symbols through the stubs table.** The Tcl API is resolved through Tcl's
   stubs table, not `dlsym`, so it also works with statically linked Tcl
-  builds.
+  builds, and one build of the library works with every Tcl 9.0.x and 9.1.x.
+  Generated code calls only functions with a stub slot in all of them.
 - **Lazy, per-function optimization.** Machine code for a function is
   generated on its first call. Functions above 8000 MIR instructions are
   optimized at `-O1`, because MIR's optimizer grows faster than linearly

@@ -8,7 +8,7 @@
 # few types, constants and ~30 functions.  They are extracted from the
 # installed <tcl.h> preprocessed by the C compiler, so the declarations are
 # the real ones (ABI by construction).  Regenerate when the Tcl version
-# changes; CompileModule refuses a header made for another Tcl version.
+# changes major version; CompileModule refuses a header made for another one.
 
 set here [file dirname [file normalize [info script]]]
 set lib [file join $here .. lib]

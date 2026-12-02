@@ -192,6 +192,23 @@ JT_FN int jt_streq(Tcl_Obj *a, Tcl_Obj *b) {
     return la == lb && memcmp(sa, sb, (size_t)la) == 0;
 }
 
+/* try ... trap: are the first n words of two lists equal?  A missing word
+ * matches an empty one (Tcl 9.1's errorPrefixEq).  1 / 0, or -1 with an
+ * error in interp when a value is not a list. */
+JT_FN int jt_errprefix(Tcl_Interp *interp, Tcl_Obj *a, Tcl_Obj *b, Tcl_WideInt n) {
+    Tcl_Size ac, bc, i;
+    Tcl_Obj **av, **bv;
+    if (Tcl_ListObjGetElements(interp, a, &ac, &av) != TCL_OK
+            || Tcl_ListObjGetElements(interp, b, &bc, &bv) != TCL_OK) return -1;
+    for (i = 0; i < n; i++) {
+        Tcl_Obj *x = i < ac ? av[i] : NULL, *y = i < bc ? bv[i] : NULL;
+        if (x && y) { if (!jt_streq(x, y)) return 0; }
+        else if (x) { if (Tcl_GetCharLength(x) != 0) return 0; }
+        else if (y) { if (Tcl_GetCharLength(y) != 0) return 0; }
+    }
+    return 1;
+}
+
 JT_FN int jt_streq_c(Tcl_Obj *o, Tcl_WideInt c) {
     Tcl_Size n; char buf[8]; Tcl_Size k;
     const char *s = Tcl_GetStringFromObj(o, &n);

@@ -42,6 +42,8 @@ namespace eval ::jitc::tcl::analyze {
         dictLappend "dict lappend on a variable (planned)"
         dictFirst "dict for / dict map (planned)"
         expandStart "argument expansion {*} (planned)"
+        tailcall "tailcall"
+        tailcallList "tailcall"
     }
 }
 
@@ -63,6 +65,7 @@ proc ::jitc::tcl::analyze::Fallback {op a} {
         dictGet      { list [expr {[lindex $a 0] + 1}] ::tcl::dict::get obj }
         dictExists   { list [expr {[lindex $a 0] + 1}] ::tcl::dict::exists int }
         dictGetDef   { list [expr {[lindex $a 0] + 2}] ::tcl::dict::getdef obj }
+        dictPut      { list 3 ::tcl::dict::replace obj }
         lreplace {
             switch -- [lindex $a 1] {
                 1 { list [lindex $a 0] ::lreplace obj }
@@ -866,6 +869,26 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 set stack [lrange $stack 0 end-1]
                 lappend succ [lindex $a 0]; dict set targets [lindex $a 0] 1
             }
+            jumpTableNum {
+                # Tcl 9.1: integer keys (try dispatching on the return code)
+                if {[K $top] ne "obj"} { needInt $P $pc $top "jump table" }
+                set stack [lrange $stack 0 end-1]
+                set aux [lindex [dict get $bc aux] [lindex $a 0]]
+                foreach {key off} [dict get $aux mapping] {
+                    set t [expr {$pc + $off}]
+                    lappend succ $t; dict set targets $t 1
+                }
+            }
+            errorPrefixEq {
+                # Tcl 9.1, try ... trap: compare the first N words of two lists
+                needStr $P $pc $top "try trap"; needStr $P $pc [lindex $stack end-1] "try trap"
+                set stack [lreplace $stack end-1 end [V int]]
+            }
+            isEmpty {
+                # Tcl 9.1: $x eq ""
+                needStr $P $pc $top "string comparison"
+                set stack [lreplace $stack end end [V int]]
+            }
             jumpTable {
                 needStr $P $pc $top "switch value"
                 set stack [lrange $stack 0 end-1]
@@ -1126,10 +1149,18 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 set nl [llength [dict get $fe $spc lists]]
                 set stack [lrange $stack 0 end-[expr {$nl + 2}]]
             }
-            invokeStk {
-                set n [lindex $a 0]
-                set words [lrange $stack end-[expr {$n-1}] end]
-                set stack [lrange $stack 0 end-$n]
+            invokeStk - uplevel {
+                if {$op eq "uplevel"} {
+                    # Tcl 9.1 compiles uplevel to {level script} -> result:
+                    # the uplevel command called out, as Tcl 9.0 invokes it
+                    set n 2
+                    set words [list [V obj text uplevel] {*}[lrange $stack end-1 end]]
+                    set stack [lrange $stack 0 end-2]
+                } else {
+                    set n [lindex $a 0]
+                    set words [lrange $stack end-[expr {$n-1}] end]
+                    set stack [lrange $stack 0 end-$n]
+                }
                 set cmd [lindex $words 0]
                 if {[K $cmd] eq "obj" && [HasA $cmd text] && [A $cmd text] in {upvar ::upvar}} {
                     # upvar ?level? other my ...: Tcl compiles it only with a literal level

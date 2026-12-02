@@ -124,6 +124,15 @@ JT_FN Tcl_WideInt jt_wide_of(double d);
 
 JT_FN int jt_err_overflow(Tcl_Interp *interp);
 JT_FN void jt_errinfo(Tcl_Interp *interp, const char *fq);
+/* boolean from an object.  Tcl 9.1 dropped the stub slot of the old
+ * int-pointer getter, which <tcl.h> turns into a macro over
+ * Tcl_GetBoolFromObj (present in 9.0 too); the flags argument is the size
+ * of the result, as that macro passes it.  Generated code must only call
+ * functions that have a stub slot in every Tcl 9: the string getter without
+ * a length is a macro in 9.1 as well, so the code uses the one with a length
+ * pointer.  (tools/gen_rt_tcl.tcl collects every Tcl name in this file, so
+ * comments here do not name them.) */
+#define JT_GETBOOL(interp, o, p) Tcl_GetBoolFromObj((interp), (o), (int)sizeof(int), (char *)(p))
 JT_FN Tcl_Obj *jt_strmap(Tcl_Obj *from, Tcl_Obj *to, Tcl_Obj *s);
 JT_FN int jt_call_ns(Tcl_Interp *interp, Tcl_Obj *lambda, Tcl_Size nin, Tcl_Obj *in[], Tcl_Size nln,
                      Tcl_Obj *const ln[], Tcl_Size objc, Tcl_Obj *const objv[], Tcl_Obj **res, Tcl_Obj **out);
@@ -165,6 +174,7 @@ JT_FN Tcl_Obj *jt_empty(void);
 JT_FN Tcl_Obj *jt_box_char(Tcl_WideInt c);
 
 JT_FN int jt_streq(Tcl_Obj *a, Tcl_Obj *b);
+JT_FN int jt_errprefix(Tcl_Interp *interp, Tcl_Obj *a, Tcl_Obj *b, Tcl_WideInt n);
 
 JT_FN int jt_streq_c(Tcl_Obj *o, Tcl_WideInt c);
 

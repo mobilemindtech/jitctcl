@@ -72,7 +72,8 @@ if {[info exists ::env(JT_LINT)] && $::env(JT_LINT)} {
         } {
             set f [file join $::jt_lint_dir m[incr ::jt_lint_n].c]
             set fh [open $f w]; puts $fh "$prefix$csrc"; close $fh
-            if {[catch {exec gcc {*}$flags -I$lib $f 2>@1} out] || [string match *warning* $out]} {
+            set inc [tcl::pkgconfig get includedir,runtime]
+            if {[catch {exec gcc {*}$flags -I$lib -I$inc $f 2>@1} out] || [string match *warning* $out]} {
                 puts stderr "JT_LINT ($kind): module $m ($f):\n$out"
             }
         }
