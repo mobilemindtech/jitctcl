@@ -344,4 +344,14 @@ test lmap-1.1 {lmap: one and several lists, continue, nested} {
     string trim [join $r ""]
 } {}
 
+test frame-1.1 {a command called out runs from a frame of the proc's namespace, not the caller's} -body {
+    namespace eval ::fr {
+        proc helper {} { uplevel 1 {set leaked 1}; namespace current }
+        proc ::helper {} { return global }
+        jit::proc f {} { list [helper] [info exists leaked] }
+    }
+    proc ::frcaller {} { list [::fr::f] [info exists leaked] }
+    ::frcaller
+} -result {{::fr 0} 0}
+
 cleanupTests

@@ -232,4 +232,11 @@ test regexp-1.1 {regexp with a literal pattern (Tcl's regexp opcode)} {
     difftest re {s} - { list [regexp {a+b} $s] [regexp -nocase {A+B} $s] [regexp {^[0-9]+$} $s] [regexp {(} $s] } {{xaab} {AB} {123} {z}}
 } {}
 
+test lit-1.1 {literals with NUL characters (held as C0 80 inside Tcl)} {
+    difftest nul {s} - {
+        set t [string map [list , \0 \1 , \0 {}] $s]
+        list [::split $t \0] [string length "a\0b"] [string first \0 $t] [string equal \0 [format %c 0]]
+    } [list [list "a,b\0c"] {x,,y} {{}}]
+} {}
+
 cleanupTests

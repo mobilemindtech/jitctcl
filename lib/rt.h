@@ -33,65 +33,72 @@
 #define JT_FITS32(x) ((Tcl_WideUInt)((x) + 0x80000000LL) < 0x100000000ULL)
 #define JT_ISNAN(x) ((x) != (x))
 
+/* The macros below use temporaries declared once per function (JT_TEMPS),
+ * not per use: thousands of block-local variables made MIR's SSA
+ * construction superlinear on big functions (tcllib's MD5Hash).  The macros
+ * do not nest, so sharing them is safe. */
+#define JT_TEMPS Tcl_WideInt _jt_a = 0, _jt_b = 0, _jt_r = 0, _jt_q = 0; double _jt_dr = 0.0; \
+    Tcl_Obj *_jt_n = NULL; (void)_jt_a; (void)_jt_b; (void)_jt_r; (void)_jt_q; (void)_jt_dr; (void)_jt_n
+
 /* ---- checked integer arithmetic: dst = a op b, or goto L on overflow ---- */
 
 #define JT_ADD(dst, a, b, L) do { \
-    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
-    Tcl_WideInt _jt_r = (Tcl_WideInt)((Tcl_WideUInt)_jt_a + (Tcl_WideUInt)_jt_b); \
+    _jt_a = (a); _jt_b = (b); \
+    _jt_r = (Tcl_WideInt)((Tcl_WideUInt)_jt_a + (Tcl_WideUInt)_jt_b); \
     if (((_jt_a ^ _jt_r) & (_jt_b ^ _jt_r)) < 0) goto L; \
     (dst) = _jt_r; } while (0)
 
 #define JT_SUB(dst, a, b, L) do { \
-    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
-    Tcl_WideInt _jt_r = (Tcl_WideInt)((Tcl_WideUInt)_jt_a - (Tcl_WideUInt)_jt_b); \
+    _jt_a = (a); _jt_b = (b); \
+    _jt_r = (Tcl_WideInt)((Tcl_WideUInt)_jt_a - (Tcl_WideUInt)_jt_b); \
     if (((_jt_a ^ _jt_b) & (_jt_a ^ _jt_r)) < 0) goto L; \
     (dst) = _jt_r; } while (0)
 
 /* fast path when both operands fit in 32 bits (product can't overflow);
  * otherwise verify by division, ordered so -1 * MIN never reaches the idiv */
 #define JT_MUL(dst, a, b, L) do { \
-    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
+    _jt_a = (a); _jt_b = (b); \
     if (JT_FITS32(_jt_a) && JT_FITS32(_jt_b)) { (dst) = _jt_a * _jt_b; } else { \
-        Tcl_WideInt _jt_r = (Tcl_WideInt)((Tcl_WideUInt)_jt_a * (Tcl_WideUInt)_jt_b); \
+        _jt_r = (Tcl_WideInt)((Tcl_WideUInt)_jt_a * (Tcl_WideUInt)_jt_b); \
         if (_jt_a != 0 && ((_jt_a == -1 && _jt_b == JT_WMIN) || (_jt_b == -1 && _jt_a == JT_WMIN) || _jt_r / _jt_a != _jt_b)) goto L; \
         (dst) = _jt_r; } } while (0)
 
 /* Tcl integer division floors toward -infinity */
 #define JT_IDIV(dst, a, b, Lzero, Lovf) do { \
-    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
+    _jt_a = (a); _jt_b = (b); \
     if (_jt_b == 0) goto Lzero; \
     if (_jt_b == -1) { if (_jt_a == JT_WMIN) goto Lovf; (dst) = -_jt_a; } else { \
-        Tcl_WideInt _jt_q = _jt_a / _jt_b; \
+        _jt_q = _jt_a / _jt_b; \
         if ((_jt_a % _jt_b != 0) && ((_jt_a < 0) != (_jt_b < 0))) _jt_q--; \
         (dst) = _jt_q; } } while (0)
 
 /* Tcl modulo takes the sign of the divisor */
 #define JT_IMOD(dst, a, b, Lzero) do { \
-    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
+    _jt_a = (a); _jt_b = (b); \
     if (_jt_b == 0) goto Lzero; \
     if (_jt_b == -1) { (dst) = 0; } else { \
-        Tcl_WideInt _jt_r = _jt_a % _jt_b; \
+        _jt_r = _jt_a % _jt_b; \
         if (_jt_r != 0 && ((_jt_r < 0) != (_jt_b < 0))) _jt_r += _jt_b; \
         (dst) = _jt_r; } } while (0)
 
 #define JT_NEG(dst, a, L) do { \
-    Tcl_WideInt _jt_a = (a); if (_jt_a == JT_WMIN) goto L; (dst) = -_jt_a; } while (0)
+    _jt_a = (a); if (_jt_a == JT_WMIN) goto L; (dst) = -_jt_a; } while (0)
 
 #define JT_LSHIFT(dst, a, b, Lneg, Lovf) do { \
-    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
+    _jt_a = (a); _jt_b = (b); \
     if (_jt_b < 0) goto Lneg; \
     if (_jt_b >= 64) { if (_jt_a != 0) goto Lovf; (dst) = 0; } else { \
-        Tcl_WideInt _jt_r = (Tcl_WideInt)((Tcl_WideUInt)_jt_a << _jt_b); \
+        _jt_r = (Tcl_WideInt)((Tcl_WideUInt)_jt_a << _jt_b); \
         if ((_jt_r >> _jt_b) != _jt_a) goto Lovf; \
         (dst) = _jt_r; } } while (0)
 
 #define JT_RSHIFT(dst, a, b, Lneg) do { \
-    Tcl_WideInt _jt_a = (a), _jt_b = (b); \
+    _jt_a = (a); _jt_b = (b); \
     if (_jt_b < 0) goto Lneg; \
     (dst) = (_jt_b >= 64) ? (_jt_a < 0 ? -1 : 0) : (_jt_a >> _jt_b); } while (0)
 
 /* double result check: Tcl allows +-Inf but turns NaN into a domain error */
-#define JT_DCHK(dst, expr, L) do { double _jt_r = (expr); if (JT_ISNAN(_jt_r)) goto L; (dst) = _jt_r; } while (0)
+#define JT_DCHK(dst, expr, L) do { _jt_dr = (expr); if (JT_ISNAN(_jt_dr)) goto L; (dst) = _jt_dr; } while (0)
 
 /* integer power; status 0 ok, 1 overflow, 2 zero to negative power */
 JT_FN Tcl_WideInt jt_ipow(Tcl_WideInt a, Tcl_WideInt b, int *st);
@@ -116,6 +123,12 @@ JT_FN Tcl_WideInt jt_wide_of(double d);
 /* ---- errors (cold paths, not inlined) ---- */
 
 JT_FN int jt_err_overflow(Tcl_Interp *interp);
+JT_FN void jt_errinfo(Tcl_Interp *interp, const char *fq);
+JT_FN Tcl_Obj *jt_strmap(Tcl_Obj *from, Tcl_Obj *to, Tcl_Obj *s);
+JT_FN int jt_call_ns(Tcl_Interp *interp, Tcl_Obj *lambda, Tcl_Size nin, Tcl_Obj *in[], Tcl_Size nln,
+                     Tcl_Obj *const ln[], Tcl_Size objc, Tcl_Obj *const objv[], Tcl_Obj **res, Tcl_Obj **out);
+JT_FN int jt_lset_i(Tcl_Interp *interp, Tcl_Obj **vp, Tcl_WideInt i, Tcl_Obj *val);
+JT_FN int jt_lset_o(Tcl_Interp *interp, Tcl_Obj **vp, Tcl_Obj *idx, Tcl_Obj *val);
 JT_FN int jt_err_divzero(Tcl_Interp *interp);
 JT_FN int jt_err_domain(Tcl_Interp *interp);
 JT_FN int jt_err_negshift(Tcl_Interp *interp);
@@ -138,9 +151,11 @@ static int jt_depth;      /* per module: the recursion limit of direct calls */
 
 #define JT_DROP(x) do { if (x) { Tcl_DecrRefCount(x); (x) = NULL; } } while (0)
 /* dst = src, taking a new reference (safe when dst == src) */
-#define JT_OSET(dst, src) do { Tcl_Obj *_jt_n = (src); Tcl_IncrRefCount(_jt_n); \
+#define JT_OSET(dst, src) do { _jt_n = (src); Tcl_IncrRefCount(_jt_n); \
     if (dst) { Tcl_DecrRefCount(dst); } (dst) = _jt_n; } while (0)
 #define JT_UREFRESH(v, u, n) do { if (v) (u) = Tcl_GetUnicodeFromObj((v), &(n)); } while (0)
+/* the Unicode cache of a local, refreshed if marked stale */
+#define JT_UFRESH(v, u, n, d) do { if (d) { if (v) (u) = Tcl_GetUnicodeFromObj((v), &(n)); (d) = 0; } } while (0)
 
 
 JT_FN Tcl_Obj *jt_empty(void);

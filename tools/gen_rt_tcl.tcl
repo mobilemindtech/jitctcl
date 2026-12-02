@@ -121,6 +121,8 @@ foreach fn [lsort [dict keys $protos]] {
 foreach fn {trunc round fabs pow sqrt exp log log10 sin cos tan asin acos atan sinh cosh tanh floor ceil atan2 fmod hypot} {
     append syms "JT_SYM($fn)\n"
 }
+# called by the code c2mir generates (array initialization, struct copies)
+foreach fn {memset memcpy memmove} { append syms "JT_SYM($fn)\n" }
 set n 0
 foreach {- fn} [regexp -all -inline -line {^JT_FN [^(]*?\m(jt_\w+)\s*\(} [slurp [file join $lib rt.h]]] {
     append syms "JT_SYM($fn)\n"; incr n

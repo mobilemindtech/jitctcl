@@ -4,7 +4,7 @@
  * (c2mir) and the code generator of MIR (https://github.com/vnmakarov/mir,
  * MIT), and binds the entry points as Tcl commands.
  *
- *   jtmir::compile code ?-O level? ?-lazy bool? ?-peephole bool?  -> handle
+ *   jtmir::compile code ?-O level? ?-lazy bool? ?-peephole bool? ?-big insns?  -> handle
  *   jtmir::bind cmdName handle symbol
  *   jtmir::release handle
  *   jtmir::dump code                 MIR of code (after the jump peephole)
@@ -69,6 +69,8 @@ typedef struct {
     FILE *mf;                   /* c2mir diagnostics of the current compile */
     char *msgs;
     size_t msgLen;
+    int levelsReady;
+    Tcl_HashTable levels;       /* MIR_context_t -> Level*, units of this thread */
 } ThreadState;
 static Tcl_ThreadDataKey stateKey;
 static ThreadState *State(void) {
@@ -92,6 +94,52 @@ static void *Resolve(const char *name) {
     return NULL;
 }
 
+/* ---------------------------------------------------------------- per-function level
+ * The optimizing passes of the MIR generator grow faster than linearly with
+ * the size of a function: a 30000-instruction function (tcllib's MD5Hash,
+ * fully unrolled) takes 7 s at -O2 and 1.5 s at -O1.  A function above `big`
+ * instructions is generated at -O1 at most.  The level is chosen when the
+ * function is generated (on its first call, when lazy). */
+typedef struct { int level, big; } Level;
+
+static Tcl_HashTable *Levels(void) {
+    ThreadState *ts = State();
+    if (!ts->levelsReady) { Tcl_InitHashTable(&ts->levels, TCL_ONE_WORD_KEYS); ts->levelsReady = 1; }
+    return &ts->levels;
+}
+
+static void ForgetLevel(MIR_context_t ctx) {
+    Tcl_HashEntry *e = Tcl_FindHashEntry(Levels(), (char *)ctx);
+    if (e) { Tcl_Free(Tcl_GetHashValue(e)); Tcl_DeleteHashEntry(e); }
+}
+
+static void *GenSized(MIR_context_t ctx, MIR_item_t item) {
+    Tcl_HashEntry *e = Tcl_FindHashEntry(Levels(), (char *)ctx);
+    int level = 2;
+    if (e) {
+        Level *l = Tcl_GetHashValue(e);
+        long n = 0;
+        MIR_insn_t i;
+        level = l->level;
+        if (level > 1 && l->big > 0) {
+            for (i = DLIST_HEAD(MIR_insn_t, item->u.func->insns); i != NULL && n <= l->big; i = DLIST_NEXT(MIR_insn_t, i)) n++;
+            if (n > l->big) level = 1;
+        }
+    }
+    MIR_gen_set_optimize_level(ctx, (unsigned)level);
+    MIR_gen(ctx, item);
+    return item->u.func->machine_code;
+}
+
+static void LazySized(MIR_context_t ctx, MIR_item_t item) {
+    if (item == NULL) return;
+    _MIR_redirect_thunk(ctx, item->addr, _MIR_get_wrapper(ctx, item, GenSized));
+}
+
+static void EagerSized(MIR_context_t ctx, MIR_item_t item) {
+    if (item == NULL) MIR_set_gen_interface(ctx, NULL); else GenSized(ctx, item);
+}
+
 /* ---------------------------------------------------------------- units */
 
 typedef struct Unit {
@@ -107,6 +155,7 @@ typedef struct {
 
 static void UnitUnref(Unit *u) {
     if (--u->refs > 0) return;
+    ForgetLevel(u->ctx);
     MIR_gen_finish(u->ctx);
     MIR_finish(u->ctx);
     Tcl_Free(u);
@@ -248,7 +297,7 @@ static Tcl_Obj *Diagnostics(const char *msgs, const char *code) {
 
 /* compile code into a MIR context with its modules generated and linked;
  * NULL with an error in interp */
-static MIR_context_t Compile(Tcl_Interp *interp, const char *code, int level, int lazy, int peephole, long *peepholes) {
+static MIR_context_t Compile(Tcl_Interp *interp, const char *code, int level, int lazy, int peephole, int big, long *peepholes) {
     ThreadState *ts = State();
     jmp_buf saved;
     MIR_context_t ctx;
@@ -275,7 +324,7 @@ static MIR_context_t Compile(Tcl_Interp *interp, const char *code, int level, in
         Tcl_SetErrorCode(interp, "JTMIR", phase ? "LINK" : "COMPILE", (char *)NULL);
         if (ts->missing) { Tcl_DecrRefCount(ts->missing); ts->missing = NULL; }
         free(ts->msgs); ts->msgs = NULL;
-        if (phase) MIR_gen_finish(ctx);
+        if (phase) { ForgetLevel(ctx); MIR_gen_finish(ctx); }
         MIR_finish(ctx);
         memcpy(ts->jmp, saved, sizeof saved);
         return NULL;
@@ -307,10 +356,16 @@ static MIR_context_t Compile(Tcl_Interp *interp, const char *code, int level, in
         MIR_load_module(ctx, m);
     MIR_gen_init(ctx);
     MIR_gen_set_optimize_level(ctx, (unsigned)level);
+    {
+        Level *l = Tcl_Alloc(sizeof *l);
+        int isNew;
+        l->level = level; l->big = big;
+        Tcl_SetHashValue(Tcl_CreateHashEntry(Levels(), (char *)ctx, &isNew), l);
+    }
     phase = 1;
     ts->missing = Tcl_NewListObj(0, NULL);
     Tcl_IncrRefCount(ts->missing);
-    MIR_link(ctx, lazy ? MIR_set_lazy_gen_interface : MIR_set_gen_interface, Resolve);
+    MIR_link(ctx, lazy ? LazySized : EagerSized, Resolve);
     Tcl_DecrRefCount(ts->missing);
     ts->missing = NULL;
     memcpy(ts->jmp, saved, sizeof saved);
@@ -319,27 +374,27 @@ static MIR_context_t Compile(Tcl_Interp *interp, const char *code, int level, in
 
 static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     InterpData *d = cd;
-    int level = 2, lazy = 1, peephole = 1, i, isNew;
+    int level = 2, lazy = 1, peephole = 1, big = 8000, i, isNew;
     MIR_context_t ctx;
     Unit *u;
     char handle[32];
     if (objc < 2 || objc % 2) {
-        Tcl_WrongNumArgs(interp, 1, objv, "code ?-O level? ?-lazy bool? ?-peephole bool?");
+        Tcl_WrongNumArgs(interp, 1, objv, "code ?-O level? ?-lazy bool? ?-peephole bool? ?-big insns?");
         return TCL_ERROR;
     }
     for (i = 2; i < objc; i += 2) {
         const char *o = Tcl_GetString(objv[i]);
         int *dst = strcmp(o, "-O") == 0 ? &level : strcmp(o, "-lazy") == 0 ? &lazy
-                 : strcmp(o, "-peephole") == 0 ? &peephole : NULL;
+                 : strcmp(o, "-peephole") == 0 ? &peephole : strcmp(o, "-big") == 0 ? &big : NULL;
         if (!dst) {
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad option \"%s\": must be -O, -lazy or -peephole", o));
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad option \"%s\": must be -O, -lazy, -peephole or -big", o));
             return TCL_ERROR;
         }
-        if ((dst == &level ? Tcl_GetIntFromObj(interp, objv[i+1], dst)
+        if ((dst == &level || dst == &big ? Tcl_GetIntFromObj(interp, objv[i+1], dst)
                            : Tcl_GetBooleanFromObj(interp, objv[i+1], dst)) != TCL_OK) return TCL_ERROR;
     }
     if (level < 0 || level > 3) { Tcl_SetObjResult(interp, Tcl_NewStringObj("-O must be 0..3", -1)); return TCL_ERROR; }
-    ctx = Compile(interp, Tcl_GetString(objv[1]), level, lazy, peephole, &d->peepholes);
+    ctx = Compile(interp, Tcl_GetString(objv[1]), level, lazy, peephole, big, &d->peepholes);
     if (!ctx) return TCL_ERROR;
     u = Tcl_Alloc(sizeof *u);
     u->ctx = ctx;

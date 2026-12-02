@@ -51,7 +51,6 @@ namespace eval ::jitc::tcl::analyze {
 proc ::jitc::tcl::analyze::Fallback {op a} {
     set rt ::jitc::tcl::rt
     switch -- $op {
-        strmap       { list 3 ${rt}::strmap obj }
         strtrim      { list 2 ::tcl::string::trim obj }
         strtrimLeft  { list 2 ::tcl::string::trimleft obj }
         strtrimRight { list 2 ::tcl::string::trimright obj }
@@ -252,7 +251,8 @@ proc ::jitc::tcl::analyze::NsVarName {ns name} {
 }
 # does a proc body use upvar into its caller's frame (level 1, or no level)?
 proc ::jitc::tcl::analyze::FrameRel {body} {
-    regexp {(?:^|[\s;\[\{])(?:upvar|uplevel)\s+(?!#)} $body
+    # upvar #N and upvar 0 (a qualified name: the same as #0) do not
+    regexp {(?:^|[\s;\[\{])(?:upvar\s+(?!#|0\s)|uplevel\s+(?!#))} $body
 }
 # link local v at pc: {mode data} (see codegen::LinkC)
 proc ::jitc::tcl::analyze::Link {P pc localTVar changedVar assignedVar callsVar v how} {
@@ -456,7 +456,9 @@ proc ::jitc::tcl::analyze::FrameCheck {P pc name argv} {
     set rest $lit
     while {[llength $rest] && [string match -* [lindex $rest 0 0]] && [lindex $rest 0] ne "?"} {
         if {[lindex $rest 0 0] eq "--"} { set rest [lrange $rest 1 end]; break }
-        set rest [lrange $rest 1 end]
+        # regexp/regsub -start takes a value
+        set skip [expr {$cmd in {regexp regsub} && [lindex $rest 0 0] eq "-start" ? 2 : 1}]
+        set rest [lrange $rest $skip end]
     }
     set opts [lrange $lit 0 end-[llength $rest]]
     set bad ""
@@ -608,7 +610,21 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
         set work [lassign $work pc]
         lassign [dict get $states $pc] stack assigned
         lassign [dict get $byPc $pc] op a
-        if {$op ni $ops && [set fb [Fallback $op $a]] ne ""} {
+        # lset of a local list stored back at once (`lset s $i $v`): the list
+        # is changed in place when the variable holds the only reference
+        set lst [lindex $stack end]
+        set nx [dict getdef $next $pc ""]
+        if {$op eq "lsetList" && [HasA $lst src] && $nx ne ""
+                && [dict get $byPc $nx] eq [list storeScalar [list [A $lst src]]]
+                && [dict exists $assigned [A $lst src]] && [dict get $localT [A $lst src]] eq "obj"} {
+            set v [A $lst src]
+            needStr $P $pc [lindex $stack end-1] "value of lset"
+            if {[K [lindex $stack end-2]] ne "int"} { needStr $P $pc [lindex $stack end-2] "index of lset" }
+            dict set calls $pc [list lsetvar $v]
+            set stack [unalias [lrange $stack 0 end-3] $v]
+            lappend stack [V obj src $v]
+            set op lsetvar
+        } elseif {$op ni $ops && [set fb [Fallback $op $a]] ne ""} {
             lassign $fb npop fcmd frt
             Strict $P $pc "\"$op\" (no C translation yet, runs $fcmd)"
             if {$npop > 0} {
@@ -719,7 +735,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
         set top [lindex $stack end]
         set extra {}        ;# {pc assigned} for a successor with extra assignments
         switch -- $op {
-            linked { }
+            linked - lsetvar { }
             push {
                 lappend stack [classify [lindex $lits [lindex $a 0]]]
             }
@@ -766,7 +782,6 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 dict set assigned $v 1
                 set stack [unalias [lrange $stack 0 end-1] $v]
                 lappend stack [V obj src $v]
-                if {$op eq "appendScalar"} { dict set ucache $v 1 }
             }
             beginCatch {
                 # errors in the range go to the catch target with this stack;
@@ -895,9 +910,17 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 needStr $P $pc $top $op; needStr $P $pc [lindex $stack end-1] $op
                 set stack [lreplace $stack end-1 end [V int]]
             }
+            strmap {
+                # string map {from to} s, one pair (Tcl's INST_STR_MAP)
+                foreach w [lrange $stack end-2 end] { needStr $P $pc $w "string map" }
+                set stack [lreplace $stack end-2 end [V obj]]
+            }
             strlen {
+                # the length alone does not put a variable in the Unicode
+                # cache (Tcl_GetCharLength is cheap, and keeping the cache
+                # would convert a byte array back to Unicode after each call:
+                # binary scan $data in a loop)
                 needStr $P $pc $top "string length"
-                MarkU ucache $top
                 set stack [lreplace $stack end end [V int]]
             }
             strindex {
@@ -1090,7 +1113,6 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 foreach v $vars {
                     SetVar $P $pc localT changed $v obj
                     set stack [unalias $stack $v]
-                    dict set ucache $v 1
                 }
                 set body [dict get $d bodyPc]
                 dict set targets $body 1
@@ -1163,8 +1185,14 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                             # read back after it (they may be set or unset by it)
                             set margs [lrange $words 1 end]
                             if {[lindex $res 1] in {jit::tcl ::jit::tcl}} { set margs [EscapeHatchNames $P $pc $margs] }
-                            if {[lindex $res 1] in {eval ::eval subst ::subst}} { set margs [ScriptNames $P $margs] }
-                            set all [expr {[lindex $res 2] eq "all" || ([lindex $res 1] in {eval ::eval subst ::subst} && [llength $margs] == [llength [dict get $P bc vars]])}]
+                            set script [expr {[lindex $res 1] in {eval ::eval subst ::subst}}]
+                            if {[lindex $res 1] in {subst ::subst}} {
+                                # subst -nocommands -novariables: backslashes only, no variables
+                                set ow [lmap w [lrange $margs 0 end-1] {expr {[HasA $w text] ? [A $w text] : "?"}}]
+                                if {"-nocommands" in $ow && "-novariables" in $ow} { set margs {}; set script 0 }
+                            }
+                            if {$script} { set margs [ScriptNames $P $margs] }
+                            set all [expr {[lindex $res 2] eq "all" || ($script && [llength $margs] == [llength [dict get $P bc vars]])}]
                             if {[lindex $res 2] eq "all"} { set margs [AllLocals $P] }
                             ApplyMirrors $P $pc $margs $all
                         }

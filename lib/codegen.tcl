@@ -66,8 +66,13 @@ proc ::jitc::tcl::codegen::clit {t v} {
 }
 
 # C string literal for arbitrary text (UTF-8, octal escapes)
+# the bytes of a string as Tcl holds it: UTF-8, with U+0000 as C0 80 (a NUL
+# byte inside a Tcl string corrupts it)
+proc ::jitc::tcl::codegen::TclUtf {s} {
+    string map [list \x00 \xC0\x80] [encoding convertto utf-8 $s]
+}
 proc ::jitc::tcl::codegen::cstr {s} {
-    set b [encoding convertto utf-8 $s]
+    set b [TclUtf $s]
     set r "\""
     foreach ch [split $b ""] {
         scan $ch %c c
@@ -216,7 +221,7 @@ proc ::jitc::tcl::codegen::Uni {k v} {
     variable ucache
     if {[K $v] eq "obj" && [HasA $v src] && [dict exists $ucache [A $v src]]} {
         set s [A $v src]
-        return [list "" "v${s}u" "v${s}n" ""]
+        return [list "JT_UFRESH(v$s, v${s}u, v${s}n, v${s}d); " "v${s}u" "v${s}n" ""]
     }
     if {[K $v] eq "char"} {
         set c [E $k $v]
@@ -314,12 +319,12 @@ proc ::jitc::tcl::codegen::RefreshFor {} {
     set ptrs {}
     foreach h $hz {
         lassign $h kind x
-        if {$kind eq "var"} { append c "  JT_UREFRESH(v$x, v${x}u, v${x}n);\n" } else { lappend ptrs $x }
+        if {$kind eq "var"} { append c "  v${x}d = 1;\n" } else { lappend ptrs $x }
     }
     if {[llength $ptrs]} {
         foreach v [dict keys $ucache] {
             set cond [::join [lmap p $ptrs {set _ "v$v == $p"}] " || "]
-            append c "  if (v$v && ($cond)) JT_UREFRESH(v$v, v${v}u, v${v}n);\n"
+            append c "  if (v$v && ($cond)) v${v}d = 1;\n"
         }
     }
     set hz {}
@@ -328,13 +333,15 @@ proc ::jitc::tcl::codegen::RefreshFor {} {
 # After anything that may run Tcl code (calls out, calls, linked variables:
 # traces), any object Tcl can see may have changed representation -- and the
 # objects of cached locals can be visible (parameters, values stored into or
-# loaded from Tcl variables).  Refresh every cache; cheap when the unicode
-# representation is still there.
+# loaded from Tcl variables).  Every cache is marked stale (vNd): it is
+# refreshed when next used (JT_UFRESH), not here -- Tcl_GetUnicodeFromObj
+# costs about a microsecond even when the representation is there, and a
+# byte array (binary scan $data) would be converted back to Unicode.
 proc ::jitc::tcl::codegen::RefreshAll {} {
     variable ucache; variable hz
     set hz {}
     set c ""
-    foreach v [dict keys $ucache] { append c "  JT_UREFRESH(v$v, v${v}u, v${v}n);\n" }
+    foreach v [dict keys $ucache] { append c "  v${v}d = 1;\n" }
     return $c
 }
 # operand pointer expression of a stack value ("" if it is not an object)
@@ -344,7 +351,7 @@ proc ::jitc::tcl::codegen::OE {k v} {
 }
 proc ::jitc::tcl::codegen::RefreshVar {v} {
     variable ucache
-    if {[dict exists $ucache $v]} { return "  JT_UREFRESH(v$v, v${v}u, v${v}n);\n" }
+    if {[dict exists $ucache $v]} { return "  v${v}d = 1;\n" }
     return ""
 }
 
@@ -414,8 +421,11 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     set nextOf {}
     foreach p $pcs q [lrange $pcs 1 end] { if {$q ne ""} { dict set nextOf $p $q } }
 
+    variable wrapPcs [Modular $bc $states $outs $targets $localT $calls [dict get $info mirrors]]
+    variable curWrap 0
     foreach {pc op a} [dict get $bc ins] {
         if {![dict exists $states $pc]} continue      ;# unreachable
+        set curWrap [dict exists $wrapPcs $pc]
         set konst $lastConst; set lastConst {}
         if {[dict exists $targets $pc]} { set konst {} }
         set stack [lindex [dict get $states $pc] 0]
@@ -432,6 +442,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         # values that alias a variable about to change are materialized first
         set keep [expr {$n - [Pops $op $a $stack $fe $stepOf $pc $calls]}]
         if {$op ne "invokeStk" && [dict exists $calls $pc] && [lindex [dict get $calls $pc] 0] eq "builtin"} { set op fallback }
+        if {[lindex [dict getdef $calls $pc {}] 0] eq "lsetvar"} { set op lsetvar }
         set lv [::jitc::tcl::analyze::LinkVarOf $op $a]
         if {$op in {variable upvar nsupvar} || ($lv ne "" && [dict get $localT $lv] in {link larray})
                 || [::jitc::tcl::analyze::IsStkAccess $op]} {
@@ -605,6 +616,23 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 append c "    Tcl_DecrRefCount(_a);$post[Drops [list $k1 $top]] }\n"
                 append c [RefreshVar $v]
                 if {$op eq "lappendList"} { append c [RefreshFor] }
+            }
+            lsetvar {
+                # lset s i v; storeScalar s: in place (the list operand is s itself)
+                set v [lindex [dict get $calls $pc] 1]
+                set ki [expr {$n - 3}]; set iv [lindex $stack $ki]
+                append c [Hz $pc [list [OE $ki $iv] [OE $k2 $sec]]]
+                lassign [Obj $k2 $sec] pre o post
+                append c "  \{ ${pre}Tcl_Obj *_a = $o; int _rc; Tcl_IncrRefCount(_a);\n"
+                if {[K $iv] eq "int"} {
+                    append c "    _rc = jt_lset_i(interp, &v$v, [E $ki $iv], _a);\n"
+                } else {
+                    lassign [Obj $ki $iv] pre2 io post2
+                    append c "    \{ ${pre2}_rc = jt_lset_o(interp, &v$v, $io, _a);$post2 \}\n"
+                }
+                append c "    Tcl_DecrRefCount(_a);$post[Drops [list $ki $iv $k2 $sec]]\n    if (_rc != TCL_OK) goto [label E_out]; \}\n"
+                append c [RefreshVar $v]
+                append c [RefreshFor]
             }
             pop { append c "  [string trim [Drops [list $k1 $top]]]\n" }
             dup - over {
@@ -799,12 +827,22 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 }
             }
             streq - strneq - strcmp { append c [StrCompare $op $k2 $sec $k1 $top] }
+            strmap {
+                set k3 [expr {$n - 3}]; set third [lindex $stack $k3]
+                append c [Hz $pc [list [OE $k3 $third] [OE $k2 $sec] [OE $k1 $top]]]
+                lassign [Obj $k3 $third] p1 o1 q1
+                lassign [Obj $k2 $sec] p2 o2 q2
+                lassign [Obj $k1 $top] p3 o3 q3
+                append c "  \{ $p1$p2${p3}Tcl_Obj *_r = jt_strmap($o1, $o2, $o3); Tcl_IncrRefCount(_r);$q1$q2$q3[Drops [list $k3 $third $k2 $sec $k1 $top]] [slot $k3 obj] = _r; \}\n"
+                append c [RefreshFor]
+            }
             strlen {
                 set d [slot $k1 int]
                 if {[K $top] eq "char"} {
                     append c "  $d = [E $k1 $top] < 0 ? 0 : 1;\n"
                 } elseif {[K $top] eq "obj" && [HasA $top src] && [dict exists $ucache [A $top src]]} {
-                    append c "  $d = v[A $top src]n;\n"
+                    set sv [A $top src]
+                    append c "  JT_UFRESH(v$sv, v${sv}u, v${sv}n, v${sv}d); $d = v${sv}n;\n"
                 } else {
                     lassign [Obj $k1 $top] pre o post
                     append c "  { ${pre}Tcl_WideInt _r = Tcl_GetCharLength($o);$post[Drops [list $k1 $top]] $d = _r; }\n"
@@ -1116,7 +1154,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
 
     # ---- assemble
     set np [llength [dict get $P sig params]]
-    set cc "[typedProto $i $P $ret] {\n"
+    set cc "[typedProto $i $P $ret] {\n  JT_TEMPS;\n"
     set objvars {}
     if {"self" in [dict values $calls]} {
         append cc "  Tcl_Obj *_jtself = NULL;\n"; lappend objvars _jtself
@@ -1134,7 +1172,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         if {$t eq "num"} { append cc "  int v${v}t = 0; Tcl_WideInt v${v}i = 0; double v${v}d = 0.0;\n"; continue }
         if {$t eq "obj"} {
             append cc "  Tcl_Obj *v$v = NULL;\n"; lappend objvars v$v
-            if {[dict exists $ucache $v]} { append cc "  const Tcl_UniChar *v${v}u = NULL; Tcl_Size v${v}n = 0;\n" }
+            if {[dict exists $ucache $v]} { append cc "  const Tcl_UniChar *v${v}u = NULL; Tcl_Size v${v}n = 0; int v${v}d = 1;\n" }
         } else {
             append cc "  [ctype $t] v$v;\n"
         }
@@ -1200,8 +1238,27 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         append cc " goto L[dict get [lindex $ex $ci] catch];\n"
     }
     if {[dict exists $labels Q_ok]} { append cc "Q_ok: $cleanup return TCL_OK;\n" }
-    if {[dict exists $labels E_out]} { append cc "E_out: $cleanup return TCL_ERROR;\n" }
+    if {[dict exists $labels E_out]} { append cc "E_out: jt_errinfo(interp, [cstr [dict get $P fq]]); $cleanup return TCL_ERROR;\n" }
     append cc "}\n\n"
+    # Every Tcl_Obj* of the function lives in one array in memory, not in
+    # variables: the error exits (E_out, reached from hundreds of checks)
+    # release them all, and as SSA variables they made MIR build a phi with
+    # hundreds of operands for each one (tcllib's MD5Hash: minutes of
+    # codegen).  They are pointers passed to Tcl calls; a load is cheap.
+    set onames [concat $objvars [lmap v $larrays {set _ v$v}]]
+    if {[llength $onames]} {
+        set defs "  Tcl_Obj *_jo\[[llength $onames]\] = \{0\};\n"
+        set undefs ""
+        set j 0
+        foreach o $onames {
+            set cc [string map [list "  Tcl_Obj *$o = NULL;\n" ""] $cc]
+            append defs "#define $o (_jo\[$j\])\n"
+            append undefs "#undef $o\n"
+            incr j
+        }
+        set cc [string map [list "  JT_TEMPS;\n" "  JT_TEMPS;\n$defs"] $cc]
+        append cc $undefs
+    }
     return $cc
 }
 
@@ -1213,6 +1270,7 @@ proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
     if {$op ne "invokeStk" && [dict exists $calls $pc] && [lindex [dict get $calls $pc] 0] eq "builtin"} {
         return [lindex [dict get $calls $pc] 3]
     }
+    if {[lindex [dict getdef $calls $pc {}] 0] eq "lsetvar"} { return 3 }
     switch -- $op {
         tryCvtToBoolean - existScalar - unsetScalar - arrayExistsImm - arrayMakeImm
             - currentNamespace - beginCatch - endCatch - pushResult - pushReturnCode - infoLevelNumber
@@ -1238,7 +1296,7 @@ proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
             - listRangeImm { return 1 }
         returnImm - streq - strneq - strcmp - strindex - strfind - strrfind - strmatch
             - listIndex - listIn - listNotIn { return 2 }
-        strrange { return 3 }
+        strrange - strmap { return 3 }
         strcat - list - invokeStk { return [lindex $a 0] }
         foreach_end {
             set spc [dict get $stepOf [expr {$pc - 1}]]
@@ -1425,9 +1483,163 @@ proc ::jitc::tcl::codegen::DynCompare {pc op ka a kb b} {
     return $c
 }
 
+# Modular arithmetic.  The low k bits of a+b, a-b, a*b, a<<n, a|b, a^b, a&b,
+# ~a and -a depend only on the low k bits of a and b; the low k bits of
+# a>>n (n constant) on the low k+n bits of a.  So an add, sub, mult or lshift
+# whose result is needed only to 64 bits or fewer can be computed modulo 2^64
+# instead of raising "integer overflow": the bits that are used are the ones
+# Tcl computes with bignums.  Typical: 32-bit hashes and rotations,
+# ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF, also through local variables
+# that are only ever used that way (tcllib's sha1: B is rotated left by 30
+# and never masked, and Tcl 9's int() keeps every bit, so B grows past 64
+# bits, but every use of B takes its low 32 bits).
+#
+# The bits demanded of a value: by `& c` (c a non-negative literal) the
+# length of c; through the operators above, what their result is demanded;
+# by anything else (a comparison, a store to a variable used otherwise, a
+# call, a return, the right operand of a shift...) all of them.  Values are
+# followed on straight-line stretches of the bytecode, and through local
+# variables touched only by loadScalar/storeScalar and never mirrored
+# (whatever their type: every use of such a variable is an
+# operand that converts it to an integer).  Returns a dict whose keys are the pcs to compute with
+# wraparound.
+proc ::jitc::tcl::codegen::ModEdge {e edge} {
+    upvar 1 edges edges
+    if {[lindex $e 0] eq "n"} { dict lappend edges [lindex $e 1] $edge }
+}
+proc ::jitc::tcl::codegen::Modular {bc states outs targets localT calls mirrors} {
+    set lits [dict get $bc lits]
+    set INF 65
+    set pass {add sub mult bitor bitxor bitand}
+    set ovf {add sub mult lshift}
+    # eligible variables
+    set vok {}
+    if {![llength [lsearch -all -inline [lmap m [dict values $mirrors] {dict getdef $m all 0}] 1]]} {
+        dict for {v t} $localT { if {$t ni {link larray}} { dict set vok $v 1 } }
+        foreach m [dict values $mirrors] { foreach v [dict getdef $m locals {}] { dict unset vok $v } }
+        foreach {pc op a} [dict get $bc ins] {
+            if {$op in {loadScalar storeScalar}} continue
+            set lv [::jitc::tcl::analyze::LinkVarOf $op $a]
+            if {$lv ne ""} { dict unset vok $lv }
+        }
+    }
+    set edges {}                 ;# node -> list of {sink bits} | {pass node k} | {exact}
+    set sim {}                   ;# per stack slot: {} | {n node} | {c value}
+    set opOf {}
+    set reset {
+        foreach e $sim { ModEdge $e exact }
+        set sim [lrepeat $depth {}]
+    }
+    foreach {pc op a} [dict get $bc ins] {
+        dict set opOf $pc $op
+        if {![dict exists $states $pc]} continue
+        set depth [llength [lindex [dict get $states $pc] 0]]
+        if {[dict exists $targets $pc] || [llength $sim] != $depth} { eval $reset }
+        switch -- $op {
+            startCommand - nop - tryCvtToNumeric - uplus { }
+            push {
+                set l [lindex $lits [lindex $a 0]]
+                if {[string is entier -strict $l] && $l >= 0 && $l < 2**63} {
+                    lappend sim [list c [expr {$l + 0}]]
+                } else { lappend sim {} }
+            }
+            pop { ModEdge [lindex $sim end] {sink 0}; set sim [lrange $sim 0 end-1] }
+            loadScalar {
+                set v [lindex $a 0]
+                lappend sim [expr {[dict exists $vok $v] ? [list n v$v] : {}}]
+            }
+            storeScalar {
+                set v [lindex $a 0]
+                if {[dict exists $vok $v]} {
+                    ModEdge [lindex $sim end] [list pass v$v 0]
+                    lset sim end [list n v$v]
+                } else {
+                    ModEdge [lindex $sim end] exact
+                    lset sim end {}
+                }
+            }
+            uminus - bitnot {
+                ModEdge [lindex $sim end] [list pass $pc 0]
+                lset sim end [list n $pc]
+            }
+            add - sub - mult - lshift - rshift - bitor - bitxor - bitand - div - mod - expon
+            - lt - gt - le - ge - eq - neq {
+                lassign [lrange $sim end-1 end] x y
+                set sim [lrange $sim 0 end-2]
+                set r [list n $pc]
+                if {$op eq "bitand" && ([lindex $y 0] eq "c" || [lindex $x 0] eq "c")} {
+                    set c [expr {[lindex $y 0] eq "c" ? [lindex $y 1] : [lindex $x 1]}]
+                    set bits 0; while {$c >> $bits} { incr bits }
+                    ModEdge $x [list sink $bits]; ModEdge $y [list sink $bits]
+                    set r {}
+                } elseif {$op in $pass} {
+                    ModEdge $x [list pass $pc 0]; ModEdge $y [list pass $pc 0]
+                } elseif {$op eq "lshift"} {
+                    ModEdge $x [list pass $pc 0]; ModEdge $y exact
+                } elseif {$op eq "rshift" && [lindex $y 0] eq "c" && [lindex $y 1] < 64} {
+                    ModEdge $x [list pass $pc [lindex $y 1]]
+                } else {
+                    ModEdge $x exact; ModEdge $y exact; set r {}
+                }
+                lappend sim $r
+            }
+            invokeStk {
+                # int(x) / wide(x) of an integer: x itself
+                if {$a == 2 && [dict getdef $calls $pc {}] in {{mathfunc int} {mathfunc wide}}} {
+                    ModEdge [lindex $sim end] [list pass $pc 0]
+                    set sim [lrange $sim 0 end-2]
+                    lappend sim [list n $pc]
+                } else {
+                    set depth [llength [dict get $outs $pc]]; eval $reset
+                }
+            }
+            default { set depth [llength [dict get $outs $pc]]; eval $reset }
+        }
+    }
+    foreach e $sim { ModEdge $e exact }
+    # bits demanded of each node: least fixpoint, from 0 up
+    set dem {}
+    set changed 1
+    while {$changed} {
+        set changed 0
+        dict for {n es} $edges {
+            set d 0
+            foreach e $es {
+                switch -- [lindex $e 0] {
+                    sink  { set x [lindex $e 1] }
+                    pass  { set x [expr {min($INF, [dict getdef $dem [lindex $e 1] 0] + [lindex $e 2])}] }
+                    exact { set x $INF }
+                }
+                if {$x > $d} { set d $x }
+            }
+            if {$d != [dict getdef $dem $n 0]} { dict set dem $n $d; set changed 1 }
+        }
+    }
+    set wrap {}
+    dict for {n d} $dem {
+        if {$d < $INF && [string is integer -strict $n] && [dict get $opOf $n] in $ovf} { dict set wrap $n 1 }
+    }
+    return $wrap
+}
+
 # bconst: value of b when it is an int literal pushed just before, else ""
 proc ::jitc::tcl::codegen::Binary {op a ta b tb d {bconst ""}} {
+    variable curWrap
     set rint [expr {$ta eq "int" && $tb eq "int"}]
+    if {$rint && $curWrap} {
+        set dst [slot $d int]
+        set U (Tcl_WideUInt)
+        switch -- $op {
+            add    { return "  $dst = (Tcl_WideInt)(${U}($a) + ${U}($b));
+" }
+            sub    { return "  $dst = (Tcl_WideInt)(${U}($a) - ${U}($b));
+" }
+            mult   { return "  $dst = (Tcl_WideInt)(${U}($a) * ${U}($b));
+" }
+            lshift { return "  _jt_b = ($b); if (_jt_b < 0) goto [label E_nshift]; $dst = _jt_b >= 64 ? 0 : (Tcl_WideInt)(${U}($a) << _jt_b);
+" }
+        }
+    }
     if {$rint && $op in {div mod} && [set lg [Log2 $bconst]] >= 0} {
         set dst [slot $d int]
         if {$op eq "div"} { return "  $dst = $a >> $lg;\n" }
@@ -1887,27 +2099,31 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
     lassign $res kind name rt
     set pre ""; set post ""
     set ov {}
+    set fast 0
     set locals [dict getdef $mirror locals {}]
     set links [dict getdef $mirror links {}]
     set mirrored [expr {[llength $locals] || [llength $links] || [dict getdef $mirror all 0]}]
     set dyn [dict getdef $mirror all 0]
     if {$mirrored && $dyn} {
         # names computed at run time: also the variables earlier such calls
-        # created (not locals of the proc), kept in _jtdyn between calls
+        # created (not locals of the proc), kept in _jtdyn between calls.
+        # The lambda's own variables are __jt_*: its `args` is moved out of
+        # the way at once, a local of the proc may be called args.
         set lambda {{__jt_in __jt_out __jt_ln __jt_dyn args} {
+            set __jt_cmd $args; unset args
             foreach {__jt_n __jt_t} $__jt_ln {
                 upvar [expr {[string match ::* $__jt_t] ? "#0" : 1}] $__jt_t $__jt_n
             }
             foreach {__jt_n __jt_v} $__jt_dyn { set $__jt_n $__jt_v }
             foreach {__jt_n __jt_v} $__jt_in { set $__jt_n $__jt_v }
-            set __jt_r [{*}$args]
+            set __jt_r [{*}$__jt_cmd]
             set __jt_o {}
             foreach __jt_n $__jt_out {
                 if {[info exists $__jt_n]} { lappend __jt_o 1 [set $__jt_n] } else { lappend __jt_o 0 {} }
             }
             set __jt_d {}
             foreach __jt_n [info vars] {
-                if {[string match __jt_* $__jt_n] || $__jt_n in $__jt_out || $__jt_n eq "args"
+                if {[string match __jt_* $__jt_n] || $__jt_n in $__jt_out
                     || $__jt_n in [dict keys $__jt_ln] || [array exists $__jt_n]} continue
                 lappend __jt_d $__jt_n [set $__jt_n]
             }
@@ -1926,34 +2142,37 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
         append post " Tcl_DecrRefCount(_mi); Tcl_DecrRefCount(_ml);"
         lappend ov [lit ::apply] [lit $lambda] _mi [lit $names] _ml _jtdyn
     } elseif {$mirrored} {
-        # the named variables live in the lambda's frame during the call:
-        # links are upvar'd (#0 for absolute names, 1 = the jit::proc's
-        # caller otherwise), locals are set from their values and read back
-        set lambda {{__jt_in __jt_out __jt_ln args} {
-            foreach {__jt_n __jt_t} $__jt_ln {
-                upvar [expr {[string match ::* $__jt_t] ? "#0" : 1}] $__jt_t $__jt_n
-            }
-            foreach {__jt_n __jt_v} $__jt_in { set $__jt_n $__jt_v }
-            set __jt_r [{*}$args]
-            set __jt_o {}
-            foreach __jt_n $__jt_out {
-                if {[info exists $__jt_n]} { lappend __jt_o 1 [set $__jt_n] } else { lappend __jt_o 0 {} }
-            }
-            list $__jt_r $__jt_o
-        }}
-        lappend lambda $ns
-        set names [lmap v $locals {::jitc::tcl::analyze::VarName $P $v}]
-        append pre "Tcl_Obj *_mi = Tcl_NewListObj(0, NULL), *_ml = Tcl_NewListObj(0, NULL); Tcl_IncrRefCount(_mi); Tcl_IncrRefCount(_ml); "
-        foreach v $locals nm $names {
-            append pre "if (v$v) { Tcl_ListObjAppendElement(NULL, _mi, [lit $nm]); Tcl_ListObjAppendElement(NULL, _mi, v$v); } "
+        # the named variables live in the frame of a lambda of the proc's
+        # namespace during the call (jt_call_ns): links are upvar'd (#0 for
+        # absolute names, 1 = the jit::proc's caller otherwise), locals are
+        # set from their values and read back
+        set fast 1
+        set lam [lit [list __jt_p {::jitc::tcl::rt::here $__jt_p} $ns]]
+        set nl [llength $locals]; set nk [llength $links]
+        append pre "Tcl_Obj *_in\[[expr {2*$nl+1}]\], *_ln\[[expr {2*$nk+1}]\], *_out\[[expr {$nl+1}]\]; "
+        set j 0
+        foreach v $locals {
+            # moved in (the frame variable holds the only reference, the
+            # command can change the value in place) -- unless the value is
+            # also an operand of the call, which must outlive the variable
+            set operand 0
+            foreach av $argv { if {[::jitc::tcl::analyze::A [lindex $av 1] src] eq $v} { set operand 1 } }
+            set move [expr {$operand ? "if (v$v) Tcl_IncrRefCount(v$v);" : "v$v = NULL;"}]
+            append pre "_in\[[expr {2*$j}]\] = [lit [::jitc::tcl::analyze::VarName $P $v]]; _in\[[expr {2*$j+1}]\] = v$v; $move "
+            incr j
         }
+        set j 0
         foreach v $links {
-            append pre "Tcl_ListObjAppendElement(NULL, _ml, [lit [::jitc::tcl::analyze::VarName $P $v]]); Tcl_ListObjAppendElement(NULL, _ml, v$v); "
+            append pre "_ln\[[expr {2*$j}]\] = [lit [::jitc::tcl::analyze::VarName $P $v]]; _ln\[[expr {2*$j+1}]\] = v$v; "
+            incr j
         }
-        append post " Tcl_DecrRefCount(_mi); Tcl_DecrRefCount(_ml);"
-        lappend ov [lit ::apply] [lit $lambda] _mi [lit $names] _ml
     } elseif {$kind ne "builtin"} {
-        lappend ov [lit ::apply] [lit [list args {{*}$args} $ns]]
+        # resolved in the proc's namespace, from a frame of its own (as in
+        # a proc body; the jit::proc itself pushes no frame)
+        set fast 1
+        set nl 0; set nk 0
+        set lam [lit [list __jt_p {::jitc::tcl::rt::here $__jt_p} $ns]]
+        append pre "Tcl_Obj **_in = NULL, **_ln = NULL, **_out = NULL; "
     }
     set expand [lrepeat [llength $ov] 0]     ;# {*}: words whose elements are the words
     if {$cmdkv eq "" && $name ne ""} {
@@ -1990,17 +2209,35 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
             }
         }
         append c "    Tcl_ListObjGetElements(NULL, _xl, &_xn, &_xv);\n"
-        append c "    _rc = jt_escape(interp, _xn, _xv, &_r);$post Tcl_DecrRefCount(_xl);\n"
+        if {$fast} {
+            append c "    _rc = jt_call_ns(interp, $lam, $nl, _in, $nk, _ln, _xn, _xv, &_r, _out);$post Tcl_DecrRefCount(_xl);\n"
+        } else {
+            append c "    _rc = jt_escape(interp, _xn, _xv, &_r);$post Tcl_DecrRefCount(_xl);\n"
+        }
     } else {
     set set ""
     set j 0
     foreach o $ov { append set " _ov\[$j\] = $o;"; incr j }
     # boxing (pre) declares the temporaries the vector refers to
     set c "  \{ Tcl_Obj *_ov\[$n\]; Tcl_Obj *_r = NULL; int _rc;\n    $pre\n   $set\n"
-    append c "    _rc = jt_escape(interp, $n, _ov, &_r);$post\n"
+    if {$fast} {
+        append c "    _rc = jt_call_ns(interp, $lam, $nl, _in, $nk, _ln, $n, _ov, &_r, _out);$post\n"
+    } else {
+        append c "    _rc = jt_escape(interp, $n, _ov, &_r);$post\n"
+    }
+    }
+    if {$fast && $mirrored} {
+        # the values come back (moved in, possibly changed), error or not
+        set j 0
+        foreach v $locals {
+            append c "    JT_DROP(v$v); v$v = _out\[$j\];\n"
+            append c [RefreshVar $v]
+            incr j
+        }
     }
     append c "    if (_rc != TCL_OK) goto [label E_out];\n"
-    if {$mirrored} {
+    if {$fast && $mirrored} {
+    } elseif {$mirrored} {
         # {result {set? value ...}}: write the locals back
         append c "    \{ Tcl_Size _mn, _on; Tcl_Obj **_me, **_oe, *_mr;\n"
         append c "      if (Tcl_ListObjGetElements(interp, _r, &_mn, &_me) != TCL_OK || _mn != [expr {$dyn ? 3 : 2}]\n"
@@ -2126,7 +2363,7 @@ proc ::jitc::tcl::codegen::module {procs infos} {
     set h "/* generated by jitc::tcl */\nstatic Tcl_Obj *jt_lit\[[expr {max($nl,1)}]\];\nstatic int jt_inited;\n"
     append h "static void jt_init(void) {\n"
     dict for {text idx} $lits {
-        append h "  jt_lit\[$idx\] = Tcl_NewStringObj([cstr $text], [string length [encoding convertto utf-8 $text]]); Tcl_IncrRefCount(jt_lit\[$idx\]);\n"
+        append h "  jt_lit\[$idx\] = Tcl_NewStringObj([cstr $text], [string length [TclUtf $text]]); Tcl_IncrRefCount(jt_lit\[$idx\]);\n"
     }
     append h "  jt_inited = 1;\n}\n\n"
     dict for {text idx} $ulits {

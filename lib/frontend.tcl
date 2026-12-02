@@ -29,7 +29,7 @@ namespace eval ::jitc::tcl::frontend {
         unsetStk unsetArrayStk currentNamespace originCmd
         beginCatch endCatch pushResult pushReturnCode pushReturnOpts syntax returnStk dictSet
         break continue infoLevelArgs infoLevelNumber resolveCmd exprStk
-        expandStart expandStkTop invokeExpanded lmap_collect regexp
+        expandStart expandStkTop invokeExpanded lmap_collect regexp strmap
     }
 }
 

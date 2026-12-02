@@ -1183,3 +1183,85 @@ em variáveis. Para esses casos, há a escotilha `jit::tcl` (§22).
 ### Efeito no tcllib
 
 3314 → **3467 procs compilando (96,0%)**, sem bugs de compilador.
+
+## 26. Benchmark com o tcllib: o que ele mostrou
+
+`bench/tcllib.tcl` roda pacotes do tcllib interpretados e depois com todos
+os procs do pacote como `jit::proc` (um módulo por namespace, sem tipos; um
+proc que o módulo não compila volta a ser proc) e confere que o resultado é
+idêntico. A primeira rodada achou erros, lentidões e um limite.
+
+### Erros corrigidos
+
+- **Literais com NUL**: `\0` virava um byte zero dentro da string do Tcl,
+  que guarda U+0000 como `C0 80`. Corrompia o heap (`split $s \0` no csv).
+- **Variável `args` espelhada**: o lambda das chamadas com locais passadas
+  por nome tinha um parâmetro `args`, que a local `args` do proc
+  sobrescrevia (`eval [list cmd] $args` no crc16).
+- **`regexp/regsub -start N`**: o `N` era tomado como nome de variável
+  calculado, e a chamada espelhava todas as locais pelo caminho lento.
+
+### Desempenho
+
+- **Nível de otimização por função** (`jtmir -big`): funções com mais de
+  8000 instruções MIR são geradas em `-O1`. O gerador do MIR cresce mais que
+  linearmente com o tamanho da função: o `MD5Hash` do tcllib (desenrolado,
+  ~31700 instruções) levava 7 s em `-O2` e leva 1,5 s. A escolha é feita
+  quando a função é gerada (na primeira chamada, no modo preguiçoso).
+- **Chamadas para o Tcl sem `apply`**: o comando roda num quadro de proc
+  empilhado em C (`Tcl_PushCallFrame`; no Tcl 9, stubs internos 129/128,
+  também exportados pela biblioteca) no namespace do proc. As locais
+  passadas por nome são criadas nesse quadro em C (`Tcl_SetVar2Ex`,
+  `Tcl_UpVar2`) e lidas de volta depois. Antes era um lambda com laços em
+  Tcl. Uma chamada simples ficou mais barata que no interpretador (0,22
+  contra 0,25 µs); `regsub` com variável de saída passou de 3,5 para 1,4 µs
+  (interpretado: 0,9). Se os stubs internos não existirem, o mesmo trabalho
+  é feito por um comando C (`::jitc::tcl::rt::here`) dentro de um `apply`.
+- **Valores passados por nome são movidos para o quadro**: a variável do
+  quadro fica com a única referência, e o comando pode alterar o valor no
+  lugar (`dict set`/`lappend` através de `upvar`), como no Tcl, em vez de
+  duplicá-lo a cada chamada. A leitura de volta acontece também depois de
+  um erro (o que o comando mudou fica, como no Tcl). Se a local também é
+  operando da chamada (`regsub ... $s ... s`), ela é passada com uma
+  referência a mais, porque o comando pode sobrescrever a variável e ainda
+  ler o argumento.
+- **`lset` de uma lista local** guardada de volta na mesma variável
+  (`lset s $i $v`): em C e no lugar quando a lista não é compartilhada.
+  Antes era um proc Tcl que copiava a lista inteira (rc4: 0,3× → 1,5×).
+- **`string map` de um par** (o opcode `strmap`): em C.
+- **Cache de Unicode preguiçoso**: depois de uma chamada para o Tcl, o
+  cache das variáveis é só marcado como velho e é refeito no próximo uso.
+  `string length` sozinho não põe mais a variável no cache, e `append` também
+  não. Antes, `binary scan $data` num laço convertia `data` de bytes para
+  Unicode e de volta a cada iteração (blowfish: 0,2× → 2,6×).
+- **`subst -nocommands -novariables`** não espelha variáveis.
+
+### Aritmética modular
+
+Os bits baixos de `a+b`, `a-b`, `a*b`, `a<<n`, `a|b`, `a^b`, `a&b`, `~a`
+dependem só dos bits baixos dos operandos, e os de `a>>n` (n constante),
+dos bits baixos mais n. Uma análise calcula quantos bits de cada valor são
+usados: `& c` com `c` literal não negativo usa o tamanho de `c`; os
+operadores acima repassam o que o seu resultado usa; qualquer outro uso
+(comparação, chamada, retorno, operando direito de um shift) usa todos. A
+análise segue valores pela pilha em trechos sem desvios e por locais que só
+aparecem em `loadScalar`/`storeScalar` e nunca são espelhadas. `+ - * <<`
+cujo resultado é usado em até 64 bits são calculados módulo 2^64, sem erro
+de overflow: os bits usados são os que o Tcl obtém com bignums. Exemplo:
+`((x << n) | (x >> (32 - n))) & 0xFFFFFFFF`.
+
+### O limite: bignums
+
+md5, sha1, crc32 e crc16 do tcllib não rodam compilados. O código deles
+supõe o `int()` de antes do Tcl 8.5, que truncava, e no Tcl 9 os valores
+crescem além de 64 bits: o estado do md5 e do sha1 acumula sem máscara
+entre blocos (`incr state(C) $C`), e o crc usa `signbit = 1 << 63`. O
+resultado final sai certo no Tcl porque ele usa bignums. Compilados, dão o
+erro de overflow documentado (nunca um resultado errado).
+
+### Também
+
+- Cada erro que sai de um `jit::proc` acrescenta `(jit::proc "nome")` ao
+  `errorInfo`, uma linha por proc compilado na pilha.
+- Os patches locais no gerador do MIR deixaram de ser necessários com o
+  `-big`, e o build volta a usar o MIR sem alterações.

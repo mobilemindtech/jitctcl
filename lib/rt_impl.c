@@ -8,6 +8,7 @@
 #include "rt.h"
 #endif
 #include <string.h>
+#include <stdint.h>
 #include <stdio.h>
 /* integer power; status 0 ok, 1 overflow, 2 zero to negative power */
 JT_FN Tcl_WideInt jt_ipow(Tcl_WideInt a, Tcl_WideInt b, int *st) {
@@ -52,6 +53,84 @@ JT_FN int jt_err_overflow(Tcl_Interp *interp) {
         "integer overflow in jit::proc (value does not fit in 64 bits)", -1));
     Tcl_SetErrorCode(interp, "JITC", "TCL", "OVERFLOW", (char *)NULL);
     return TCL_ERROR;
+}
+
+/* the error leaves a jit::proc: a line of the stack trace */
+JT_FN void jt_errinfo(Tcl_Interp *interp, const char *fq) {
+    Tcl_AppendObjToErrorInfo(interp, Tcl_ObjPrintf("\n    (jit::proc \"%s\")", fq));
+}
+
+/* lset on a local list variable *vp (set), then stored back: changed in
+ * place when unshared.  Index i of a list of n: 0..n-1 replaces, n appends. */
+static int jt_lset_at(Tcl_Interp *interp, Tcl_Obj **vp, Tcl_Size n, Tcl_WideInt i, Tcl_Obj *idx, Tcl_Obj *val) {
+    Tcl_Obj *l = *vp;
+    if (i < 0 || i > n) {
+        if (idx) Tcl_SetObjResult(interp, Tcl_ObjPrintf("index \"%s\" out of range", Tcl_GetString(idx)));
+        else Tcl_SetObjResult(interp, Tcl_ObjPrintf("index \"%" TCL_LL_MODIFIER "d\" out of range", (long long)i));
+        Tcl_SetErrorCode(interp, "TCL", "VALUE", "INDEX", "OUTOFRANGE", (char *)NULL);
+        return TCL_ERROR;
+    }
+    if (Tcl_IsShared(l)) { l = Tcl_DuplicateObj(l); Tcl_IncrRefCount(l); Tcl_DecrRefCount(*vp); *vp = l; }
+    if (i == n) return Tcl_ListObjAppendElement(interp, l, val);
+    return Tcl_ListObjReplace(interp, l, (Tcl_Size)i, 1, 1, &val);
+}
+
+JT_FN int jt_lset_i(Tcl_Interp *interp, Tcl_Obj **vp, Tcl_WideInt i, Tcl_Obj *val) {
+    Tcl_Size n;
+    if (Tcl_ListObjLength(interp, *vp, &n) != TCL_OK) return TCL_ERROR;
+    return jt_lset_at(interp, vp, n, i, NULL, val);
+}
+
+JT_FN int jt_lset_o(Tcl_Interp *interp, Tcl_Obj **vp, Tcl_Obj *idx, Tcl_Obj *val) {
+    Tcl_Size n, ni, i;
+    Tcl_Obj **iv;
+    if (Tcl_ListObjLength(interp, *vp, &n) != TCL_OK) return TCL_ERROR;
+    /* an index as such first: converting a number to a list would make the
+     * next arithmetic on it parse its string again */
+    if (Tcl_GetIntForIndex(NULL, idx, n - 1, &i) == TCL_OK) return jt_lset_at(interp, vp, n, i, idx, val);
+    if (Tcl_ListObjGetElements(NULL, idx, &ni, &iv) == TCL_OK && ni == 1) {
+        if (Tcl_GetIntForIndex(interp, iv[0], n - 1, &i) != TCL_OK) return TCL_ERROR;
+        return jt_lset_at(interp, vp, n, i, iv[0], val);
+    }
+    {   /* nested or empty index list: Tcl's lset */
+        Tcl_Obj *ov[4], *r;
+        int rc;
+        ov[0] = Tcl_NewStringObj("::jitc::tcl::rt::lset", -1);
+        ov[1] = idx; ov[2] = val; ov[3] = *vp;
+        Tcl_IncrRefCount(ov[0]);
+        rc = Tcl_EvalObjv(interp, 4, ov, 0);
+        Tcl_DecrRefCount(ov[0]);
+        if (rc != TCL_OK) return rc;
+        r = Tcl_GetObjResult(interp);
+        Tcl_IncrRefCount(r); Tcl_DecrRefCount(*vp); *vp = r;
+        Tcl_ResetResult(interp);
+        return TCL_OK;
+    }
+}
+
+/* string map [list $from $to] $s: each occurrence of from, left to right,
+ * replaced by to.  The result may be s itself (refCount untouched) or a new
+ * object with refCount 0. */
+JT_FN Tcl_Obj *jt_strmap(Tcl_Obj *from, Tcl_Obj *to, Tcl_Obj *s) {
+    Tcl_Size ns, nf, nt, i, last = 0;
+    const Tcl_UniChar *u, *f, *t;
+    Tcl_Obj *r = NULL;
+    f = Tcl_GetUnicodeFromObj(from, &nf);
+    if (nf == 0) return s;
+    u = Tcl_GetUnicodeFromObj(s, &ns);
+    t = Tcl_GetUnicodeFromObj(to, &nt);
+    for (i = 0; i + nf <= ns; ) {
+        if (u[i] == f[0] && (nf == 1 || memcmp(u + i, f, (size_t)nf * sizeof(Tcl_UniChar)) == 0)) {
+            if (!r) r = Tcl_NewUnicodeObj(u, i); else Tcl_AppendUnicodeToObj(r, u + last, i - last);
+            Tcl_AppendUnicodeToObj(r, t, nt);
+            i += nf; last = i;
+        } else {
+            i++;
+        }
+    }
+    if (!r) return s;
+    Tcl_AppendUnicodeToObj(r, u + last, ns - last);
+    return r;
 }
 
 JT_FN int jt_err_divzero(Tcl_Interp *interp) {
@@ -251,6 +330,15 @@ JT_FN int jt_return_opts(Tcl_Interp *interp, Tcl_Obj *msg, Tcl_Obj *opts) {
     return code;
 }
 
+static int jt_badcode(Tcl_Interp *interp, int rc, Tcl_Obj *cmd) {
+    if (rc != TCL_ERROR) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf(
+            "command \"%s\" returned code %d (break/continue/return) inside a jit::proc", Tcl_GetString(cmd), rc));
+        Tcl_SetErrorCode(interp, "JITC", "TCL", "RETURNCODE", (char *)NULL);
+    }
+    return TCL_ERROR;
+}
+
 JT_FN int jt_escape(Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[], Tcl_Obj **res) {
     int rc = Tcl_EvalObjv(interp, objc, objv, 0);
     if (rc == TCL_OK) {
@@ -258,13 +346,136 @@ JT_FN int jt_escape(Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[], Tc
         Tcl_IncrRefCount(*res);
         return TCL_OK;
     }
-    if (rc != TCL_ERROR) {
-        Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-            "command \"%s\" returned code %d (break/continue/return) inside a jit::proc",
-            Tcl_GetString(objc > 2 && strcmp(Tcl_GetString(objv[0]), "::apply") == 0 ? objv[2] : objv[0]), rc));
-        Tcl_SetErrorCode(interp, "JITC", "TCL", "RETURNCODE", (char *)NULL);
+    return jt_badcode(interp, rc, objc > 2 && strcmp(Tcl_GetString(objv[0]), "::apply") == 0 ? objv[2] : objv[0]);
+}
+
+/* Call a command with locals of the jit::proc passed by name: the command
+ * runs in the frame of a lambda of the proc's namespace (so the name
+ * resolves as in a proc body there, and upvar 1 / uplevel 1 reach that
+ * frame, not the jit::proc's caller), {__jt_p} {::jitc::tcl::rt::here
+ * $__jt_p}.  `here`, a C command, does the work inside that frame.
+ * in: nin {name value} pairs, the locals (value NULL: unset); the caller
+ * moves its references to the values in (they become the frame variables'
+ * only ones, so the command can change them in place: dict set, lappend
+ * through upvar).  They are read back into out after the call, also after
+ * an error (NULL: unset; a reference each); out is always set.  ln: nln {name target} pairs, linked variables, upvar'd
+ * (target ::abs at #0, else at level 1, the jit::proc's caller). */
+typedef struct {
+    Tcl_Size nin, nln, objc;
+    Tcl_Obj **in, *const *ln, *const *objv;
+    int ran;                    /* the command was called (out[] is set) */
+    Tcl_Obj **out, *res;
+    int code;                   /* the command's return code */
+} JtHere;
+
+static int jt_here_run(Tcl_Interp *interp, JtHere *h) {
+    Tcl_Size i, set = 0;
+    int rc = TCL_OK;
+    h->ran = 1;
+    for (i = 0; i < h->nln && rc == TCL_OK; i++) {
+        const char *t = Tcl_GetString(h->ln[2*i+1]);
+        rc = Tcl_UpVar2(interp, (t[0] == ':' && t[1] == ':') ? "#0" : "1", t, NULL, Tcl_GetString(h->ln[2*i]), 0);
     }
-    return TCL_ERROR;
+    for (i = 0; i < h->nin && rc == TCL_OK; i++, set++) {
+        if (h->in[2*i+1] && !Tcl_SetVar2Ex(interp, Tcl_GetString(h->in[2*i]), NULL, h->in[2*i+1], TCL_LEAVE_ERR_MSG)) rc = TCL_ERROR;
+    }
+    if (rc != TCL_OK) {
+        /* not called: the locals keep their values */
+        h->ran = 0;
+        return rc;
+    }
+    /* the frame's variables hold the only references the jit::proc had
+     * (moved in by the caller): the command can change them in place */
+    for (i = 0; i < h->nin; i++) if (h->in[2*i+1]) { Tcl_DecrRefCount(h->in[2*i+1]); h->in[2*i+1] = NULL; }
+    h->code = Tcl_EvalObjv(interp, h->objc, h->objv, 0);
+    if (h->code != TCL_ERROR) {
+        h->res = Tcl_GetObjResult(interp);
+        Tcl_IncrRefCount(h->res);
+    }
+    /* read back, also after an error (what the command changed stays) */
+    for (i = 0; i < h->nin; i++) {
+        h->out[i] = Tcl_GetVar2Ex(interp, Tcl_GetString(h->in[2*i]), NULL, 0);
+        if (h->out[i]) Tcl_IncrRefCount(h->out[i]);
+    }
+    return h->code == TCL_ERROR ? TCL_ERROR : TCL_OK;
+}
+
+static int jt_here(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    Tcl_WideInt w;
+    (void)cd;
+    if (objc != 2 || Tcl_GetWideIntFromObj(interp, objv[1], &w) != TCL_OK) return TCL_ERROR;
+    return jt_here_run(interp, (JtHere *)(intptr_t)w);
+}
+
+/* Tcl_PushCallFrame / Tcl_PopCallFrame: public before Tcl 9, internal stubs
+ * 129 / 128 in Tcl 9 (also exported from the Tcl library).  A frame pushed
+ * directly costs a fraction of an [apply]. */
+typedef int (JtPushFn)(Tcl_Interp *, Tcl_CallFrame *, Tcl_Namespace *, int);
+typedef void (JtPopFn)(Tcl_Interp *);
+#ifdef USE_TCL_STUBS
+typedef struct { int magic; void *hooks; void (*fn[130])(void); } JtIntStubs;
+static JtPushFn *jt_pushf(void) {
+    const JtIntStubs *s = tclStubsPtr->hooks ? (const JtIntStubs *)tclStubsPtr->hooks->tclIntStubs : NULL;
+    return s && s->magic == TCL_STUB_MAGIC ? (JtPushFn *)s->fn[129] : NULL;
+}
+static JtPopFn *jt_popf(void) {
+    return (JtPopFn *)((const JtIntStubs *)tclStubsPtr->hooks->tclIntStubs)->fn[128];
+}
+#else
+extern int Tcl_PushCallFrame(Tcl_Interp *, Tcl_CallFrame *, Tcl_Namespace *, int);
+extern void Tcl_PopCallFrame(Tcl_Interp *);
+static JtPushFn *jt_pushf(void) { return Tcl_PushCallFrame; }
+static JtPopFn *jt_popf(void) { return Tcl_PopCallFrame; }
+#endif
+
+JT_FN int jt_call_ns(Tcl_Interp *interp, Tcl_Obj *lambda, Tcl_Size nin, Tcl_Obj *in[], Tcl_Size nln,
+                     Tcl_Obj *const ln[], Tcl_Size objc, Tcl_Obj *const objv[], Tcl_Obj **res, Tcl_Obj **out) {
+    static const char here[] = "::jitc::tcl::rt::here";
+    JtPushFn *push = jt_pushf();
+    Tcl_CmdInfo info;
+    JtHere h;
+    Tcl_Obj *ov[3];
+    Tcl_Size i;
+    int rc;
+    h.nin = nin; h.nln = nln; h.objc = objc; h.in = in; h.ln = ln; h.objv = objv;
+    h.out = out; h.res = NULL; h.code = TCL_OK; h.ran = 0;
+    for (i = 0; i < nin; i++) out[i] = NULL;
+    if (push) {
+        /* a proc frame of the lambda's namespace, pushed here */
+        Tcl_CallFrame frame;
+        Tcl_Obj *nso;
+        Tcl_Namespace *nsp;
+        if (Tcl_ListObjIndex(interp, lambda, 2, &nso) != TCL_OK || !nso) return TCL_ERROR;
+        nsp = Tcl_FindNamespace(interp, Tcl_GetString(nso), NULL, TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG);
+        if (!nsp) return TCL_ERROR;
+        if (push(interp, &frame, nsp, 1) != TCL_OK) return TCL_ERROR;
+        rc = jt_here_run(interp, &h);
+        jt_popf()(interp);
+    } else {
+        /* the frame of [apply lambda], where `here` does the same */
+        if (!Tcl_GetCommandInfo(interp, here, &info) || info.objProc != jt_here)
+            Tcl_CreateObjCommand(interp, here, jt_here, NULL, NULL);
+        ov[0] = Tcl_NewStringObj("::apply", 7);
+        ov[1] = lambda;
+        ov[2] = Tcl_NewWideIntObj((Tcl_WideInt)(intptr_t)&h);
+        Tcl_IncrRefCount(ov[0]); Tcl_IncrRefCount(ov[2]);
+        rc = Tcl_EvalObjv(interp, 3, ov, 0);
+        Tcl_DecrRefCount(ov[0]); Tcl_DecrRefCount(ov[2]);
+    }
+    if (!h.ran) {
+        /* not called: the values moved in go back */
+        for (i = 0; i < nin; i++) { out[i] = in[2*i+1]; in[2*i+1] = NULL; }
+    }
+    if (rc == TCL_OK && h.code == TCL_OK) { *res = h.res; return TCL_OK; }
+    if (h.res) Tcl_DecrRefCount(h.res);
+    if (rc != TCL_OK) return TCL_ERROR;
+    if (h.code == TCL_BREAK || h.code == TCL_CONTINUE) {
+        /* what a proc body says about them */
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("invoked \"%s\" outside of a loop", h.code == TCL_BREAK ? "break" : "continue"));
+        Tcl_SetErrorCode(interp, "TCL", "RESULT", "UNEXPECTED", (char *)NULL);
+        return TCL_ERROR;
+    }
+    return jt_badcode(interp, h.code, objv[0]);
 }
 
 /* string is integer/double...: numeric type code of a value, 0 if it is not

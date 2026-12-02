@@ -112,5 +112,31 @@ test num-1.15 {64-bit limits: overflow is an error where Tcl makes a bignum (big
     }
     return [string trim [join $r ""]]
 } {}
+test num-1.16 {modular arithmetic: overflow that only feeds masked bits is not an error} {
+    set r {}
+    # rotations and hashes masked to 32 bits
+    lappend r [difftest rot {v n} - {
+        expr {((($v << $n) | (($v >> (32 - $n)) & (0x7FFFFFFF >> (31 - $n))))) & 0xFFFFFFFF}
+    } {{1 5} {0x7FFFFFFFFF 23} {0x123456789ABC 22} {-5 7} {0xFFFFFFFF 31} {0x7FFFFFFFFFFFFFFF 40}}]
+    lappend r [difftest hsh {a b} - { expr {($a * 31 + $b - 7) & 0xFFFFFFFF} } \
+        {{0x7FFFFFFFFFFFFFFF 7} {-0x7FFFFFFFFFFFFFFF 1} {3 4}}]
+    # through a variable that grows past 64 bits but is only used masked
+    # (tcllib's sha1 under Tcl 9, where int() keeps every bit)
+    lappend r [difftest grow {B} - {
+        set h 0
+        for {set i 0} {$i < 50} {incr i} {
+            set B [expr {int(($B << 30) | (($B >> 2) & 0x3fffffff))}]
+            set h [expr {($h + ($B ^ $i)) & 0xffffffff}]
+        }
+        list $h [expr {$B & 0xffffffff}]
+    } {{0x12345678} {1} {0xFFFFFFFF}}]
+    # the bits needed go past 64: still an error (Tcl gives 0 with a bignum)
+    jit::proc ::far {} {
+        set x 1
+        for {set i 0} {$i < 5} {incr i} { set x [expr {$x << 20}] }
+        expr {($x >> 60) & 0xff}
+    }
+    list [string trim [join $r ""]] [catch ::far m o] [dict get $o -errorcode]
+} {{} 1 {JITC TCL OVERFLOW}}
 
 cleanupTests
