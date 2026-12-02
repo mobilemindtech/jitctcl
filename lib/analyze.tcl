@@ -1274,7 +1274,11 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 switch -- [lindex $res 0] {
                     upvarStk - builtin { }
                     mathfunc { lappend stack [mathfunc $P $pc [lindex $res 1] [lrange $words 1 end]] }
-                    call { lappend stack [CallType $P $pc [lindex $res 1] [lrange $words 1 end] $registry $retTypes] }
+                    call {
+                        set tgt [Specialize [lindex $res 1] [lrange $words 1 end] $registry]
+                        if {$tgt ne [lindex $res 1]} { dict set calls $pc [list call $tgt] }
+                        lappend stack [CallType $P $pc $tgt [lrange $words 1 end] $registry $retTypes]
+                    }
                     xcall - escape {
                         foreach w [lrange $words 1 end] { needStr $P $pc $w "argument of [lindex $res 1]" }
                         set vf ""
@@ -1395,8 +1399,46 @@ proc ::jitc::tcl::analyze::CompareKinds {P pc op x b} {
     return dyn
 }
 
+# Specialization (design §32): a call inside the module that passes native
+# numbers (int/double, computed: no source text) to parameters declared obj
+# (untyped) calls a variant of the procedure with those parameters typed:
+# no boxing, and the callee's code is typed too.  The variant is named
+# fq%kind,kind.. and analysed with the module (module); one that does not
+# compile, or more than maxVariants per procedure, falls back to the
+# procedure itself.  The value is the same a Tcl caller would pass: a
+# computed number's string is its canonical form.
+set ::jitc::tcl::analyze::maxVariants 4
+proc ::jitc::tcl::analyze::Specialize {target argv registry} {
+    variable variants; variable badVariants; variable maxVariants
+    set base [lindex [split $target %] 0]
+    if {$base ne $target} { return $target }
+    set sig [dict get $registry $target sig]
+    if {[dict get $sig variadic]} { return $target }
+    set params [dict get $sig params]
+    set kinds {}; set any 0
+    foreach p $params v $argv {
+        set k obj
+        if {$v ne "" && [dict get $p type] eq "obj" && [K $v] in {int double} && ![HasA $v text]} {
+            set k [K $v]; set any 1
+        }
+        lappend kinds $k
+    }
+    if {!$any} { return $target }
+    set name $target%[::join $kinds ,]
+    if {[dict exists $badVariants $name]} { return $target }
+    if {![dict exists $variants $name]} {
+        if {[llength [dict keys $variants $target%*]] >= $maxVariants} { return $target }
+        set np {}
+        foreach p $params k $kinds { dict set p type $k; lappend np $p }
+        dict set sig params $np
+        dict set variants $name $sig
+    }
+    return $name
+}
+
 proc ::jitc::tcl::analyze::CallType {P pc target argv registry retTypes} {
-    set T [dict get $registry $target]
+    variable variants
+    set T [expr {[dict exists $variants $target] ? [dict create sig [dict get $variants $target]] : [dict get $registry $target]}]
     set params [dict get $T sig params]
     set n [llength $argv]
     set variadic [dict get $T sig variadic]
@@ -1424,7 +1466,8 @@ proc ::jitc::tcl::analyze::CallType {P pc target argv registry retTypes} {
             obj { needStr $P $pc $v $what }
         }
     }
-    set rt [dict get $retTypes $target]
+    # a variant asked for in this round: analysed in the next
+    set rt [dict getdef $retTypes $target none]
     switch -- $rt {
         void { return [V obj text ""] }
         bool { return [V int] }
@@ -1454,6 +1497,30 @@ proc ::jitc::tcl::analyze::precheck {P} {
 # Analyse all procs of a module.  procs: fq -> P.  Returns fq -> info.
 proc ::jitc::tcl::analyze::module {procs registry} {
     variable deps {}    ;# name -> DepState, filled by resolve
+    variable variants {}; variable badVariants {}
+    set base [dict keys $procs]
+    while 1 {
+        try {
+            set infos [Module $procs $registry]
+        } trap {JITC TCL VARIANT} {msg opts} {
+            # a variant that does not compile: its callers call the procedure
+            dict set badVariants $msg 1
+            dict unset variants $msg
+            set procs [dict filter $procs key {*}$base]
+            continue
+        }
+        break
+    }
+    # the variants analysed, with their procedure descriptions (codegen)
+    dict for {name info} $infos {
+        if {$name ni $base} { dict set infos $name vP [dict get $variantPs $name] }
+    }
+    return $infos
+}
+proc ::jitc::tcl::analyze::Module {procs registry} {
+    variable variants
+    upvar 1 variantPs variantPs
+    set variantPs {}
     set retTypes {}
     dict for {fq P} $procs {
         precheck $P
@@ -1477,7 +1544,7 @@ proc ::jitc::tcl::analyze::module {procs registry} {
         dict for {fq P} $procs {
             set lt [dict get $localTs $fq]
             for {set k 0} {$k < 50} {incr k} {
-                set info [once $P $lt $registry $retTypes]
+                set info [Variant $P { once $P $lt $registry $retTypes }]
                 if {![dict get $info changed]} break
                 set lt [dict get $info localT]
             }
@@ -1487,7 +1554,7 @@ proc ::jitc::tcl::analyze::module {procs registry} {
                 set r none
                 foreach t [dict get $info rets] {
                     if {$t eq "none"} continue
-                    if {$t eq "junk"} { Err $P -1 "returns values of different kinds on different paths; declare the return type" }
+                    if {$t eq "junk"} { MErr $P "returns values of different kinds on different paths; declare the return type" }
                     if {$r eq "none"} { set r $t; continue }
                     if {$r eq $t} continue
                     set pair [lsort [list $r $t]]
@@ -1495,12 +1562,32 @@ proc ::jitc::tcl::analyze::module {procs registry} {
                     if {$r in {int double num} && $t in {int double num}} { set r num; continue }
                     # numbers and strings (or nothing): a string, as in Tcl
                     if {$r in {int double num char obj void} && $t in {int double num char obj void}} { set r obj; continue }
-                    Err $P -1 "returns values of kinds $r and $t; declare the return type"
+                    MErr $P "returns values of kinds $r and $t; declare the return type"
                 }
                 # a number decided at run time is returned as a Tcl value
                 if {$r eq "num"} { set r obj }
                 if {$r ne [dict get $retTypes $fq]} { dict set retTypes $fq $r; set moduleChanged 1 }
             }
+        }
+        # variants the calls asked for: analysed in the next round
+        dict for {name sig} $variants {
+            if {[dict exists $procs $name]} continue
+            set P [dict get $procs [lindex [split $name %] 0]]
+            dict set P sig $sig
+            dict set P idx [dict size $procs]
+            dict set P variant $name
+            dict set procs $name $P
+            dict set variantPs $name $P
+            set r [dict get $sig ret]
+            dict set retTypes $name [expr {$r eq "obj" ? "none" : $r}]
+            set lt {}
+            set i 0
+            foreach v [dict get $P bc vars] {
+                dict set lt $i [expr {$i < [llength [dict get $sig params]] ? [vtype [dict get [lindex [dict get $sig params] $i] type]] : "none"}]
+                incr i
+            }
+            dict set localTs $name $lt
+            set moduleChanged 1
         }
         if {!$moduleChanged} break
     }
@@ -1512,26 +1599,45 @@ proc ::jitc::tcl::analyze::module {procs registry} {
             set ret obj
             dict set retTypes $fq obj
         }
-        if {$ret eq "none"} { Err $P -1 "cannot infer the return type; declare it" }
+        if {$ret eq "none"} { MErr $P "cannot infer the return type; declare it" }
         dict for {v t} [dict get $info localT] {
             if {$t eq "none" && [Used $info $v]} {
-                Err $P -1 "cannot infer the type of variable \"[VarName $P $v]\""
+                MErr $P "cannot infer the type of variable \"[VarName $P $v]\""
             }
         }
         set rk [vtype $ret]
         foreach t [dict get $info rets] {
             if {$t eq "none"} continue
-            if {$t eq "junk" && $rk ne "void"} { Err $P -1 "returns values of different kinds on different paths" }
+            if {$t eq "junk" && $rk ne "void"} { MErr $P "returns values of different kinds on different paths" }
             switch -- $rk {
-                int { if {$t ni {int num}} { Err $P -1 "declared to return $ret but returns $t" } }
-                double { if {$t ni {int double num}} { Err $P -1 "declared to return $ret but returns $t" } }
-                char { if {$t ne "char"} { Err $P -1 "declared to return char but returns $t" } }
+                int { if {$t ni {int num}} { MErr $P "declared to return $ret but returns $t" } }
+                double { if {$t ni {int double num}} { MErr $P "declared to return $ret but returns $t" } }
+                char { if {$t ne "char"} { MErr $P "declared to return char but returns $t" } }
             }
         }
         dict set info ret $ret
         dict set infos $fq $info
     }
     return $infos
+}
+
+# Err for the module checks: in a variant, JITC TCL VARIANT (module drops it)
+proc ::jitc::tcl::analyze::MErr {P msg} {
+    if {[dict exists $P variant]} {
+        return -code error -level 2 -errorcode {JITC TCL VARIANT} [dict get $P variant]
+    }
+    tailcall Err $P -1 $msg
+}
+
+# run script in the caller; a compile error in a variant (P variant) is
+# raised as JITC TCL VARIANT with the variant's name (module drops it)
+proc ::jitc::tcl::analyze::Variant {P script} {
+    if {![dict exists $P variant]} { return [uplevel 1 $script] }
+    try {
+        uplevel 1 $script
+    } trap {JITC TCL COMPILE} {} {
+        return -code error -errorcode {JITC TCL VARIANT} [dict get $P variant]
+    }
 }
 
 proc ::jitc::tcl::analyze::Used {info v} {

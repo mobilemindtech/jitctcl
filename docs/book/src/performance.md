@@ -44,13 +44,13 @@ compared with the interpreted run; all results are identical.
 | package | interpreted | jit::proc | speedup | compile time | procs compiled |
 |---|---:|---:|---:|---:|---:|
 | sha256 | 236 ms | 44 ms | **5.4x** | 0.39 s | 33/35 |
-| aes | 322 ms | 107 ms | **3.0x** | 0.46 s | 30/31 |
+| aes | 291 ms | 74 ms | **3.9x** | 0.41 s | 30/31 |
 | blowfish | 47 ms | 18 ms | **2.6x** | 0.33 s | 17/18 |
+| uuencode | 83 ms | 42 ms | **2.0x** | 0.17 s | 6/6 |
 | des | 79 ms | 39 ms | **2.0x** | 1.1 s | 17/20 |
 | statistics | 47 ms | 30 ms | **1.6x** | 4.2 s | 164/169 |
 | rc4 | 61 ms | 40 ms | **1.5x** | 0.22 s | 12/13 |
 | ascii85 | 30 ms | 20 ms | **1.5x** | 0.18 s | 6/6 |
-| uuencode | 89 ms | 62 ms | **1.4x** | 0.18 s | 6/6 |
 | json | 233 ms | 200 ms | 1.2x | 0.15 s | 13/20 |
 | csv | 77 ms | 71 ms | 1.1x | 0.37 s | 14/14 |
 | base32 | 14 ms | 15 ms | 1.0x | 0.16 s | 8/9 |
@@ -65,7 +65,8 @@ How to read this table:
   even without types. The compiler infers integer types from the operations
   and the masks. Their lookup tables are namespace variables (`variable
   K`): a compiled procedure resolves such a variable once per call and
-  then reads it through a pointer, as Tcl's own compiled locals do.
+  then reads it through a pointer, as Tcl's own compiled locals do. Their
+  untyped helpers get [specialized](writing.md#specialization) variants.
 - **Code that mostly calls Tcl commands gains little.** json and csv spend
   their time in `regexp`, `string map`, `split`, and `lsort`, which run the
   same C code either way: profiled, both spend most of their time in Tcl's

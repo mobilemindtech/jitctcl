@@ -1527,3 +1527,47 @@ derrubava o tclsh: o trace de remoção do primeiro invalida o módulo, e o
 morrendo. Durante a destruição `namespace exists` já dá 0; o `Install`
 agora não faz nada nesse caso (o trace do próprio proc o tira do registro).
 
+## 32. Especialização por tipos dos argumentos (inline nível B, parte 1)
+
+O nível B do §7 tinha duas partes: especializar pelos tipos do ponto de
+chamada e inline no IR. A primeira é a que rende: um proc sem dicas recebe
+`Tcl_Obj*`, e a chamada a partir de código tipado empacota o inteiro
+(`Tcl_NewWideIntObj`) para o callee convertê-lo de volta (`num`). Num laço
+de 3 milhões de chamadas a `sq {x}`: 203 ms, contra 9,7 ms com `x:int`.
+
+### Variantes
+
+- `Specialize` (análise, em cada `call` do módulo): argumentos de tipo
+  `int`/`double` **sem texto** (calculados, não literais) para parâmetros
+  declarados `obj` (sem dica) pedem a variante `fq%int,obj,...`, com esses
+  parâmetros tipados. Variádicos ficam de fora; parâmetros não passados
+  (default) continuam `obj`.
+- O valor é o mesmo que o Tcl passaria: um número calculado tem como
+  string a forma canônica (`Tcl_NewWideIntObj`/`Tcl_NewDoubleObj`).
+  Literais guardam o texto (`007`, `0x10`) e por isso não especializam.
+- `module` analisa as variantes com o módulo: as que as chamadas pediram
+  entram na próxima volta do ponto fixo (com `retTypes` próprio; até lá a
+  chamada vê `none`, como uma recursão ainda sem tipo). O `P` da variante
+  é o do proc com outra assinatura, `idx` novo e `variant` = nome; o
+  `fq` continua o do proc (mensagens, `errorInfo`).
+- Uma variante que não compila (por exemplo `incr` numa variável `double`,
+  que sem tipo seria checado em tempo de execução) levanta `JITC TCL
+  VARIANT` (`Variant` em volta do `once`, `MErr` nas checagens finais);
+  `module` a marca como ruim e refaz a análise, com as chamadas indo ao
+  proc. No máximo 4 variantes por proc.
+- Codegen: as variantes entram em `procs` (de `info vP`) e geram só a
+  função C tipada, sem a porta Tcl (`entry`). `-inline`/`-noinline` valem
+  para elas (a assinatura é copiada). `jit::report` mostra a chamada com o
+  nome do proc.
+
+### Efeito
+
+`sq` sem dicas: 203 ms → 9,2 ms. tcllib sem anotações: aes 3,0× → 3,9×,
+uuencode 1,4× → 2,0×; todos os resultados idênticos. Compilando cada
+namespace do tcllib como um módulo (como o benchmark), saem 137 variantes,
+sem C inválido nem erro do compilador.
+
+O inline no IR (a outra parte do nível B: constfold através da fronteira)
+continua para o futuro; o MIR já faz inline das funções C pequenas, agora
+tipadas.
+

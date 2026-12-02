@@ -43,8 +43,8 @@ AMD Ryzen 7 3700U, Tcl 9.0.2, `mir` backend, idle machine:
 |---|---:|
 | numeric kernels (`bench/numeric.tcl`: sum of squares, fib, collatz, gcd, mandelbrot) | **25–101x** |
 | JSON scanner in plain Tcl, 1 MB (`bench/json.tcl`) | **41x** (8.9x when building the token list) |
-| tcllib sha256 / aes / blowfish / des, **no annotations** (`bench/tcllib.tcl`) | **5.4x / 3.0x / 2.6x / 2.0x** |
-| tcllib statistics, rc4, ascii85, uuencode | 1.4–1.6x |
+| tcllib sha256 / aes / blowfish / des, **no annotations** (`bench/tcllib.tcl`) | **5.4x / 3.9x / 2.6x / 2.0x** |
+| tcllib uuencode, statistics, rc4, ascii85 | 1.5–2.0x |
 | tcllib json, csv, base32, soundex (mostly calls to Tcl commands) | 1.0–1.2x |
 
 As a coverage test, 96% of tcllib's procedures (3469 of 3611) compile

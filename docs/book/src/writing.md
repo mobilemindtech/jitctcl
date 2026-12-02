@@ -121,6 +121,37 @@ never inlined. Measured on a loop calling two small helpers 3 million
 times: 29.5 ms with `-inline`, 32.9 ms by default, 40.0 ms with
 `-noinline`.
 
+## Specialization
+
+A procedure without type hints receives generic Tcl values: a caller in
+the same module that has an integer in a machine register has to box it
+into a Tcl object, and the callee converts it back. To avoid this, when a
+call in the module passes computed numbers (`int` or `double`) to
+parameters without a type, the compiler also compiles a **variant** of
+the callee with those parameters typed, and the call goes to it:
+
+```tcl
+jit::proc sq {x} { expr {$x * $x} }      ;# no hints
+jit::proc sum {n:int} int {
+    set s 0
+    for {set i 0} {$i < $n} {incr i} { incr s [sq $i] }   ;# calls sq with an int x
+    return $s
+}
+```
+
+Measured on 3 million calls: 203 ms without the variant, 9.2 ms with it,
+the same as declaring `x:int`.
+
+- The callee sees the same value: a computed number's string is its
+  canonical form, as in Tcl. Literal arguments (`sq 007`) keep their text
+  and are not specialized.
+- Up to 4 variants per procedure. A variant that does not compile (a
+  typed variable cannot do what the untyped one could, such as `incr` of a
+  `double`) is dropped, and its callers call the procedure itself.
+- Calls from Tcl and from other modules use the procedure as declared.
+- `jit::report` lists a call of a variant under the procedure's name;
+  `jit::dump c` shows the variants as `name%int`, `name%double,obj`...
+
 Redefining, renaming, or deleting a `jit::proc` invalidates its module,
 which is recompiled on the next call. Calls from other modules go through
 the Tcl command, so they always see the current definition.

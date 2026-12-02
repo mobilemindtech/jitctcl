@@ -2529,6 +2529,10 @@ proc ::jitc::tcl::codegen::entry {i P ret} {
 # procs: fq -> P (with idx); infos: fq -> analysis
 proc ::jitc::tcl::codegen::module {procs infos} {
     variable lits {}; variable ulits {}; variable inlineMode
+    # specialized variants (analysis Specialize): only the typed C function
+    dict for {name info} $infos {
+        if {[dict exists $info vP]} { dict set procs $name [dict get $info vP] }
+    }
     set inlineMode [InlineModes $procs $infos]
     set c ""
     dict for {fq P} $procs {
@@ -2546,7 +2550,7 @@ proc ::jitc::tcl::codegen::module {procs infos} {
         set i [dict get $P idx]
         append bodies "/* ---- $fq ---- */\n"
         append bodies [proc1 $i $P [dict get $infos $fq] $infos $procs]
-        append bodies [entry $i $P [dict get $infos $fq ret]]
+        if {![dict exists $P variant]} { append bodies [entry $i $P [dict get $infos $fq ret]] }
     }
     # literal table (filled while generating the bodies)
     set nl [dict size $lits]

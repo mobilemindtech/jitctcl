@@ -462,6 +462,8 @@ proc ::jitc::tcl::Report {fq} {
         lassign $res kind name
         if {$kind ni {call xcall escape builtin}} continue   ;# math functions, variable links
         set line [lindex [frontend::where [dict get $P bc] $pc] 0]
+        # a specialized variant (fq%int,..) is a call of fq
+        if {$kind eq "call"} { set name [lindex [split $name %] 0] }
         lappend calls [dict create line $line kind [dict get {call direct xcall module escape tcl builtin tcl} $kind] command $name]
     }
     set calls [lsort -command {apply {{a b} {expr {[dict get $a line] - [dict get $b line]}}}} $calls]
