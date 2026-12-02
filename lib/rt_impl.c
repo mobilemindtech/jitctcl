@@ -56,8 +56,25 @@ JT_FN int jt_err_overflow(Tcl_Interp *interp) {
 }
 
 /* the error leaves a jit::proc: a line of the stack trace */
-JT_FN void jt_errinfo(Tcl_Interp *interp, const char *fq) {
-    Tcl_AppendObjToErrorInfo(interp, Tcl_ObjPrintf("\n    (jit::proc \"%s\")", fq));
+/* the end of errorInfo of an error out of a procedure, as Tcl's procedure
+ * epilogue writes it (line: of the command, 0 unknown) */
+JT_FN void jt_errinfo(Tcl_Interp *interp, const char *fq, int line) {
+    if (line > 0) Tcl_AppendObjToErrorInfo(interp, Tcl_ObjPrintf("\n    (procedure \"%s\" line %d)", fq, line));
+    else Tcl_AppendObjToErrorInfo(interp, Tcl_ObjPrintf("\n    (procedure \"%s\")", fq));
+}
+
+/* an error in command cmd (its first 150 characters, len bytes in all) at
+ * line of the body: errorInfo gets "while executing"/"invoked from within"
+ * and the command, as Tcl's bytecode logs it (Tcl_LogCommandInfo counts the
+ * line from the newlines before the command: line-1 of them).  The line */
+JT_FN int jt_logcmd(Tcl_Interp *interp, const char *cmd, Tcl_Size len, int line) {
+    size_t n = strlen(cmd);
+    char *buf = Tcl_Alloc((size_t)line + n);
+    memset(buf, '\n', (size_t)line - 1);
+    memcpy(buf + line - 1, cmd, n + 1);
+    Tcl_LogCommandInfo(interp, buf, buf + line - 1, len);
+    Tcl_Free(buf);
+    return line;
 }
 
 /* lset on a local list variable *vp (set), then stored back: changed in
@@ -420,7 +437,7 @@ static int jt_badcode(Tcl_Interp *interp, int rc, Tcl_Obj *cmd) {
 }
 
 JT_FN int jt_escape(Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[], Tcl_Obj **res) {
-    int rc = Tcl_EvalObjv(interp, objc, objv, 0);
+    int rc = Tcl_EvalObjv(interp, objc, objv, TCL_EVAL_NOERR);
     if (rc == TCL_OK) {
         *res = Tcl_GetObjResult(interp);
         Tcl_IncrRefCount(*res);
@@ -467,7 +484,7 @@ static int jt_here_run(Tcl_Interp *interp, JtHere *h) {
     /* the frame's variables hold the only references the jit::proc had
      * (moved in by the caller): the command can change them in place */
     for (i = 0; i < h->nin; i++) if (h->in[2*i+1]) { Tcl_DecrRefCount(h->in[2*i+1]); h->in[2*i+1] = NULL; }
-    h->code = Tcl_EvalObjv(interp, h->objc, h->objv, 0);
+    h->code = Tcl_EvalObjv(interp, h->objc, h->objv, TCL_EVAL_NOERR);
     if (h->code != TCL_ERROR) {
         h->res = Tcl_GetObjResult(interp);
         Tcl_IncrRefCount(h->res);

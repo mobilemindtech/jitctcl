@@ -288,8 +288,9 @@ as Tcl, or it fails loudly.**
   string map, lsort) runs at about interpreter speed, sometimes a little
   slower when it passes variables by name in a loop.
 - **Missing pieces.** These include `dict update`/`dict with`,
-  debugging information
-  that maps machine code back to Tcl lines, and builds for macOS, Windows,
+  source-level debugging of compiled code (gdb sees no line information;
+  `errorInfo` and `perf` profiles do name the Tcl commands and procedures),
+  and builds for macOS, Windows,
   and non-x86_64 platforms.
 - **A transparent JIT** that compiles ordinary `proc`s without being asked
   would need hooks in the Tcl core. It is out of scope; jitc-tcl deliberately

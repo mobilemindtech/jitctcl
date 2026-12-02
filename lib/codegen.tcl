@@ -115,10 +115,19 @@ proc ::jitc::tcl::codegen::slot {d t} {
 }
 # Inside a catch range (curCatch: its index), error exits go to the range's
 # handler instead of the function's: E_out -> E_out_c<i>, E_ovf -> E_ovf_c<i>...
+# Within a command of the body (curCmd), an error exit is the command's own
+# label, <exit>_k<cmd>, which logs the command and its line in errorInfo as
+# Tcl's bytecode does (§39) and goes on to the exit.
 proc ::jitc::tcl::codegen::label {name} {
-    variable labels; variable curCatch
-    if {[info exists curCatch] && $curCatch ne "" && $name in {E_out E_ovf E_div0 E_dom E_nshift E_zpow}} {
-        set name ${name}_c$curCatch
+    variable labels; variable curCatch; variable curCmd; variable errk
+    if {$name in {E_out E_ovf E_div0 E_dom E_nshift E_zpow}} {
+        if {[info exists curCatch] && $curCatch ne ""} { set name ${name}_c$curCatch }
+        if {[info exists curCmd] && $curCmd ne ""} {
+            set k ${name}_k$curCmd
+            dict set errk $k [list $name $curCmd]
+            dict set labels $k 1
+            return $k
+        }
     }
     dict set labels $name 1
     return $name
@@ -456,6 +465,9 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     variable curPc ""
     variable abn
     variable tailObj {}; set tailSelf 0; set tailDefer 0
+    variable curCmd ""; variable errk {}
+    # the commands of the body, for errorInfo: index -> {line text}
+    set cmdl [dict get $P bc cmds]
     set catchBase {}        ;# catch index -> stack depth at its beginCatch
     set bc [dict get $P bc]
     set lits_ [dict get $bc lits]
@@ -524,6 +536,13 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         set fall 1          ;# instruction falls through to the next one
         set curCatch [::jitc::tcl::analyze::CatchAt $bc $pc]
         set curPc $pc
+        # the innermost command around pc
+        set curCmd ""; set bl inf; set ci 0
+        foreach cm $cmdl {
+            lassign $cm cf ct
+            if {$pc >= $cf && $pc <= $ct && $ct - $cf < $bl} { set curCmd $ci; set bl [expr {$ct - $cf}] }
+            incr ci
+        }
         set c ""
         switch -- $op {
             linked {
@@ -1394,6 +1413,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     set linkvars {}
     if {[dict size $catchBase]} { append cc "  int _jtcode = TCL_OK;\n" }
     if {[dict exists $labels X_out]} { append cc "  int _jtx = TCL_OK;\n" }
+    if {[dict size $errk]} { append cc "  int _jtl = 0;\n" }
     dict for {v t} $localT {
         if {$t eq "none"} continue
         if {$t eq "link"} {
@@ -1484,6 +1504,21 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                                 [lmap v [dict keys $iters] {set _ "if (v$v) Tcl_DictObjDone(&ds$v);"}] \
                                 [lmap o $objvars {set _ "JT_DROP($o);"}]] " "]
 
+    # per-command error exits: the error (for the specific exits), the
+    # command logged, then the exit
+    set curCmd ""
+    set errfn {E_ovf jt_err_overflow E_div0 jt_err_divzero E_dom jt_err_domain
+               E_nshift jt_err_negshift E_zpow jt_err_zeropow}
+    dict for {k tc} $errk {
+        lassign $tc target ci
+        lassign [lindex $cmdl $ci] - - sfrom script
+        set line [expr {[regexp -all \n [string range [dict get $bc body] 0 $sfrom-1]] + 1}]
+        set exit [regsub {^E_\w+?(_c\d+)?$} $target {E_out\1}]
+        regexp {^(E_[a-z0-9]+)} $target -> kind
+        set call [expr {$kind ne "E_out" ? "[dict get $errfn $kind](interp); " : ""}]
+        append cc "$k: ${call}_jtl = jt_logcmd(interp, [cstr [string range $script 0 149]], [string length [TclUtf $script]], $line); goto $exit;\n"
+        dict set labels $exit 1
+    }
     foreach {lab fn} {E_ovf jt_err_overflow E_div0 jt_err_divzero E_dom jt_err_domain
                       E_nshift jt_err_negshift E_zpow jt_err_zeropow} {
         if {[dict exists $labels $lab]} { append cc "$lab: $fn\(interp); goto E_out;\n"; dict set labels E_out 1 }
@@ -1504,7 +1539,13 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     }
     if {[dict exists $labels Q_ok]} { append cc "Q_ok: $cleanup return TCL_OK;\n" }
     if {[dict exists $labels X_out]} { append cc "X_out: $cleanup return _jtx;\n" }
-    if {[dict exists $labels E_out]} { append cc "E_out: jt_errinfo(interp, [cstr [dict get $P fq]]); $cleanup return TCL_ERROR;\n" }
+    if {[dict exists $labels E_out]} {
+        # Tcl names the procedure as it was called; a global one, mostly
+        # without the ::
+        set pn [dict get $P fq]
+        if {[string match ::* $pn] && [string first :: [string range $pn 2 end]] < 0} { set pn [string range $pn 2 end] }
+        append cc "E_out: jt_errinfo(interp, [cstr $pn], [expr {[dict size $errk] ? "_jtl" : 0}]); $cleanup return TCL_ERROR;\n"
+    }
     append cc "}\n\n"
     # Every Tcl_Obj* of the function lives in one array in memory, not in
     # variables: the error exits (E_out, reached from hundreds of checks)

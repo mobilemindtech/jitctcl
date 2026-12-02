@@ -498,4 +498,44 @@ test tail-1.3 {tailcall inside catch is refused} -body {
     list [catch {::tcl3::f} m] [lindex [split $m \n] 0]
 } -result {1 {jit::proc ::tcl3::f: tailcall inside catch/try is not supported}}
 
+test errinfo-1.1 {errorInfo as Tcl writes it: the command, its line, the procedure} -body {
+    set defs {
+        proc inner {x} {
+            set y 1
+            error "bad $x"
+        }
+        proc viaescape {} {
+            set x 1
+            ::eii::helper $x
+        }
+        proc direct {} {
+            set x 2
+            inner $x
+        }
+        proc own {} {
+            set x 1
+            set y [expr {$x / 0}]
+        }
+        proc caught {} {
+            set r [catch {inner 3} m o]
+            list $r [dict get $o -errorinfo]
+        }
+    }
+    namespace eval ::eii $defs
+    proc ::eii::helper {x} { error "helper $x" }
+    namespace eval ::eij [string map {"proc " "jit::proc "} $defs]
+    proc ::eij::helper {x} { error "helper $x" }
+    set bad {}
+    foreach p {viaescape direct own caught} {
+        catch {::eij::$p}   ;# compiles the module (the first call goes through a stub)
+        set a [list [catch {::eii::$p} m o] $m [dict getdef $o -errorinfo -]]
+        set b [list [catch {::eij::$p} m o] $m [dict getdef $o -errorinfo -]]
+        # the procedure is named qualified (Tcl: as it was called)
+        set a [regsub -all {\(procedure "[:\w]*::} $a {(procedure "}]
+        set b [regsub -all {\(procedure "[:\w]*::} [string map {::eij:: ::eii::} $b] {(procedure "}]
+        if {$b ne $a} { lappend bad $p $a $b }
+    }
+    set bad
+} -result {}
+
 cleanupTests

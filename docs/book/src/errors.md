@@ -3,8 +3,13 @@
 The goal is that compiled code behaves exactly like the interpreted code.
 Runtime errors use Tcl's messages and `errorCode`s: `expected integer but
 got "abc"`, `can't read "x": no such variable`, `index "5" out of range`,
-and so on. Every error that leaves a compiled procedure adds a line
-`(jit::proc "name")` to `errorInfo`.
+and so on. `errorInfo` is written as Tcl writes it: the command that
+failed (`while executing "expr {$a / $b}"`), each enclosing call
+(`invoked from within "inner $x"`), and `(procedure "name" line N)` with
+the line of the command in the procedure's body. One difference: the
+procedure is named by its qualified name (`::ns::inner`), where Tcl uses
+the name it was called by (`inner`). The first call of a procedure, which
+compiles its module, adds one more `invoked from within` line.
 
 There are a few deliberate exceptions, listed below.
 

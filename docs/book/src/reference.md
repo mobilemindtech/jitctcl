@@ -89,6 +89,7 @@ Otherwise, sets options.
 | `-opt` | `-O2` | backend optimization level (`-O0` … `-O2`) |
 | `-backend` | `mir` | `mir` (libjtmir) or `jitc` (the jitc package), if available |
 | `-cache` | see below | directory of the compile cache; `""` keeps it in memory only |
+| `-perfmap` | `0` | `1`: write `/tmp/perf-PID.map`, so Linux `perf` names compiled code (see [Profiling](performance.md#profiling)); `mir` backend |
 
 ## jit::cache
 
@@ -137,3 +138,4 @@ it, and on Windows, only `us` is returned. `malloc` is glibc only.
 | `JT_CACHE` | default compile cache directory (`""`: none on disk); the tests use none unless it is set |
 | `JITC_PATH` | where the tests and benchmarks look for the jitc package |
 | `JT_LINT` | `1`: the tests also compile the generated C with `gcc -Wall` |
+| `JT_PERFMAP` | `1`: `jit::configure -perfmap 1` at package load |

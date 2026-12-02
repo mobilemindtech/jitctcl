@@ -123,7 +123,7 @@ JT_FN Tcl_WideInt jt_wide_of(double d);
 /* ---- errors (cold paths, not inlined) ---- */
 
 JT_FN int jt_err_overflow(Tcl_Interp *interp);
-JT_FN void jt_errinfo(Tcl_Interp *interp, const char *fq);
+JT_FN void jt_errinfo(Tcl_Interp *interp, const char *fq, int line);
 /* boolean from an object.  Tcl 9.1 dropped the stub slot of the old
  * int-pointer getter, which <tcl.h> turns into a macro over
  * Tcl_GetBoolFromObj (present in 9.0 too); the flags argument is the size
@@ -360,6 +360,7 @@ JT_FN int jt_return_imm(Tcl_Interp *interp, Tcl_Obj *value, Tcl_Obj *opts, int c
 JT_FN int jt_callcode(Tcl_Interp *interp, int rc);
 JT_FN int jt_tailcall(Tcl_Interp *interp, Tcl_Obj *ns, Tcl_Obj **pend, Tcl_Size objc, Tcl_Obj *const objv[]);
 JT_FN int jt_tail_eval(Tcl_Interp *interp, Tcl_Obj *cmd, int nr);
+JT_FN int jt_logcmd(Tcl_Interp *interp, const char *cmd, Tcl_Size len, int line);
 JT_FN int jt_tailcall_list(Tcl_Interp *interp, Tcl_Obj **pend, Tcl_Obj *l);
 JT_FN void *jt_cmd_proc(Tcl_Interp *interp, Tcl_Obj *name);
 /* local arrays: a private Tcl array per call */

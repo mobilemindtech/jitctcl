@@ -77,6 +77,24 @@ How to read this table:
   procedures in 3–4 s, and loads them from the
   [compile cache](writing.md#the-compile-cache) in 0.9 s on later runs.
 
+## Profiling
+
+With `jit::configure -perfmap 1` (or `JT_PERFMAP=1` in the environment),
+each function the backend generates is listed in `/tmp/perf-PID.map`,
+the file Linux `perf` reads for JIT code. Profiles then name compiled
+procedures, their specialized variants, and their Tcl entry points:
+
+```
+$ JT_PERFMAP=1 perf record tclsh app.tcl
+$ perf report --stdio
+    57.83%  tclsh9.0  [JIT] tid 190063  [.] ::pm::sq%int
+    20.41%  tclsh9.0  [JIT] tid 190063  [.] ::pm::run
+     1.38%  tclsh9.0  libtcl9.0.so      [.] CreateHashEntry
+```
+
+Code loaded before the option was set is not listed. Remove the map files
+when done; perf does not.
+
 ## Making code fast
 
 `jit::memtime` (see the [reference](reference.md#jitmemtime)) reports the

@@ -10,6 +10,7 @@
  *   jtmir::dump code                 MIR of code (after the jump peephole)
  *   jtmir::info                      {units N peepholes N}
  *   jtmir::memtime script ?count?    time plus allocations (jit::memtime)
+ *   jtmir::perfmap ?bool?            write /tmp/perf-PID.map (Linux perf)
  *
  * A unit is one MIR context: the compiled module and its machine code. It
  * lives while its handle or any command bound to it exists; the last
@@ -34,6 +35,7 @@
 #endif
 #if !defined(_WIN32)
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 #include "mir-gen.h"
 #include "c2mir/c2mir.h"
@@ -111,7 +113,37 @@ static void *Resolve(const char *name) {
  * fully unrolled) takes 7 s at -O2 and 1.5 s at -O1.  A function above `big`
  * instructions is generated at -O1 at most.  The level is chosen when the
  * function is generated (on its first call, when lazy). */
-typedef struct { int level, big; } Level;
+typedef struct { int level, big; Tcl_Obj *names; } Level;
+
+/* perf map (/tmp/perf-PID.map): one line per generated function, "start
+ * size name", for Linux perf to name JIT code.  names: C function name ->
+ * the name to show (jtmir::compile -names); the size is how far the code
+ * holder's free pointer moved past the function's code */
+static FILE *perfMap;
+TCL_DECLARE_MUTEX(perfLock)
+
+static void PerfEntry(MIR_context_t ctx, MIR_item_t item, Tcl_Obj *names) {
+    const char *cn = item->u.func->name, *shown = cn;
+    uint8_t *start = item->u.func->machine_code, *end;
+    Tcl_Obj *v = NULL, *k;
+    size_t size;
+    if (!perfMap || !start) return;
+    end = _MIR_get_new_code_addr(ctx, 0);
+    size = end > start && (size_t)(end - start) < ((size_t)1 << 24) ? (size_t)(end - start) : 64;
+    if (names) {
+        k = Tcl_NewStringObj(cn, -1);
+        Tcl_IncrRefCount(k);
+        if (Tcl_DictObjGet(NULL, names, k, &v) == TCL_OK && v) shown = Tcl_GetString(v);
+        Tcl_DecrRefCount(k);
+    }
+    Tcl_MutexLock(&perfLock);
+    if (perfMap) {
+        fprintf(perfMap, "%lx %lx %s%s\n", (unsigned long)(uintptr_t)start, (unsigned long)size,
+                v ? "" : "jtmir:", shown);
+        fflush(perfMap);
+    }
+    Tcl_MutexUnlock(&perfLock);
+}
 
 static Tcl_HashTable *Levels(void) {
     ThreadState *ts = State();
@@ -121,17 +153,24 @@ static Tcl_HashTable *Levels(void) {
 
 static void ForgetLevel(MIR_context_t ctx) {
     Tcl_HashEntry *e = Tcl_FindHashEntry(Levels(), (char *)ctx);
-    if (e) { Tcl_Free(Tcl_GetHashValue(e)); Tcl_DeleteHashEntry(e); }
+    if (e) {
+        Level *l = Tcl_GetHashValue(e);
+        if (l->names) Tcl_DecrRefCount(l->names);
+        Tcl_Free(l);
+        Tcl_DeleteHashEntry(e);
+    }
 }
 
 static void *GenSized(MIR_context_t ctx, MIR_item_t item) {
     Tcl_HashEntry *e = Tcl_FindHashEntry(Levels(), (char *)ctx);
     int level = 2;
+    Tcl_Obj *names = NULL;
     if (e) {
         Level *l = Tcl_GetHashValue(e);
         long n = 0;
         MIR_insn_t i;
         level = l->level;
+        names = l->names;
         if (level > 1 && l->big > 0) {
             for (i = DLIST_HEAD(MIR_insn_t, item->u.func->insns); i != NULL && n <= l->big; i = DLIST_NEXT(MIR_insn_t, i)) n++;
             if (n > l->big) level = 1;
@@ -139,6 +178,7 @@ static void *GenSized(MIR_context_t ctx, MIR_item_t item) {
     }
     MIR_gen_set_optimize_level(ctx, (unsigned)level);
     MIR_gen(ctx, item);
+    PerfEntry(ctx, item, names);
     return item->u.func->machine_code;
 }
 
@@ -327,7 +367,7 @@ static int MirReader(MIR_context_t ctx) {
  * mirOut, the binary MIR of the compiled C (after the peephole) is returned
  * there, for a cache */
 static MIR_context_t Compile(Tcl_Interp *interp, const char *code, Tcl_Size mirLen, Tcl_Obj **mirOut,
-                             int level, int lazy, int peephole, int big, long *peepholes) {
+                             int level, int lazy, int peephole, int big, long *peepholes, Tcl_Obj *names) {
     ThreadState *ts = State();
     jmp_buf saved;
     MIR_context_t ctx;
@@ -402,7 +442,8 @@ loaded:
     {
         Level *l = Tcl_Alloc(sizeof *l);
         int isNew;
-        l->level = level; l->big = big;
+        l->level = level; l->big = big; l->names = names;
+        if (names) Tcl_IncrRefCount(names);
         Tcl_SetHashValue(Tcl_CreateHashEntry(Levels(), (char *)ctx, &isNew), l);
     }
     phase = 1;
@@ -421,7 +462,7 @@ static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const obj
     MIR_context_t ctx;
     Unit *u;
     char handle[32];
-    Tcl_Obj *mirVar = NULL, *mirOut = NULL;
+    Tcl_Obj *mirVar = NULL, *mirOut = NULL, *names = NULL;
     const char *code;
     Tcl_Size mirLen = -1;
     if (objc < 2 || objc % 2) {
@@ -434,8 +475,9 @@ static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const obj
                  : strcmp(o, "-peephole") == 0 ? &peephole : strcmp(o, "-big") == 0 ? &big
                  : strcmp(o, "-mir") == 0 ? &mir : NULL;
         if (strcmp(o, "-mirout") == 0) { mirVar = objv[i+1]; continue; }
+        if (strcmp(o, "-names") == 0) { names = objv[i+1]; continue; }
         if (!dst) {
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad option \"%s\": must be -O, -lazy, -peephole, -big, -mir or -mirout", o));
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad option \"%s\": must be -O, -lazy, -peephole, -big, -mir, -mirout or -names", o));
             return TCL_ERROR;
         }
         if ((dst == &level || dst == &big ? Tcl_GetIntFromObj(interp, objv[i+1], dst)
@@ -449,7 +491,7 @@ static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const obj
     } else {
         code = Tcl_GetString(objv[1]);
     }
-    ctx = Compile(interp, code, mirLen, mirVar && !mir ? &mirOut : NULL, level, lazy, peephole, big, &d->peepholes);
+    ctx = Compile(interp, code, mirLen, mirVar && !mir ? &mirOut : NULL, level, lazy, peephole, big, &d->peepholes, names);
     if (!ctx) return TCL_ERROR;
     if (mirOut && !Tcl_ObjSetVar2(interp, mirVar, NULL, mirOut, TCL_LEAVE_ERR_MSG)) {
         Tcl_DecrRefCount(mirOut);
@@ -561,6 +603,27 @@ static int DumpCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
     return TCL_OK;
 }
 
+static int PerfMapCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    int on;
+    char path[64];
+    (void)cd;
+    if (objc > 2) { Tcl_WrongNumArgs(interp, 1, objv, "?bool?"); return TCL_ERROR; }
+    if (objc == 2) {
+        if (Tcl_GetBooleanFromObj(interp, objv[1], &on) != TCL_OK) return TCL_ERROR;
+        Tcl_MutexLock(&perfLock);
+        if (on && !perfMap) {
+            snprintf(path, sizeof path, "/tmp/perf-%ld.map", (long)getpid());
+            perfMap = fopen(path, "a");
+        } else if (!on && perfMap) {
+            fclose(perfMap);
+            perfMap = NULL;
+        }
+        Tcl_MutexUnlock(&perfLock);
+    }
+    Tcl_SetObjResult(interp, Tcl_NewBooleanObj(perfMap != NULL));
+    return TCL_OK;
+}
+
 static int InfoCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     InterpData *d = cd;
     (void)objc; (void)objv;
@@ -668,5 +731,6 @@ DLLEXPORT int Jtmir_Init(Tcl_Interp *interp) {
     getMemInfo = (void (*)(Tcl_DString *))dlsym(RTLD_DEFAULT, "Tcl_GetMemoryInfo");
 #endif
     Tcl_CreateObjCommand(interp, "::jtmir::memtime", MemTimeCmd, NULL, NULL);
+    Tcl_CreateObjCommand(interp, "::jtmir::perfmap", PerfMapCmd, NULL, NULL);
     return Tcl_PkgProvide(interp, PACKAGE_NAME, PACKAGE_VERSION);
 }

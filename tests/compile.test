@@ -258,4 +258,17 @@ test memtime-1.1 {jit::memtime: time and allocations, script in the caller's fra
     list [::mtp] [expr {![dict exists $r allocs] || [dict get $r allocs] > 100}] [catch {jit::memtime {error boom}} m] $m
 } -result {{8 1} 1 1 boom}
 
+testConstraint perfmapOk [expr {[info commands ::jtmir::perfmap] ne "" && $tcl_platform(os) eq "Linux" && [dict get $::jitc::tcl::config -backend] eq "mir"}]
+test perfmap-1.1 {jit::configure -perfmap: compiled functions named in /tmp/perf-PID.map} -constraints perfmapOk -body {
+    set f /tmp/perf-[pid].map
+    set had [file exists $f]
+    jit::configure -perfmap 1
+    namespace eval ::pmt { jit::proc sq {x:int} { expr {$x * $x} } }
+    ::pmt::sq 3
+    jit::configure -perfmap 0
+    set h [open $f]; set d [read $h]; close $h
+    if {!$had} { file delete $f }
+    list [regexp {(?n)^[0-9a-f]+ [0-9a-f]+ ::pmt::sq$} $d] [regexp {(?n)^[0-9a-f]+ [0-9a-f]+ ::pmt::sq \(entry\)$} $d]
+} -result {1 1}
+
 cleanupTests

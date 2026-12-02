@@ -15,7 +15,7 @@ namespace eval ::jitc::tcl {
     variable dir [file dirname [file normalize [info script]]]
     variable registry {}      ;# fq -> dict {sig ns module}
     variable modules {}       ;# module -> dict {procs {fq ...} state stubs|compiled|interp csrc {} infos {} cdef {}}
-    variable config {-enable 1 -onfail error -opt -O2 -backend mir}
+    variable config {-enable 1 -onfail error -opt -O2 -backend mir -perfmap 0}
     # backends, in order of preference:
     #   mir   libjtmir (native/, built on MIR's c2mir), next to this file
     #   jitc  the jitc package (libslimcc + MIR), if installed
@@ -88,6 +88,15 @@ proc ::jit::configure {args} {
     if {[llength $args] == 1} { return [dict get $config [lindex $args 0]] }
     foreach {k v} $args {
         if {![dict exists $config $k]} { return -code error "unknown option \"$k\": must be [join [dict keys $config] {, }]" }
+        if {$k eq "-perfmap"} {
+            # /tmp/perf-PID.map for Linux perf: functions generated from now on
+            if {![string is boolean -strict $v]} { return -code error "expected boolean but got \"$v\"" }
+            if {[info commands ::jtmir::perfmap] eq ""} {
+                if {$v} { return -code error "-perfmap needs libjtmir (the mir backend)" }
+            } else {
+                ::jtmir::perfmap $v
+            }
+        }
         dict set config $k $v
     }
 }
@@ -294,13 +303,23 @@ proc ::jitc::tcl::CompileModule {module} {
         dict set modules $module csrc $csrc
         # compile (and resolve every entry point) before replacing any command
         if {$backend eq "mir"} {
+            # names of the C functions, for profilers (jit::configure -perfmap)
+            set names {}
+            dict for {fq P} $procs {
+                set i [dict get $P idx]
+                dict set names JT$i $fq
+                foreach e {JTC JTN JTB} { dict set names $e$i "$fq (entry)" }
+            }
+            dict for {nm inf} $infos {
+                if {[dict exists $inf vP]} { dict set names JT[dict get $inf vP idx] $nm }
+            }
             set h ""
             if {$entry ne "" && [dict get $entry mir] ne ""} {
                 # binary MIR from the cache: no C compiler
-                catch {set h [jtmir::compile [dict get $entry mir] -mir 1 -O $level]}
+                catch {set h [jtmir::compile [dict get $entry mir] -mir 1 -O $level -names $names]}
             }
             if {$h eq ""} {
-                set h [jtmir::compile [dict get $cdef code] -O $level -mirout mir]
+                set h [jtmir::compile [dict get $cdef code] -O $level -mirout mir -names $names]
                 # a new entry, or one whose MIR did not load (rewritten)
                 set deps [expr {$entry eq "" ? $analyze::deps : [dict get $entry deps]}]
                 CachePut $key [dict create deps $deps infos $infos csrc $csrc mir $mir]
@@ -506,6 +525,11 @@ proc ::jitc::tcl::Dump {what fq} {
         }
         default { return -code error "bad dump type \"$what\": must be c, mir or types" }
     }
+}
+
+# $JT_PERFMAP=1: jit::configure -perfmap 1 from the start
+if {[info exists ::env(JT_PERFMAP)] && [string is true -strict $::env(JT_PERFMAP)]} {
+    catch {jit::configure -perfmap 1}
 }
 
 package provide jitc::tcl 0.1

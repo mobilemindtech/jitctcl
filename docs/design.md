@@ -1809,3 +1809,44 @@ frame de quem chama, como no `time`).
   threads, Windows) só o tempo é dado.
 - glibc: `mallinfo2().uordblks` antes e depois, para os blocos acima de
   16 KB, que o Tcl pede direto ao malloc.
+
+## 39. errorInfo como o do Tcl
+
+Antes, um erro saindo de um jit::proc só acrescentava `(jit::proc
+"nome")`; os escapes acrescentavam as palavras já avaliadas (`invoked from
+within "inner 1"`, do `Tcl_EvalObjv`). Agora o errorInfo é o do bytecode:
+
+- Cada saída de erro dentro de um comando do corpo é um rótulo do
+  comando, `<saída>_k<cmd>` (`label` usa `curCmd`, o comando mais interno
+  em volta do pc). Lá: a mensagem (para `E_ovf` etc.), depois
+  `_jtl = jt_logcmd(interp, texto, bytes, linha)` e o salto para a saída
+  (`E_out` ou o tratador do catch: o errorInfo de um erro pego também tem
+  o comando, como no Tcl). Nenhum custo no caminho sem erro: só rótulos a
+  mais no fim da função.
+- `jt_logcmd` chama o `Tcl_LogCommandInfo` público ("while executing" na
+  primeira vez, "invoked from within" depois; respeita
+  `ERR_ALREADY_LOGGED`; corta em 150 caracteres). A linha é contada pelo
+  Tcl a partir de um script feito de linha-1 quebras de linha + o
+  comando, sem guardar o corpo inteiro no módulo.
+- `E_out` acrescenta `(procedure "nome" line N)` (o epílogo do proc do
+  Tcl). O nome é o qualificado, sem o `::` inicial para procs globais: a
+  função C não sabe como foi chamada.
+- Os escapes passam `TCL_EVAL_NOERR` ao `Tcl_EvalObjv` (`jt_escape`,
+  `jt_here_run`): as palavras não são registradas, e o comando de origem
+  é registrado pelo rótulo, como faz o bytecode (que invoca com o mesmo
+  flag).
+
+Limite: o jit não consegue limpar `ERR_ALREADY_LOGGED` (interno) depois de
+registrar, como o bytecode faz; só importa quando um erro chega com o
+flag ligado (`return -code error -errorinfo ...`).
+
+## 40. perf map
+
+`jit::configure -perfmap 1` (ou `JT_PERFMAP=1`) abre `/tmp/perf-PID.map`
+(`jtmir::perfmap`), e o `GenSized` do jtmir escreve uma linha por função
+gerada: início, tamanho e nome. O tamanho é quanto o ponteiro livre do
+code holder do MIR andou (`_MIR_get_new_code_addr(ctx, 0)` depois do
+`MIR_gen` menos `machine_code`). O nome vem de `jtmir::compile -names`
+(`JT<i>` → nome qualificado ou da variante, `JTC/JTN/JTB<i>` → "nome
+(entry)"). Com a geração preguiçosa, cada função entra no mapa na primeira
+chamada. DWARF para gdb (o MIR não gera) fica de fora.
