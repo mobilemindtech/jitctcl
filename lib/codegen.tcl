@@ -1164,8 +1164,12 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                     mathfunc { append c [Mathfunc [lindex $res 1] $argv $base] }
                     call { append c [Call [lindex $res 1] $argv $base $infos $procs] }
                     xcall - escape {
-                        append c [Escape $res $base [list $base [lindex $stack $base]] $argv [dict get $P ns] {} \
-                            [dict getdef [dict get $info mirrors] $pc {}] $P]
+                        if {[lindex $res 0] eq "escape" && [lindex $res 2 0] eq "cmd"} {
+                            append c [VFormC $res $base [list $base [lindex $stack $base]] $argv [dict get $P ns] $P]
+                        } else {
+                            append c [Escape $res $base [list $base [lindex $stack $base]] $argv [dict get $P ns] {} \
+                                [dict getdef [dict get $info mirrors] $pc {}] $P]
+                        }
                     }
                     upvarStk { append c [UpvarStk $res $base $stack] }
                     builtin {
@@ -2373,6 +2377,50 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
         default { append c "    [slot $base obj] = _r;\n" }
     }
     append c "  \}\n"
+    return $c
+}
+
+# regexp/regsub in value form (analysis VForm): `regexp -inline ...` or
+# `regsub ...` without the variable names, then the locals set from the
+# result.  regexp: element k of the match list to the k-th name ("" or
+# {-1 -1} past the subexpressions), nothing on no match; the result is 1/0.
+# regsub: the string to its variable (the count is discarded).
+proc ::jitc::tcl::codegen::VFormC {res base cmdkv argv ns P} {
+    set vf [lindex $res 2]
+    set first [dict get $vf first]
+    set keep [lrange $argv 0 $first-1]
+    set names [lrange $argv $first end]
+    set extra {}
+    foreach av $names { lappend extra {*}$av }
+    set regexp [expr {[dict get $vf cmd] eq "regexp"}]
+    if {$regexp} { set keep [linsert $keep 0 [list -1 [::jitc::tcl::analyze::V obj text -inline]]] }
+    # the builtin itself, called without a frame: the value forms use no
+    # variables and resolve no names
+    lappend extra {*}$cmdkv
+    set c [Escape [list builtin ::[dict get $vf cmd] obj] $base "" $keep $ns $extra {} $P]
+    set r [slot $base obj]; set i [slot $base int]
+    if {$regexp} {
+        set none [lit [expr {[dict get $vf indices] ? "-1 -1" : ""}]]
+        append c "  \{ Tcl_Size _n; Tcl_Obj **_e; Tcl_ListObjGetElements(NULL, $r, &_n, &_e);
+"
+        append c "    if (_n > 0) \{"
+        set k 0
+        foreach v [dict get $vf vars] {
+            if {$v >= 0} {
+                append c " JT_OSET(v$v, $k < _n ? _e\[$k\] : $none);[string trim [RefreshVar $v]]"
+            }
+            incr k
+        }
+        append c " \}
+    $i = _n > 0; Tcl_DecrRefCount($r); \}
+"
+    } else {
+        set v [lindex [dict get $vf vars] 0]
+        if {$v >= 0} { append c "  JT_OSET(v$v, $r);[string trim [RefreshVar $v]]
+" }
+        append c "  Tcl_DecrRefCount($r); $i = 0;
+"
+    }
     return $c
 }
 

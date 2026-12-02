@@ -51,6 +51,12 @@ compiler **mirrors** them:
 4. It reads the variables back, including variables the command created or
    unset, and also after an error.
 
+`regexp` and `regsub` skip the mirroring when their options and variable
+names are literal and the names are plain locals: the compiler calls the
+value form (`regexp -inline ...`, or `regsub` without the variable name)
+with no frame, and sets the locals from the result. For `regsub` this needs
+its count to be unused (the usual `regsub ... line` statement).
+
 Commands whose variable names are computed (`set $name`, `eval $script`,
 `subst $text`, `expr $e`) mirror **all** locals, because any of them could
 be named. This is correct but slower, and it forces those locals to be

@@ -66,9 +66,9 @@ How to read this table:
   the masks.
 - **Code that mostly calls Tcl commands gains little.** json and csv spend
   their time in `regexp`, `string map`, `split`, and `lsort`, which run the
-  same C code either way. csv is slightly slower: it passes variables by
-  name to `regexp`/`regsub` in its inner loop, and each call has to mirror
-  the variables into a frame.
+  same C code either way: profiled, both spend most of their time in Tcl's
+  regular expression engine. json's parser procedures also pass variables
+  by name with `upvar`, so they stay interpreted.
 - **Compile time is paid once per module**, and then once per program
   change: it is usually well under a second; `statistics` compiles 164
   procedures in 3.2 s, and loads them from the
@@ -86,9 +86,10 @@ How to read this table:
    a list of objects.
 4. **Put procedures that call each other in the same module.** Calls inside
    a module are C calls; calls across modules go through the Tcl command.
-5. **Avoid passing locals by name in loops** (`scan ... v`, `regexp ...
-   match`, computed names, `eval`). They work, but each call mirrors the
-   variables into a temporary frame.
+5. **Avoid passing locals by name in loops** (`scan ... v`, computed
+   names, `eval`). They work, but each call mirrors the variables into a
+   temporary frame. `regexp`/`regsub` with literal variable names are the
+   exception (see [variables passed by name](calls.md#variables-passed-by-name)).
 6. **Mask modular arithmetic early.** `& 0xFFFFFFFF` right after the
    operation keeps the computation in 64-bit registers and avoids the
    overflow error.

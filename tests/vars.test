@@ -293,4 +293,40 @@ test mirror-1.4 {a local both read as an operand and written by name (regsub $s 
     ::mv3 abcabc
 } -result -
 
+test vform-1.1 {regexp/regsub value forms: match, no match, -indices, extra and unread variables} -body {
+    difftest vf1 {s} - {
+        set r {}
+        if {[regexp {(\d+)-(\d+)} $s -> a b]} { lappend r $a $b } else { lappend r none }
+        regexp -indices -start 1 -- {(x)|(y)} $s all p q extra
+        lappend r [info exists all] [expr {[info exists p] ? "$p $q $extra" : "-"}]
+        regexp -nocase -- {^(A)(B)?} $s m1 m2 m3 m4
+        lappend r [expr {[info exists m1] ? [list $m1 $m2 $m3 $m4] : "-"}]
+        regsub -all {\d} $s N s
+        lappend r $s
+        set n [regsub -all {N} $s M t]
+        lappend r $n $t
+    } {ab12-34y zz x5-6 Abx {{}} a-}
+} -result {}
+
+test vform-1.2 {value forms: variable both operand and output, in a loop; errors} -body {
+    difftest vf2 {s} - {
+        set out {}
+        while {[regexp -- {^(\w)(.*)$} $s -> c s]} { lappend out $c }
+        regsub -- {^} $out < out
+        list $out [catch {regexp {(} $s x} m] $m [catch {regsub {(} $s x y} m] $m
+    } {abc {{}} x}
+} -result {}
+
+test vform-1.3 {not the value form: a namespace's own regexp, linked and array variables} -body {
+    namespace eval ::vf3 { proc regexp {args} { return own } }
+    jit::proc ::vf3::f {s} { regexp {(a)} $s -> m; return [info exists m] }
+    namespace eval ::vf4 {}
+    jit::proc ::vf4::g {s} {
+        global vfg; variable arr
+        regexp {(a)(b)} $s -> vfg arr(x)
+        list $vfg $arr(x)
+    }
+    list [::vf3::f a] [::vf4::g ab] [jit::dump c ::vf4::g]
+} -match glob -result {0 {a b} *jt_call_ns*}
+
 cleanupTests

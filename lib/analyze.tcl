@@ -216,6 +216,29 @@ proc ::jitc::tcl::analyze::ApplyMirrors {P pc margs {all 0}} {
     }
 }
 
+# regexp/regsub called in value form (FrameCheck {vform cmd first indices}):
+# argv the words after the command, nextOp the instruction after the call.
+# Returns {cmd regexp|regsub first i indices 0|1 vars {local|-1 ...}} -- -1:
+# a name that is no local of the proc, set in the call's frame and gone with
+# it -- or "" when the names are not all plain variables (mirrored then).
+# regsub's count must be discarded: its value form returns the string.
+proc ::jitc::tcl::analyze::VForm {P localT fc argv nextOp} {
+    lassign $fc - cmd first ind
+    if {$cmd eq "regsub" && [lindex $nextOp 0] ne "pop"} { return "" }
+    foreach w $argv { if {[HasA $w expand]} { return "" } }
+    set names [lmap x [dict get $P bc vars] {dict get $x name}]
+    set vars {}
+    foreach w [lrange $argv $first end] {
+        if {![HasA $w text]} { return "" }
+        set t [A $w text]
+        if {[string match *::* $t] || [string match *(* $t]} { return "" }
+        set v [lsearch -exact $names $t]
+        if {$v >= 0 && [dict get $localT $v] in {link larray}} { return "" }
+        lappend vars $v
+    }
+    dict create cmd $cmd first $first indices $ind vars $vars
+}
+
 # eval/subst: the locals a script may use -- the identifiers of literal
 # words, or every local when a word is computed
 proc ::jitc::tcl::analyze::ScriptNames {P argv} {
@@ -434,6 +457,8 @@ proc ::jitc::tcl::analyze::resolve {P pc name registry argv} {
         if {[llength [info commands $c]]} break
     }
     set fc [FrameCheck $P $pc $name $argv]
+    # the value form calls the builtin: not a command of the namespace
+    if {[lindex $fc 0] eq "vform" && $c ne "::[lindex $fc 1]"} { set fc "" }
     Strict $P $pc "call out to Tcl command \"$name\""
     return [list escape $name $fc]
 }
@@ -497,6 +522,31 @@ proc ::jitc::tcl::analyze::FrameCheck {P pc name argv} {
             }]
             # computed names: every local is mirrored
             if {"?" in $names} { return all }
+            # regexp/regsub with the options spelled out (-command: its
+            # prefix resolves in the caller's namespace) and the words
+            # after them known: the value form (regexp -inline, regsub
+            # without varName) can be called instead, and the variables set
+            # from its result in C (analysis VForm) -- no frame, no mirrors
+            if {$cmd in {regexp regsub} && ("--" in $opts || [lindex $rest 0] ne "?")} {
+                set known [dict get {
+                    regexp {-all -about -indices -inline -expanded -line -linestop -lineanchor -nocase -start --}
+                    regsub {-all -expanded -line -linestop -lineanchor -nocase -start --}
+                } $cmd]
+                set ok 1; set skip 0
+                foreach o $opts {
+                    if {$skip} { set skip 0; continue }
+                    if {[lindex $o 0] ni $known} { set ok 0 }
+                    if {[lindex $o 0] eq "-start"} { set skip 1 }
+                }
+                set first [expr {[llength $opts] + ($cmd eq "regexp" ? 2 : 3)}]
+                if {$ok && $cmd eq "regexp" && [llength $rest] >= 2
+                        && !("-all" in $opts || "-inline" in $opts || "-about" in $opts)} {
+                    return [list vform regexp $first [expr {"-indices" in $opts}]]
+                }
+                if {$ok && $cmd eq "regsub" && [llength $rest] == 4} {
+                    return [list vform regsub $first 0]
+                }
+            }
         }
         info {
             if {$sub in {exists locals vars level frame default args body}} {
@@ -1214,7 +1264,24 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                     call { lappend stack [CallType $P $pc [lindex $res 1] [lrange $words 1 end] $registry $retTypes] }
                     xcall - escape {
                         foreach w [lrange $words 1 end] { needStr $P $pc $w "argument of [lindex $res 1]" }
-                        if {[lindex $res 0] eq "escape"} {
+                        set vf ""
+                        if {[lindex $res 0] eq "escape" && [lindex $res 2 0] eq "vform"} {
+                            set vf [VForm $P $localT [lindex $res 2] [lrange $words 1 end] \
+                                        [dict getdef $byPc [dict getdef $next $pc ""] ""]]
+                            lset res 2 $vf
+                            dict set calls $pc $res
+                        }
+                        if {$vf ne ""} {
+                            # regexp/regsub value form: the variables are set
+                            # from the result (regexp: only on a match)
+                            foreach v [dict get $vf vars] {
+                                if {$v < 0} continue
+                                SetVar $P $pc localT changed $v obj
+                                if {![dict exists $assigned $v]} { dict set nullable $v 1 }
+                                if {[dict get $vf cmd] eq "regsub"} { dict set assigned $v 1 }
+                                set stack [unalias $stack $v]
+                            }
+                        } elseif {[lindex $res 0] eq "escape"} {
                             # locals passed by name: mirrored into the call's frame and
                             # read back after it (they may be set or unset by it)
                             set margs [lrange $words 1 end]
@@ -1230,7 +1297,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                             if {[lindex $res 2] eq "all"} { set margs [AllLocals $P] }
                             ApplyMirrors $P $pc $margs $all
                         }
-                        set rt obj
+                        set rt [expr {$vf ne "" ? "int" : "obj"}]
                         if {[lindex $res 0] eq "xcall"} { set rt [dict get $registry [lindex $res 1] sig ret] }
                         switch -- $rt {
                             int - bool { lappend stack [V int] }

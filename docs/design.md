@@ -1416,3 +1416,48 @@ o resto é o carregamento do bytecode e a chave). Um módulo pequeno: 19,6
 ms → 1,8 ms na parte do MIR. A entrada do `statistics` ocupa 1,9 MB.
 
 Módulos que não compilam (recusas) não são guardados.
+
+## 30. regexp e regsub na forma por valor
+
+O csv do tcllib chama `regsub ... line` e `regexp -indices ... -> start
+end` por linha. Com variáveis por nome, cada chamada empurrava um frame,
+movia as locais para ele e as lia de volta (§25).
+
+### A reescrita
+
+`FrameCheck` reconhece `regexp`/`regsub` com as opções escritas por
+extenso (nada de abreviação, que deslocaria `-start valor`), `--` ou um
+padrão literal (uma palavra calculada na posição do padrão poderia ser
+lida como opção) e devolve `{vform cmd first indices}`. Ficam de fora
+`regexp -all/-inline/-about` e `regsub -command` (o prefixo resolveria no
+namespace global). `resolve` só a mantém se o comando encontrado for o
+`::regexp`/`::regsub` do núcleo.
+
+`VForm`, na análise, exige que cada nome seja uma local simples (sem `::`,
+sem `(`, não ligada por `upvar`/`global`/`variable`); um nome que não é
+local do proc (o `->` do idioma) é descartado, como no frame temporário.
+No `regsub`, a instrução seguinte tem que ser `pop`: a forma por valor
+devolve a string, não a contagem.
+
+### O código
+
+- `regexp`: chama `::regexp -inline ...` sem os nomes, com `jt_escape`
+  (sem frame: a forma por valor não toca em variáveis nem resolve nomes).
+  Lista vazia: sem casamento, variáveis intactas, resultado 0. Senão o
+  elemento k vai para o k-ésimo nome, e `""` (ou `{-1 -1}` com
+  `-indices`) além das subexpressões, como o Tcl faz.
+- `regsub`: chama sem o nome e atribui a string à local.
+- Tipos: as locais viram `obj`; no `regexp` continuam possivelmente não
+  definidas (sem casamento não as toca), no `regsub` ficam definidas.
+
+### Efeito
+
+Pouco no tcllib: o perfil do csv e do json é dominado pelo motor de
+expressões regulares do Tcl (`miss`, `getVacantSS`, `longest`) e pelo
+`string map`, o mesmo código C nos dois modos; o csv fica em ~1×. O json
+tem os procs `parse*` com `upvar` de nome calculado, que ficam
+interpretados. O ganho é para laços próprios: `foreach l $lines { if
+{[regexp {^(\w+)=(\d+)$} $l -> k v]} ... }` com 20 000 linhas caiu de ~140
+ms (espelhando) para ~105 ms; interpretado, ~115 ms. O resto é o motor de
+regex.
+
