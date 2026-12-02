@@ -9,7 +9,7 @@ Makefile fetches MIR at a pinned commit and builds it:
 ```sh
 git clone https://github.com/mobilemindtech/jitctcl.git
 cd jitctcl/native
-make            # produces ../lib/libjtmir.so
+make            # produces ../lib/libjtmir.so (.dylib, .dll)
 ```
 
 The build needs `cc`, `git`, and the `tclConfig.sh` of Tcl 9.0 or 9.1. The
@@ -17,6 +17,12 @@ Makefile finds it through `tclsh9.0`; set `TCLSH=...` (for example
 `TCLSH=tclsh9.1`) or `TCLCONFIG=...` to choose another. The library uses Tcl
 stubs and only stub slots present in every Tcl 9, so one build works with
 any Tcl 9.0.x or 9.1.x.
+
+The first build of a checkout also regenerates `lib/rt_tcl.h`, the small Tcl
+header the generated code is compiled with, for the platform's types. On
+Windows, build in an MSYS2 MinGW-w64 shell (`mingw-w64-x86_64-gcc`, `make`,
+`git`) against a Tcl built there; `tools/smoke.tcl` checks a new build
+stage by stage.
 
 The package itself is plain Tcl in `lib/`. Put that directory on your
 `auto_path`:

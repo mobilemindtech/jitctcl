@@ -77,8 +77,9 @@ jit::configure -onfail interp
 ## Building
 
 Requires Tcl 9.0 or 9.1, a C compiler, and git. CI tests Tcl 9.0.0, 9.0.4, and
-9.1.0; one build of the library works with any of them. Only x86_64 Linux is
-tested so far.
+9.1.0 on x86_64 Linux, and Tcl 9.0.4 on aarch64 Linux, macOS (arm64 and
+x86_64), and Windows (x86_64, MinGW-w64 under MSYS2); one build of the library
+works with any Tcl 9.
 
 ```sh
 cd native && make      # fetches MIR at a pinned commit, builds lib/libjtmir.so

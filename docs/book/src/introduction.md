@@ -66,9 +66,9 @@ fast or slow.
 ## Requirements
 
 - Tcl 9.0 or 9.1 (tested on 9.0.0, 9.0.2, 9.0.4, and 9.1.0).
-- x86_64 Linux. This is the only platform tested so far; MIR also supports
-  aarch64, ppc64, s390x, and riscv64, and macOS and Windows builds are on the
-  roadmap.
+- Linux (x86_64, aarch64), macOS (arm64, x86_64), or Windows (x86_64, built
+  with MinGW-w64), all tested in CI. MIR also supports ppc64, s390x, and
+  riscv64, which are untested.
 - A C compiler and git to build the backend once.
 
 ## Status

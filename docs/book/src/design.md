@@ -290,8 +290,7 @@ as Tcl, or it fails loudly.**
 - **Missing pieces.** These include `dict update`/`dict with`,
   source-level debugging of compiled code (gdb sees no line information;
   `errorInfo` and `perf` profiles do name the Tcl commands and procedures),
-  and builds for macOS, Windows,
-  and non-x86_64 platforms.
+  and an MSVC build on Windows (MinGW-w64 works).
 - **A transparent JIT** that compiles ordinary `proc`s without being asked
   would need hooks in the Tcl core. It is out of scope; jitc-tcl deliberately
   works as a package.

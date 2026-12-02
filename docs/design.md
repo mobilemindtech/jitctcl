@@ -1850,3 +1850,24 @@ code holder do MIR andou (`_MIR_get_new_code_addr(ctx, 0)` depois do
 (`JT<i>` → nome qualificado ou da variante, `JTC/JTN/JTB<i>` → "nome
 (entry)"). Com a geração preguiçosa, cada função entra no mapa na primeira
 chamada. DWARF para gdb (o MIR não gera) fica de fora.
+
+## 41. Outras plataformas
+
+CI (`platforms.yml`): Tcl 9.0.4 compilado da fonte em aarch64 Linux,
+macOS arm64 (`macos-latest`) e x86_64 (`macos-15-intel`) e Windows x86_64
+(MinGW-w64 no MSYS2). Todas as suítes passam.
+
+- `rt_tcl.h` e `rt_syms.h` são regenerados no primeiro build de um checkout
+  (`native/gen.stamp`) com o compilador e o include do Tcl instalado: os
+  tipos (`Tcl_Size`, `size_t`) mudam no Windows (LLP64). O cabeçalho
+  guarda só `major.minor` da versão, para o arquivo versionado não mudar a
+  cada patch. O gerador ignora avisos no stderr (o `cc1` do MinGW avisa).
+- `jtmir.c`: `open_memstream` não existe no Windows (`MemOpen`/`MemClose`
+  com `tmpfile`); sem perf map nem `dlsym` lá (`jit::memtime` só dá o
+  tempo). Link sem `-ldl -lpthread` no MinGW.
+- O thunk de geração preguiçosa do MIR (`_MIR_get_wrapper`) dá instrução
+  ilegal no Windows: lá as funções são geradas na compilação do módulo
+  (`lazy = 0`).
+- `tools/smoke.tcl`: o backend por estágios (C puro, chamada ao Tcl,
+  geração preguiçosa, helper do runtime, jit::proc), cada um impresso
+  antes de rodar — numa plataforma nova, o estágio onde cai.
