@@ -349,7 +349,7 @@ inline):
    A e chamadas diretas em C entre módulos ficaram para depois.
 4. **Ferramentas**: `#line`/`-g`, `jit::dump`, `jit::report`, modo
    `-verify`.
-5. **Avançado**: `list`/`dict` com elementos tipados, inline nível B,
+5. **Avançado**: `list`/`dict` com elementos tipados, inline nível B (o nível A está no §28),
    promoção automática, `CallFrame` mínimo para saídas.
 6. **Backend próprio** ✅ (§19): libjtmir sobre o MIR oficial; jitc opcional.
 7. **Documentação para usuários, em inglês** ✅ (`docs/book`, README): o README passa para inglês
@@ -1333,3 +1333,31 @@ lugar. Teste: `calls.test` out-2.1.
 Os benchmarks e o levantamento usam o **tcllib 2.0** instalado
 (`/usr/share/tcl9.0/tcllib-2.0`), não os fontes em `../tcllib` (1.21),
 cujos `pkgIndex.tcl` exigem Tcl 8.5–8.x e não carregam no Tcl 9.
+
+## 28. -inline e -noinline
+
+O nível A do §7, com o que o MIR oferece. Ele faz inline de uma chamada
+direta quando a função chamada tem até 50 instruções (`MIR_CALL`), até 200
+se foi declarada `inline` (`MIR_INLINE`) e sempre se é
+`__attribute__((always_inline))` (`MIR_INLAY`). Uma chamada por ponteiro
+nunca é inlined. O c2mir não tem `noinline`.
+
+- `-inline`: a porta tipada vira `static inline
+  __attribute__((always_inline))`. Se o proc está num ciclo de chamadas
+  diretas do módulo (recursão direta ou mútua), recebe só `static inline`:
+  com `always_inline`, o MIR expandiria A→B→A sem fim (ele só pula a
+  chamada da função a ela mesma).
+- `-noinline`: o módulo declara `static int (*volatile JTp<i>)(...) =
+  JT<i>;` e as chamadas de outros procs passam por ele. A porta Tcl
+  continua chamando direto.
+- Sem opção: como antes; o MIR decide.
+
+Medido (laço de 3 milhões de iterações chamando dois procs pequenos):
+`-inline` 29,5 ms, padrão 32,9 ms, `-noinline` 40,0 ms. O ganho do
+`-inline` é pequeno porque o MIR já fazia inline de procs desse tamanho, e
+porque a chamada inlined ainda passa o retorno por ponteiro (`rv`) e testa
+o código de erro e a profundidade. O nível B do §7 (inline no IR, com
+especialização por tipos e constantes) continua para o futuro.
+
+Teste: `calls.test` inline-1.1 (resultados, e o especificador de cada
+porta no C gerado, inclusive os casos recursivos).

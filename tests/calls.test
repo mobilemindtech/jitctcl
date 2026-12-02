@@ -361,4 +361,19 @@ test out-2.1 {values passed to commands are shared, as on Tcl's stack: literals 
          [difftest sh4 {x} - { try { error "bad $x" "" {MY OTHER} } on error {m o} { list $m [dict get $o -errorcode] } } {{1}}]
 } {{} {} {} {}}
 
+test inline-1.1 {-inline / -noinline: same results, and the C says how each proc is called} -body {
+    namespace eval ::inl {
+        jit::proc sq {x:int} int { expr {$x * $x} } -inline
+        jit::proc cube {x:int} int { expr {$x * [sq $x]} } -noinline
+        jit::proc fact {n:int} int { if {$n < 2} { return 1 }; expr {$n * [fact [expr {$n - 1}]]} } -inline
+        jit::proc ev {n:int} int { if {$n == 0} { return 1 }; od [expr {$n - 1}] } -inline
+        jit::proc od {n:int} int { if {$n == 0} { return 0 }; ev [expr {$n - 1}] } -inline
+        jit::proc run {n:int} { list [sq $n] [cube $n] [fact $n] [ev $n] [od $n] }
+    }
+    set c [jit::dump c ::inl::run]
+    list [::inl::run 5] [::inl::run 10] \
+        [regexp {always_inline\)\) int JT0\(} $c] [regexp {JTp1\(} $c] [regexp {static inline int JT2\(} $c] \
+        [regexp {static inline int JT3\(} $c] [regexp {static inline int JT4\(} $c]
+} -result {{25 125 120 0 1} {100 1000 3628800 1 0} 1 1 1 1 1}
+
 cleanupTests

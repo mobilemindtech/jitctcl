@@ -18,7 +18,9 @@ module on the first call of any procedure of the module. See
 - `-types {p1 t1 ... ?-> ret?}`: types without touching the argument list.
 - `-module name`: compilation module; the default is the namespace.
 - `-strict`: a call out to Tcl is a compile error.
-- `-inline`, `-noinline`: reserved.
+- `-inline`: always inline it where its module calls it (only a hint for
+  recursive procedures).
+- `-noinline`: never inline it.
 
 Types: `int`, `double`, `bool`, `char`, `string`, `list`, `dict`, `obj`,
 and `void` (return only).

@@ -100,7 +100,26 @@ time any of its procedures is called. Inside a module:
 
 - calls between `jit::proc`s are direct C calls, with unboxed arguments and
   return values;
-- the backend sees the whole module, so it can optimize across procedures.
+- the backend sees the whole module, so it can optimize across procedures,
+  and it inlines calls to small procedures by itself.
+
+## Inlining
+
+By default the backend (MIR) inlines a call to another procedure of the
+module when the callee is small, about 50 MIR instructions. You can
+override this per procedure:
+
+- `-inline`: every call from the module is inlined, whatever the size. A
+  procedure that calls itself, directly or through others, only gets a
+  stronger hint (inlined up to about 200 instructions), since forcing it
+  would never end.
+- `-noinline`: calls from the module are never inlined. Use it to keep a
+  large, rarely called procedure from bloating its callers.
+
+Calls from Tcl and from other modules go through the Tcl command and are
+never inlined. Measured on a loop calling two small helpers 3 million
+times: 29.5 ms with `-inline`, 32.9 ms by default, 40.0 ms with
+`-noinline`.
 
 Redefining, renaming, or deleting a `jit::proc` invalidates its module,
 which is recompiled on the next call. Calls from other modules go through
@@ -117,7 +136,8 @@ compile, the whole module fails** (or runs interpreted with
 |---|---|
 | `-types spec` | types as `{p1 t1 p2 t2 ... ?-> ret?}` |
 | `-module name` | compilation module (default: the namespace) |
-| `-inline`, `-noinline` | accepted and reserved; inlining control is not implemented yet |
+| `-inline` | always inline this procedure where other procedures of its module call it |
+| `-noinline` | never inline it |
 | `-strict` | any call out to the Tcl interpreter is a compile error |
 
 `-strict` guarantees that the procedure runs entirely in native code.

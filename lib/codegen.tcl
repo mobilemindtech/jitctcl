@@ -27,6 +27,7 @@
 # (list operations, numeric/boolean conversion, calls).
 
 namespace eval ::jitc::tcl::codegen {
+    variable inlineMode {}   ;# proc index -> always|hint|never|auto (InlineModes)
     variable float1C {sqrt sqrt exp exp log log log10 log10 sin sin cos cos tan tan
         asin asin acos acos atan atan sinh sinh cosh cosh tanh tanh floor floor ceil ceil}
     variable float2C {pow pow atan2 atan2 fmod fmod hypot hypot}
@@ -382,14 +383,59 @@ proc ::jitc::tcl::codegen::IndexSpec {spec n} {
     return "((Tcl_WideInt)($n) - 1 + ($x))"
 }
 
-proc ::jitc::tcl::codegen::typedProto {i P ret} {
+proc ::jitc::tcl::codegen::typedParams {P ret} {
     set ps [list "Tcl_Interp *interp"]
     if {$ret ne "void"} { lappend ps "[ctype [vk $ret]] *rv" }
     set k 0
     foreach p [dict get $P sig params] {
         lappend ps "[ctype [vk [dict get $p type]]] p$k"; incr k
     }
-    return "static int JT$i\([::join $ps {, }])"
+    return $ps
+}
+proc ::jitc::tcl::codegen::typedProto {i P ret} {
+    variable inlineMode
+    set spec [dict get {
+        always "static inline __attribute__((always_inline)) int"
+        hint "static inline int" auto "static int" never "static int"
+    } [dict getdef $inlineMode $i auto]]
+    return "$spec JT$i\([::join [typedParams $P $ret] {, }])"
+}
+
+# Inlining (-inline / -noinline), per proc index: MIR inlines a call to a
+# function of up to 50 instructions, up to 200 if it is declared inline, and
+# always if it is always_inline.  It never inlines a call through a pointer.
+#   always  -inline: always_inline
+#   hint    -inline on a proc in a cycle of direct calls (recursion): only
+#           inline, since always_inline would expand without end
+#   never   -noinline: other procs call it through a volatile pointer
+#   auto    MIR decides (the default)
+proc ::jitc::tcl::codegen::InlineModes {procs infos} {
+    set edges {}
+    dict for {fq P} $procs {
+        set out {}
+        dict for {pc res} [dict get $infos $fq calls] {
+            if {[lindex $res 0] eq "call"} { lappend out [lindex $res 1] }
+        }
+        dict set edges $fq [lsort -unique $out]
+    }
+    set modes {}
+    dict for {fq P} $procs {
+        set m [dict getdef [dict get $P sig options] inline auto]
+        if {$m eq "always"} {
+            # reachable from itself through direct calls?
+            set seen {}; set todo [dict get $edges $fq]; set cyc 0
+            while {[llength $todo]} {
+                set todo [lassign $todo x]
+                if {$x eq $fq} { set cyc 1; break }
+                if {[dict exists $seen $x] || ![dict exists $edges $x]} continue
+                dict set seen $x 1
+                lappend todo {*}[dict get $edges $x]
+            }
+            if {$cyc} { set m hint }
+        }
+        dict set modes [dict get $P idx] $m
+    }
+    return $modes
 }
 
 # ---------------------------------------------------------------- one proc
@@ -1953,7 +1999,9 @@ proc ::jitc::tcl::codegen::Call {target argv base infos procs} {
         append c " [ctype $rk] _r[expr {$rk eq "obj" ? " = NULL" : ""}];"
     }
     append c " $pre\n    if (++jt_depth > JT_MAX_DEPTH) { jt_depth--;$post jt_err_depth(interp); goto [label E_out]; }\n"
-    append c "    _rc = JT$ti\([::join $cargs {, }]); jt_depth--;$post\n"
+    variable inlineMode
+    set fn [expr {[dict getdef $inlineMode $ti auto] eq "never" ? "JTp$ti" : "JT$ti"}]
+    append c "    _rc = $fn\([::join $cargs {, }]); jt_depth--;$post\n"
     append c "    if (_rc != TCL_OK) goto [label E_out];\n"
     # drop owned argument values
     set dl {}
@@ -2397,10 +2445,17 @@ proc ::jitc::tcl::codegen::entry {i P ret} {
 
 # procs: fq -> P (with idx); infos: fq -> analysis
 proc ::jitc::tcl::codegen::module {procs infos} {
-    variable lits {}; variable ulits {}
+    variable lits {}; variable ulits {}; variable inlineMode
+    set inlineMode [InlineModes $procs $infos]
     set c ""
     dict for {fq P} $procs {
         append c "/* $fq */\n[typedProto [dict get $P idx] $P [dict get $infos $fq ret]];\n"
+    }
+    dict for {fq P} $procs {
+        set i [dict get $P idx]
+        if {[dict get $inlineMode $i] eq "never"} {
+            append c "static int (*volatile JTp$i)([::join [typedParams $P [dict get $infos $fq ret]] {, }]) = JT$i;  /* -noinline */\n"
+        }
     }
     append c "\n"
     set bodies ""

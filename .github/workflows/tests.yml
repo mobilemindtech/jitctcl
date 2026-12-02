@@ -19,11 +19,11 @@ jobs:
     env:
       TCL_PREFIX: ${{ github.workspace }}/../tcl-${{ matrix.tcl }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Cache Tcl ${{ matrix.tcl }}
         id: tcl-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.TCL_PREFIX }}
           key: tcl-${{ matrix.tcl }}-${{ runner.os }}-v1
@@ -46,7 +46,7 @@ jobs:
           echo 'puts [info patchlevel]' | "$tclsh"
 
       - name: Cache MIR
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: native/mir
           key: mir-${{ hashFiles('native/Makefile') }}-${{ runner.os }}

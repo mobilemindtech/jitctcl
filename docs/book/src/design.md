@@ -285,7 +285,7 @@ as Tcl, or it fails loudly.**
   string map, lsort) runs at about interpreter speed, sometimes a little
   slower when it passes variables by name in a loop.
 - **Missing pieces.** These include a `bytes` type, `dict for`, `tailcall`,
-  `switch` with escaped patterns, inlining control, debugging information
+  `switch` with escaped patterns, debugging information
   that maps machine code back to Tcl lines, and builds for macOS, Windows,
   and non-x86_64 platforms.
 - **A transparent JIT** that compiles ordinary `proc`s without being asked
