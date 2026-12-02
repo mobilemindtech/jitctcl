@@ -152,3 +152,19 @@ Nos pacotes quentes (hash, CRC, cifras), o bloqueio agora é quase sempre
 aritmética de bits sobre valores sem tipo (`lindex $tbl …` e `^`, `<<`,
 `&`), além de `binary scan`. O próximo passo são os **números
 dinâmicos**.
+
+## Re-levantamento após números dinâmicos
+
+| | antes | depois |
+|---|---:|---:|
+| compilam | 1320 (36,6%) | **2017 (55,9%)** |
+| … sem saída para o Tcl | 336 | 639 |
+| bugs de compilador | 0 | 0 |
+
+Recusas agora (primeiro bloqueio, 1594 procs): variável possivelmente não
+definida 290, variáveis que vivem no Tcl 268 (arrays locais à frente),
+comandos que escrevem variáveis 216 (`binary scan`), `eval` e nomes
+calculados 199, `catch`/`try` 189, e "outros" 432, entre eles índices
+string em `lindex`/`string index`/`string range` (~135), `return` com
+opções calculadas (83), `info level` (40), proc devolvendo números e
+strings sem tipo declarado (40), `rand()` (25) e `{*}` (23).

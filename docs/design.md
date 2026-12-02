@@ -753,3 +753,77 @@ Procs que compilam: 879 → **1320** (36,6%), sem bugs de compilador. As
 recusas por variáveis caíram de 1407 para 226: arrays locais (119),
 `uplevel` (46) e `variable` chamado como comando (35). Ver
 `research/tcllib-survey/README.md`.
+
+## 18. Números dinâmicos
+
+Antes, um valor string (parâmetro sem tipo, resultado de `lindex`, de uma
+saída para o Tcl…) usado como número era erro de compilação: o Tcl decide
+em tempo de execução se é int ou double. Agora o compilador gera essa
+decisão.
+
+### O tipo `num`
+
+- Um `num` é um int ou um double, decidido em tempo de execução. Em C são
+  três variáveis: a tag (`0` int, `1` double), o inteiro e o double. Na
+  pilha, os nomes são os dos slots que já existiam (`s<k>t`, `s<k>i`,
+  `s<k>d`). Por isso, converter um int ou um double em `num` num ponto de
+  junção é só ajustar a tag.
+- Surge de strings em contexto numérico, de operações com `num` e de
+  junções int + double (pilha ou variável), que antes eram erro.
+- Resultados: `+ - * / **` com `num` dão `num`, ou `double` se um lado é
+  double estático. Os operadores só de inteiros (`& | ^ << >> % ~`) dão
+  `int`; um operando double é erro em tempo de execução, como no Tcl. `abs`,
+  `min` e `max` dão `num`; `int()`, `round()`, `wide()`, `bool()` dão
+  `int`; `double()` e as funções de ponto flutuante dão `double`.
+
+### Conversões, com as regras e as mensagens do Tcl 9.0
+
+- `jt_num`/`jt_int` usam `Tcl_GetNumberFromObj`. Os erros reproduzem
+  `IllegalExprOperandType`: `cannot use non-numeric string "abc" as left
+  operand of "+"`, `… floating-point value "1.5" as right operand of
+  "^"`, `cannot use a list as …`, `non-numeric floating-point value
+  "nan"`, com o mesmo `errorCode` (`ARITH DOMAIN …`).
+- Funções matemáticas: `expected number but got "abc"` (como `abs()`) e
+  `expected floating-point number but got "abc"` (como `sqrt()`).
+- Parâmetros tipados, retornos declarados e `incr` recebendo `num`:
+  `expected integer but got "1.5"`.
+
+### Comparações decididas em tempo de execução
+
+`<`, `==` e afins entre uma string e outra string, ou entre uma string e um
+número, seguem a regra do Tcl: comparação numérica se os dois lados são
+números e nenhum é vazio, senão comparação de strings. NaN não é ordenado
+(só `!=` é verdadeiro). Helpers: `jt_cmp_oo` (dois objetos), `jt_cmp_on`
+(objeto e número, sem encaixotar o número quando o objeto é numérico),
+`jt_cmp_nn` (dois `num`). Comparações contra constantes não numéricas
+continuam sendo comparações de strings diretas (§15).
+
+### Variáveis
+
+- int + double na mesma variável → `num`.
+- Número + string na mesma variável → a variável é string, e o número é
+  formatado ao ser gravado (`set v $s; set v [expr {$v * 2}]`). Antes era
+  erro. `append`/`lappend` numa variável numérica também a tornam string.
+- Um proc sem retorno declarado que devolve `num` devolve um valor Tcl (o
+  número encaixotado).
+
+### Divergências conhecidas
+
+- **`x ** 1`**: o Tcl devolve o operando como está (`0x1F ** 1` →
+  `0x1F`); o jit devolve o número canônico (`31`). Só aparece com strings
+  numéricas fora da forma canônica.
+- **Operandos bignum** dão o erro de overflow mesmo quando o resultado
+  caberia em 64 bits (`99999999999999999999 & 1`). Resultados bignum já
+  eram erro (§14).
+
+### Testes e efeito
+
+- `tests/numbers.test`, diferencial: aritmética e operadores de bits com
+  strings (inclusive `""`, `abc`, listas, `nan`, `1e400`, `0x1F`, `" 4 "`),
+  comparações decididas em tempo de execução, condições, funções
+  matemáticas, `min`/`max` mistos, variáveis int/double, retornos, parâmetros
+  tipados e um CRC sobre uma tabela de strings.
+- Dois bugs de codegen apareceram nos testes e foram corrigidos: a variável
+  do índice do proc sobrescrita (o nome da função C saiu `JT_i0`) e
+  `max(int, double)` pelo caminho estático.
+- tcllib: 1320 → **2017 procs compilando (55,9%)**, sem bugs de compilador.
