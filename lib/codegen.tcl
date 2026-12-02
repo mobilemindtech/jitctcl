@@ -1024,7 +1024,11 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 append c [RefreshAll]
             }
             currentNamespace { }
-            originCmd {
+            infoLevelArgs {
+                # info level 0 (the builtin form goes through fallback)
+                append c "  [slot $k1 obj] = _jtself; Tcl_IncrRefCount(_jtself);\n"
+            }
+            resolveCmd - originCmd {
                 append c [Escape [dict get $calls $pc] $k1 "" [list [list $k1 $top]] [dict get $P ns]]
                 append c [RefreshAll]
             }
@@ -1069,6 +1073,9 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     set np [llength [dict get $P sig params]]
     set cc "[typedProto $i $P $ret] {\n"
     set objvars {}
+    if {"self" in [dict values $calls]} {
+        append cc "  Tcl_Obj *_jtself = NULL;\n"; lappend objvars _jtself
+    }
     set larrays {}          ;# local arrays: private Tcl arrays, one per call (§23)
     if {[dict size $catchBase]} { append cc "  int _jtcode = TCL_OK;\n" }
     dict for {v t} $localT {
@@ -1101,6 +1108,22 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
             append cc [expr {$pt eq "double" ? "  v${k}t = 1; v${k}d = p$k;\n" : "  v${k}t = 0; v${k}i = p$k;\n"}]
         } else {
             append cc "  v$k = p$k;\n"
+        }
+    }
+    if {"self" in [dict values $calls]} {
+        # info level 0: the words of this call (the proc's qualified name)
+        append cc "  _jtself = Tcl_NewListObj(0, NULL); Tcl_IncrRefCount(_jtself); Tcl_ListObjAppendElement(NULL, _jtself, [lit [dict get $P fq]]);\n"
+        set k 0
+        foreach p [dict get $P sig params] {
+            set t [dict get $p type]
+            if {$k == $np - 1 && [dict get $P sig variadic]} {
+                append cc "  Tcl_ListObjAppendList(NULL, _jtself, p$k);\n"
+            } else {
+                set box [dict getdef {int "Tcl_NewWideIntObj(p%d)" bool "Tcl_NewWideIntObj(p%d)" double "Tcl_NewDoubleObj(p%d)"
+                                      char "jt_box_char(p%d)"} $t "p%d"]
+                append cc "  Tcl_ListObjAppendElement(NULL, _jtself, [format $box $k]);\n"
+            }
+            incr k
         }
     }
     foreach v $larrays {
@@ -1144,11 +1167,12 @@ proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
     }
     switch -- $op {
         tryCvtToBoolean - existScalar - unsetScalar - arrayExistsImm - arrayMakeImm
-            - currentNamespace - beginCatch - endCatch - pushResult - pushReturnCode
+            - currentNamespace - beginCatch - endCatch - pushResult - pushReturnCode - infoLevelNumber
             - pushReturnOpts - break - continue { return 0 }
         syntax - returnStk { return 2 }
         dictSet { return [expr {[lindex $a 0] + 1}] }
         numericType - jtBoolOr - variable - upvar - nsupvar - loadArray - incrArrayImm - originCmd
+            - resolveCmd - infoLevelArgs
             - existArray - unsetArray { return 1 }
         storeArray - incrArray - appendArray - lappendArray { return 2 }
         invokeReplace { return [expr {[lindex $a 0] + 1}] }
@@ -1669,6 +1693,10 @@ proc ::jitc::tcl::codegen::LinkC {op a pc stack P calls} {
         lassign [dict get $calls $pc] - v mode data
         switch -- $mode {
             abs { return "  JT_OSET(v$v, [lit $data]);\n" }
+            rel {
+                lassign [Obj $k1 $top] pre o post
+                return "  \{ ${pre}JT_OSET(v$v, jt_tv_rel([cstr $data], $o));$post[Drops [list $k1 $top]] \}\n"
+            }
             global - frame - zero {
                 lassign [Obj $k1 $top] pre o post
                 set e [dict get [list global "jt_tv_abs($o)" frame $o zero "jt_tv_zero(interp, $o)"] $mode]

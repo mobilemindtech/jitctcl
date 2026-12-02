@@ -60,21 +60,21 @@ test out-1.10 {jit::report lists the calls out} -body {
 test frame-1.1 {commands that need the calling frame are rejected} {
     set r {}
     foreach body {
-        { set x 1; return [eval {set x}] }
+        { set b {set z 1}; if 1 $b; return 1 }
         { set n v; scan "12" %d $n; return 1 }
         { set n m; regexp {(a)} abc -> $n; return 1 }
         { return [info vars] }
-        { set x 1; set s {$x}; return [subst $s] }
+        { set b {incr z}; while 0 $b; return 1 }
         { set n v; binary scan abc a $n; return 1 }
     } {
         lappend r [lindex [split [lindex [compileError fr[llength $r] {} $body] 1] \n] 0]
     }
     join $r \n
-} {jit::proc ::ce::fr0::fr0: "eval" works on variables or scripts of the calling frame (jit::proc variables live in C, not in a Tcl frame)
+} {jit::proc ::ce::fr0::fr0: "if" works on variables or scripts of the calling frame (jit::proc variables live in C, not in a Tcl frame)
 jit::proc ::ce::fr1::fr1: "scan" with a computed variable name (the names of variables it writes must be literals) (jit::proc variables live in C, not in a Tcl frame)
 jit::proc ::ce::fr2::fr2: "regexp" with a computed variable name (the names of variables it writes must be literals) (jit::proc variables live in C, not in a Tcl frame)
 jit::proc ::ce::fr3::fr3: "info vars" inspects the calling frame, which a jit::proc does not have (jit::proc variables live in C, not in a Tcl frame)
-jit::proc ::ce::fr4::fr4: "subst" works on variables or scripts of the calling frame (jit::proc variables live in C, not in a Tcl frame)
+jit::proc ::ce::fr4::fr4: "while" works on variables or scripts of the calling frame (jit::proc variables live in C, not in a Tcl frame)
 jit::proc ::ce::fr5::fr5: "binary" with a computed variable name (the names of variables it writes must be literals) (jit::proc variables live in C, not in a Tcl frame)}
 test frame-1.2 {value forms are allowed} {
     difftest fv {s:string} - {
@@ -309,5 +309,37 @@ test hatch-1.4 {outside a jit::proc it runs in the caller's frame} -body {
     proc ::plainh {} { set a 1; jit::tcl {incr a}; return $a }
     ::plainh
 } -result 2
+
+# ---------------------------------------------------------------- eval, subst, info level, rand, namespace which
+test misc-1.1 {mixed returns without a declared type are strings} {
+    set r {}
+    lappend r [difftest m1 {c:int x:int} - { if {$c} { return $x }; return "none" } {{0 5} {1 5}}]
+    lappend r [difftest m2 {c:int} - { if {$c} { return 1.5 }; return } {{0} {1}}]
+    lappend r [difftest r1 {} - { expr {srand(7); 0} } {{}}]
+    string trim [join $r ""]
+} {}
+test misc-1.2 {eval and subst see and write the locals} {
+    set r {}
+    lappend r [difftest e1 {a b} - { set x 1; eval [list set y $a]; eval $b; list $x $y } {{q {set x 9}} {r {}}}]
+    lappend r [difftest e2 {t} - { set name World; subst $t } {{{Hello $name}} {{[string length $name] chars}}}]
+    lappend r [difftest e3 {} - { set x 5; eval {incr x}; return $x } {{}}]
+    string trim [join $r ""]
+} {}
+test misc-1.3 {rand/srand through Tcl; namespace which in the proc's namespace} {
+    set r {}
+    lappend r [difftest r2 {} - { expr {srand(3)}; set a [expr {rand()}]; expr {$a < 1.0 && $a >= 0} } {{}}]
+    lappend r [difftest w1 {c} - { namespace which -command $c } {{set} {nosuch} {difftest}}]
+    string trim [join $r ""]
+} {}
+test misc-1.4 {info level 0, info level, info level -1} -body {
+    namespace eval ::il { jit::proc me {a b:int args} { list [info level 0] [info level] [info level -1] } }
+    proc ::il::caller {x} { ::il::me $x 2 p q }
+    ::il::caller zz
+} -result {{::il::me zz 2 p q} 2 {::il::caller zz}}
+test misc-1.5 {variable with a computed namespace} -body {
+    namespace eval ::ini::h1 { variable sections {a b} }
+    namespace eval ::ini { jit::proc sec {fh} { variable ::ini::${fh}::sections; return $sections } }
+    ::ini::sec h1
+} -result {a b}
 
 cleanupTests

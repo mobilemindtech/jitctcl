@@ -1122,3 +1122,32 @@ diretamente de outro `jit::proc` (§17).
 
 2575 → **2827 procs compilando (78,3%)**, sem bugs de compilador. As
 recusas por variáveis caíram de 357 para 22.
+
+## 24. eval, subst, info level, rand(), namespace which, retornos mistos
+
+- **eval / subst** com script calculado: saídas para o Tcl com espelhamento
+  de variáveis (§20). Com palavras literais, são espelhadas as locais citadas
+  no texto; com uma palavra calculada, **todas** as locais, porque não dá
+  para saber quais o script usa. Essas locais ficam `obj` (mais lentas),
+  só nos procs que fazem isso, que costumam ser código de cola. O `eval`
+  pode escrever em locais (`eval {incr x}`).
+- **info level**: `info level` e `info level N` (N ≠ 0) chamam helpers
+  diretamente do C, sem quadro no meio, então os níveis caem onde cairiam no
+  Tcl. `info level 0` devolve as palavras da chamada, montadas na entrada a
+  partir dos parâmetros (antes de serem alterados), com o nome qualificado
+  do proc. **Divergência**: o Tcl devolve o nome como foi digitado na
+  chamada. Um nível calculado que valha 0 é erro.
+- **Funções matemáticas sem C próprio** (`rand()`, `srand()`, `isqrt()`,
+  as definidas pelo usuário em `::tcl::mathfunc`) chamam as do Tcl, que
+  guarda a semente por interpretador.
+- **namespace which -command** é resolvido no namespace do proc.
+- **variable ::ns::${x}::nome**: a ligação usa o nome calculado, tornado
+  absoluto em tempo de execução.
+- **Retornos mistos**: um proc sem tipo declarado que devolve números e
+  strings (ou nada em algum caminho) devolve string, como no Tcl. Antes era
+  preciso declarar o tipo. Um proc em que nenhum caminho retorna (todos dão
+  erro) também compila.
+
+### Efeito no tcllib
+
+2827 → **3314 procs compilando (91,8%)**, sem bugs de compilador.

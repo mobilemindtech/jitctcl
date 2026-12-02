@@ -28,7 +28,7 @@ namespace eval ::jitc::tcl::frontend {
         incrArrayStkImm incrArrayStk appendArrayStk lappendArrayStk existStk existArrayStk
         unsetStk unsetArrayStk currentNamespace originCmd
         beginCatch endCatch pushResult pushReturnCode pushReturnOpts syntax returnStk dictSet
-        break continue
+        break continue infoLevelArgs infoLevelNumber resolveCmd
     }
 }
 

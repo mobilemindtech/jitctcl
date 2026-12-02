@@ -126,6 +126,15 @@ proc ::jitc::tcl::Define {callerNs name arglist args} {
 namespace eval ::jitc::tcl::rt {}
 proc ::jitc::tcl::rt::strmap {from to s} { ::string map [::list $from $to] $s }
 proc ::jitc::tcl::rt::listConcat {a b} { ::list {*}$a {*}$b }
+# info level / info level N, called directly from the compiled code (no
+# frame of their own in between): the jit::proc's level is the current one
+proc ::jitc::tcl::rt::level {} { ::info level }
+proc ::jitc::tcl::rt::levelargs {n} {
+    if {$n == 0} { return -code error "info level with a computed level 0 is not supported in a jit::proc" }
+    ::info level $n
+}
+# namespace which -command, through a call out (in the proc's namespace)
+proc ::jitc::tcl::rt::which {name} { uplevel 1 [list ::namespace which -command $name] }
 # lsetList {indexList value list} / lsetFlat {index... value list}
 proc ::jitc::tcl::rt::lset {args} {
     ::set l [::lindex $args end]

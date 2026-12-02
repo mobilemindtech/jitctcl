@@ -187,6 +187,19 @@ proc ::jitc::tcl::analyze::CatchAt {bc pc} {
     return $best
 }
 
+# eval/subst: the locals a script may use -- the identifiers of literal
+# words, or every local when a word is computed
+proc ::jitc::tcl::analyze::ScriptNames {P argv} {
+    set names {}
+    foreach w $argv {
+        if {![HasA $w text]} {
+            return [lmap x [dict get $P bc vars] {V obj text [dict get $x name]}]
+        }
+        lappend names {*}[regexp -all -inline {[A-Za-z_][A-Za-z0-9_]*} [A $w text]]
+    }
+    lmap n [lsort -unique $names] { V obj text $n }
+}
+
 # jit::tcl ?varNames? script: the variables to mirror, as literal words for
 # Mirrors -- the listed names, or every identifier of the script
 proc ::jitc::tcl::analyze::EscapeHatchNames {P pc argv} {
@@ -358,7 +371,14 @@ proc ::jitc::tcl::analyze::vtype {t} {
 #   {xcall FQ}        jit::proc of another module: through its Tcl command
 #   {escape NAME}     any other command: Tcl_EvalObjv (NAME "" if computed)
 proc ::jitc::tcl::analyze::resolve {P pc name registry argv} {
-    if {[regexp {^(?:::)?tcl::mathfunc::(\w+)$} $name -> fn]} { return [list mathfunc $fn] }
+    if {[regexp {^(?:::)?tcl::mathfunc::(\w+)$} $name -> fn]} {
+        variable float1; variable float2
+        if {$fn in $float1 || $fn in $float2 || $fn in {int double entier wide round bool abs min max}} {
+            return [list mathfunc $fn]
+        }
+        # rand(), srand(), isqrt()...: Tcl's own (user-defined ones too)
+        return [list escape ::tcl::mathfunc::$fn]
+    }
     if {$name eq "switch"} {
         Err $P $pc "this switch was not compiled by Tcl (patterns with backslash escapes such as \"\\t\" or \"\\\{\" prevent it); use if/elseif with eq, or patterns without escapes"
     }
@@ -415,7 +435,7 @@ proc ::jitc::tcl::analyze::FrameCheck {P pc name argv} {
     set bad ""
     switch -- $cmd {
         set - unset - incr - append - lappend - lassign - lset - upvar - global
-        - eval - catch - try - if - while - for - foreach - lmap - subst - array
+        - catch - try - if - while - for - foreach - lmap - array
         - trace - vwait - expr - time - timerate - tailcall {
             set bad "\"$cmd\" works on variables or scripts of the calling frame"
         }
@@ -580,8 +600,12 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             needStr $P $pc $name "$op name"
             switch -- $op {
                 variable {
-                    if {![HasA $name text]} { Err $P $pc "variable with a computed name" }
-                    set how [list abs [NsVarName [dict get $P ns] [A $name text]]]
+                    if {[HasA $name text]} {
+                        set how [list abs [NsVarName [dict get $P ns] [A $name text]]]
+                    } else {
+                        # variable ::ns::${x}::name: made absolute at run time
+                        set how [list rel [dict get $P ns]]
+                    }
                 }
                 upvar {
                     set lev [lindex $stack end-1]
@@ -867,6 +891,25 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 set stack [lreplace $stack end-1 end [V int]]
             }
             fallback { }
+            infoLevelArgs {
+                # info level 0: this call's words (built at entry); else Tcl's
+                if {[HasA $top text] && [A $top text] eq "0"} {
+                    dict set calls $pc self
+                } else {
+                    needStr $P $pc $top "info level"
+                    dict set calls $pc [list builtin ::jitc::tcl::rt::levelargs obj 1]
+                }
+                set stack [lreplace $stack end end [V obj]]
+            }
+            infoLevelNumber {
+                dict set calls $pc [list builtin ::jitc::tcl::rt::level int 0]
+                lappend stack [V int]
+            }
+            resolveCmd {
+                needStr $P $pc $top "namespace which"
+                dict set calls $pc [list escape ::jitc::tcl::rt::which]
+                set stack [lreplace $stack end end [V obj]]
+            }
             currentNamespace {
                 # a jit::proc always runs in its own namespace
                 lappend stack [V obj text [dict get $P ns]]
@@ -1024,6 +1067,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                             # read back after it (they may be set or unset by it)
                             set margs [lrange $words 1 end]
                             if {[lindex $res 1] in {jit::tcl ::jit::tcl}} { set margs [EscapeHatchNames $P $pc $margs] }
+                            if {[lindex $res 1] in {eval ::eval subst ::subst}} { set margs [ScriptNames $P $margs] }
                             set mi [Mirrors $P $localT $margs]
                             if {[llength [dict get $mi locals]] || [llength [dict get $mi links]]} {
                                 dict set mirrors $pc $mi
@@ -1217,13 +1261,9 @@ proc ::jitc::tcl::analyze::module {procs registry} {
                     set pair [lsort [list $r $t]]
                     if {$pair in {{char obj} {obj void} {char void}}} { set r obj; continue }
                     if {$r in {int double num} && $t in {int double num}} { set r num; continue }
-                    if {"void" in $pair} {
-                        Err $P -1 "returns a value on some paths and nothing on others; declare the return type"
-                    }
-                    if {$pair eq {double int}} {
-                        Err $P -1 "returns both int and double; declare the return type as double (-> double)"
-                    }
-                    Err $P -1 "returns both numbers and strings; declare the return type"
+                    # numbers and strings (or nothing): a string, as in Tcl
+                    if {$r in {int double num char obj void} && $t in {int double num char obj void}} { set r obj; continue }
+                    Err $P -1 "returns values of kinds $r and $t; declare the return type"
                 }
                 # a number decided at run time is returned as a Tcl value
                 if {$r eq "num"} { set r obj }
@@ -1235,6 +1275,11 @@ proc ::jitc::tcl::analyze::module {procs registry} {
     dict for {fq P} $procs {
         set info [dict get $infos $fq]
         set ret [dict get $retTypes $fq]
+        if {$ret eq "none" && ![llength [lsearch -all -inline -not [dict get $info rets] none]]} {
+            # no path returns (every one raises an error): any type will do
+            set ret obj
+            dict set retTypes $fq obj
+        }
         if {$ret eq "none"} { Err $P -1 "cannot infer the return type; declare it" }
         dict for {v t} [dict get $info localT] {
             if {$t eq "none" && [Used $info $v]} {

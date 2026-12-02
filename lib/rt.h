@@ -314,3 +314,4 @@ JT_FN void jt_set_return_opts(Tcl_Interp *interp, int code, int level);
 JT_FN Tcl_Obj *jt_larray_new(const char *name);
 JT_FN void jt_larray_free(Tcl_Interp *interp, Tcl_Obj *n);
 JT_FN Tcl_Obj *jt_tv_zero(Tcl_Interp *interp, Tcl_Obj *n);
+JT_FN Tcl_Obj *jt_tv_rel(const char *procNs, Tcl_Obj *n);

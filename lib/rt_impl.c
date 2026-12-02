@@ -729,3 +729,11 @@ JT_FN Tcl_Obj *jt_tv_zero(Tcl_Interp *interp, Tcl_Obj *n) {
     Tcl_SetErrorCode(interp, "JITC", "TCL", "UPVAR0", (char *)NULL);
     return NULL;
 }
+
+/* variable NAME with a computed namespace: NAME made absolute */
+JT_FN Tcl_Obj *jt_tv_rel(const char *procNs, Tcl_Obj *n) {
+    const char *s = Tcl_GetString(n);
+    if (s[0] == ':' && s[1] == ':') return n;
+    if (strcmp(procNs, "::") == 0) return Tcl_ObjPrintf("::%s", s);
+    return Tcl_ObjPrintf("%s::%s", procNs, s);
+}

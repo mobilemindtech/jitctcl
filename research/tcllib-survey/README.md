@@ -212,3 +212,30 @@ variáveis com nomes calculados 61, variáveis 22, e "outros" 412: proc que
 devolve números e strings sem tipo declarado (117), `info level` (58),
 `subst` (56), `rand()` (52), `{*}` (25), `switch` com escapes (24),
 `namespace which` (20), `return -level 2` (16).
+
+## Re-levantamento após eval/subst, info level, rand(), retornos mistos
+
+| | antes | depois |
+|---|---:|---:|
+| compilam | 2827 (78,3%) | **3314 (91,8%)** |
+| … sem saída para o Tcl | 718 | 795 |
+| bugs de compilador | 0 | 0 |
+
+Recusas agora (297): comandos que escrevem variáveis com nomes calculados
+68, `eval` com nomes calculados e afins 84, variáveis 23, e "outros" 122:
+`{*}` (25), `switch` com escapes (25), `return -level 2` (16), `expr` com
+expressão calculada (12), `return -code 7` (7), `vwait`/`trace`/`unset` como
+comando (17).
+
+Evolução desde o primeiro levantamento (mesmos 3611 procs):
+
+| etapa | compilam |
+|---|---:|
+| fase 3 + fallback de opcodes | 818 (22,7%) |
+| `args` | 879 (24,3%) |
+| variáveis que vivem no Tcl | 1320 (36,6%) |
+| números dinâmicos | 2017 (55,9%) |
+| locais não definidas, variáveis por nome | 2370 (65,6%) |
+| índices de strings, `catch`/`try` | 2575 (71,3%) |
+| `jit::tcl`, arrays locais, `uplevel` | 2827 (78,3%) |
+| `eval`/`subst`, `info level`, `rand()`, retornos mistos | **3314 (91,8%)** |
