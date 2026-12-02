@@ -973,3 +973,69 @@ variáveis continua recusado.
 2017 → **2370 procs compilando (65,6%)**, sem bugs de compilador. As
 recusas por variável possivelmente não definida sumiram (eram 290), e as
 por comandos que escrevem variáveis caíram de 216 para 42.
+
+## 21. Índices vindos de strings, catch/try, return -options
+
+### Índices
+
+- Um índice que é uma string não constante (`end-$k` já montado, `$i`
+  sem tipo) é convertido em tempo de execução com `Tcl_GetIntForIndex`
+  (`jt_index`), com o erro do Tcl (`bad index "x": must be
+  integer?[+-]integer? or end?[+-]integer?`). Um índice `num` também; um
+  double dá esse mesmo erro.
+- `lindex` com índice string segue a regra do Tcl de que o índice é uma
+  **lista de índices** (`jt_lindex`): um índice só, pelo caminho rápido;
+  vários ou nenhum, pelo próprio `::lindex` (`lindex $l ""` devolve a lista).
+
+### catch e try
+
+- Dentro de uma faixa `catch` do bytecode, **todo desvio de erro** do C
+  gerado vai para o tratador da faixa: `label` troca `E_out` (e `E_ovf`,
+  `E_div0`…) por `E_out_c<i>` de acordo com a faixa mais interna em que a
+  instrução está. O tratador põe o código em `_jtcode`, libera os valores
+  próprios da pilha acima da profundidade em que a faixa começou e segue
+  para o alvo do catch. Isso vale também para erros de chamadas diretas
+  entre `jit::proc`, saídas para o Tcl e helpers.
+- `pushResult`, `pushReturnCode`, `pushReturnOpts` (`Tcl_GetReturnOptions`
+  com `_jtcode`), e `endCatch` limpa o resultado, como no Tcl.
+- `break`/`continue` dentro de um catch viram os códigos 3 e 4. `return
+  valor` dentro de um catch vira o código 2, com as opções `-code 0 -level
+  1`; é assim que o `try` repropaga um `return` de um tratador.
+- Análise: o `beginCatch` cria uma aresta para o alvo com a pilha desse
+  ponto, com os empréstimos materializados. As variáveis definidas dentro
+  da faixa podem não estar definidas no alvo, e as leituras depois do
+  catch checam isso em tempo de execução (§20).
+- **`try`** usa as mesmas faixas, mais `dict set` numa variável temporária
+  (`-during`) e `returnStk`. `on error`, `trap`, `on ok`, `on break` e
+  `finally` funcionam.
+
+### return -options e dict set em locais
+
+- `returnStk` (`return -options $o $v`, `return -code $c`):
+  `-level 0 -code ok` segue com o valor; `-level 1 -code ok` retorna do
+  proc; `-code error` levanta o erro com as opções. Outros códigos e níveis
+  dão um erro explicando que não são suportados.
+- `dict set` numa variável local, que antes era recusado. A variável é
+  copiada se estiver compartilhada; o erro de um valor que não é dict é o do
+  Tcl.
+- `dict getdef` pelo fallback.
+
+### Junções número + string na pilha
+
+Um ponto de junção com número (ou char) num caminho e string no outro
+(`catch {expr …} m`, `$c ? $x : "-"`) era recusado. Agora o valor vira
+string e o número é encaixotado na aresta.
+
+### Correções no caminho
+
+- `incr` de uma variável ligada por um `num` não tinha código (erro interno
+  do gerador, visto no levantamento em `::yaml::_ungetc`).
+- `jt_num_int` usa a conversão do próprio Tcl, com a mesma mensagem e o
+  mesmo `errorCode` (`TCL VALUE INTEGER`).
+- O cabeçalho mínimo ganhou `TCL_RETURN`, `TCL_BREAK`, `TCL_CONTINUE`; o
+  `JT_LINT` com o cabeçalho mínimo pegou a falta.
+
+### Efeito no tcllib
+
+2370 → **2575 procs compilando (71,3%)**. As recusas por `catch`/`try` (189)
+sumiram.

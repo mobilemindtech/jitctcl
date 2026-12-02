@@ -213,4 +213,13 @@ test expr-1.1 {expr of a string: canonical number, or the string} {
     difftest tc {s} - { expr {$s} } {{abc} {0x10} {" 12 "} {1.50} {1e3} {nan} {99999999999999999999} {""} {{1 2}} {true} {007}}
 } {}
 
+test var-2.8 {incr of linked variables by a dynamic number} {
+    both {variable data; array set data {start 10 current 3}; variable n 5} {len} {
+        variable data; variable n
+        incr data(start) [expr {-$len}]
+        incr n [expr {$len * 2}]
+        list $data(start) $n
+    } {{%NS::f 3} {%NS::f 1.5}}
+} {}
+
 cleanupTests

@@ -27,6 +27,8 @@ namespace eval ::jitc::tcl::frontend {
         loadStk storeStk incrStkImm incrStk appendStk lappendStk loadArrayStk storeArrayStk
         incrArrayStkImm incrArrayStk appendArrayStk lappendArrayStk existStk existArrayStk
         unsetStk unsetArrayStk currentNamespace originCmd
+        beginCatch endCatch pushResult pushReturnCode pushReturnOpts syntax returnStk dictSet
+        break continue
     }
 }
 

@@ -588,13 +588,14 @@ JT_FN Tcl_Obj *jt_box_num(int t, Tcl_WideInt i, double d) {
 /* a num where an integer is required (typed parameter, return, incr) */
 JT_FN int jt_num_int(Tcl_Interp *interp, int t, Tcl_WideInt i, double d, Tcl_WideInt *r) {
     Tcl_Obj *o;
+    int rc;
     if (!t) { *r = i; return TCL_OK; }
+    /* Tcl's own conversion of the double: its message and errorCode */
     o = Tcl_NewDoubleObj(d);
     Tcl_IncrRefCount(o);
-    Tcl_SetObjResult(interp, Tcl_ObjPrintf("expected integer but got \"%s\"", Tcl_GetString(o)));
+    rc = Tcl_GetWideIntFromObj(interp, o, r);
     Tcl_DecrRefCount(o);
-    Tcl_SetErrorCode(interp, "TCL", "VALUE", "NUMBER", (char *)NULL);
-    return TCL_ERROR;
+    return rc;
 }
 
 JT_FN void jt_append_num(Tcl_Obj *r, int t, Tcl_WideInt i, double d) {
@@ -662,4 +663,49 @@ JT_FN Tcl_Obj *jt_lindex(Tcl_Interp *interp, Tcl_Obj *l, Tcl_Obj *i) {
     Tcl_IncrRefCount(r);
     Tcl_ResetResult(interp);
     return r;
+}
+
+/* return -options $opts $value: 0 go on with *res (-level 0 -code ok), 2
+ * return *res from the proc (-level 1 -code ok), 1 error (-code error, or
+ * a code a jit::proc cannot propagate).  *res: a new reference */
+JT_FN int jt_return_stk(Tcl_Interp *interp, Tcl_Obj *opts, Tcl_Obj *value, Tcl_Obj **res) {
+    Tcl_Obj *k, *v;
+    int code = TCL_OK, level = 1, n;
+    k = Tcl_NewStringObj("-code", -1); Tcl_IncrRefCount(k);
+    if (Tcl_DictObjGet(interp, opts, k, &v) != TCL_OK) { Tcl_DecrRefCount(k); return 1; }
+    Tcl_DecrRefCount(k);
+    if (v) {
+        static const char *const names[] = {"ok", "error", "return", "break", "continue", NULL};
+        if (Tcl_GetIntFromObj(NULL, v, &code) != TCL_OK
+                && Tcl_GetIndexFromObj(interp, v, names, "completion code", 0, &code) != TCL_OK) return 1;
+    }
+    k = Tcl_NewStringObj("-level", -1); Tcl_IncrRefCount(k);
+    Tcl_DictObjGet(NULL, opts, k, &v);
+    Tcl_DecrRefCount(k);
+    if (v && Tcl_GetIntFromObj(interp, v, &level) != TCL_OK) return 1;
+    if (code == TCL_ERROR && level <= 1) { jt_return_opts(interp, value, opts); return 1; }
+    if (code == TCL_OK && (level == 0 || level == 1)) {
+        *res = value;
+        Tcl_IncrRefCount(value);
+        return level == 0 ? 0 : 2;
+    }
+    n = code;
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf(
+        "return -code %d -level %d inside a jit::proc is not supported", n, level));
+    Tcl_SetErrorCode(interp, "JITC", "TCL", "RETURNCODE", (char *)NULL);
+    return 1;
+}
+JT_FN int jt_err_retkind(Tcl_Interp *interp) {
+    Tcl_SetObjResult(interp, Tcl_NewStringObj(
+        "return -options in a jit::proc with a declared non-string return type", -1));
+    return TCL_ERROR;
+}
+
+/* the return options of `return -code CODE -level LEVEL` (for a return
+ * caught by catch, which reads them with Tcl_GetReturnOptions) */
+JT_FN void jt_set_return_opts(Tcl_Interp *interp, int code, int level) {
+    Tcl_Obj *o = Tcl_ObjPrintf("-code %d -level %d", code, level);
+    Tcl_IncrRefCount(o);
+    Tcl_SetReturnOptions(interp, o);
+    Tcl_DecrRefCount(o);
 }

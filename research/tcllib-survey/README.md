@@ -183,3 +183,18 @@ Recusas agora (1241 procs): variáveis que vivem no Tcl 299 (arrays locais,
 string em `lindex`/`string index`/`string range` (~156), `return` com opções
 calculadas (91), proc que devolve números e strings sem tipo declarado (64),
 `info level` (41), `subst` (35), `rand()` (25).
+
+## Re-levantamento após índices de strings e catch/try
+
+| | antes | depois |
+|---|---:|---:|
+| compilam | 2370 (65,6%) | **2575 (71,3%)** |
+| … sem saída para o Tcl | 668 | 700 |
+| erros internos do gerador | 0 | 1 (corrigido: `incr` de variável ligada por `num`) |
+
+Recusas agora (1036): variáveis que vivem no Tcl 357 (arrays locais,
+`uplevel`, `variable` como comando), `eval` e nomes calculados 262,
+comandos que escrevem variáveis com nomes calculados 61, e "outros" 356: proc
+que devolve números e strings sem tipo declarado (115), `info level` (50),
+`rand()` (46), `subst` (35), `{*}` (25), `switch` com escapes (21),
+`namespace which` (17), `return -level 2` (16).

@@ -68,7 +68,7 @@ typedef struct Tcl_ObjType Tcl_ObjType;
 $irep
 $obj
 "
-foreach m {TCL_OK TCL_ERROR TCL_APPEND_VALUE TCL_LIST_ELEMENT TCL_LEAVE_ERR_MSG} {
+foreach m {TCL_OK TCL_ERROR TCL_RETURN TCL_BREAK TCL_CONTINUE TCL_APPEND_VALUE TCL_LIST_ELEMENT TCL_LEAVE_ERR_MSG} {
     append out "#define $m [one "#define $m (\[^\\n\]+)" $macros $m]\n"
 }
 append out {

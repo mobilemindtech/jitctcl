@@ -205,16 +205,14 @@ test fb-1.9 {-strict rejects opcodes without C code} {
 test fb-1.10 {operations on variables still need C code} {
     set r {}
     foreach body {
-        { set d {}; dict set d a 1; return $d }
         { return [lmap x {a b} { string toupper $x }] }
         { set a(x) 1; return $a(x) }
     } {
         lappend r [lindex [split [lindex [compileError fbv[llength $r] {} $body] 1] \n] 0]
     }
     join $r \n
-} {jit::proc ::ce::fbv0::fbv0: dict set on a variable (planned; use dict replace and set the result) is not supported yet
-jit::proc ::ce::fbv1::fbv1: lmap (planned; use foreach and lappend) is not supported yet
-jit::proc ::ce::fbv2::fbv2: local arrays are not supported (link the array with variable/global/upvar, or use a dict)}
+} {jit::proc ::ce::fbv0::fbv0: lmap (planned; use foreach and lappend) is not supported yet
+jit::proc ::ce::fbv1::fbv1: local arrays are not supported (link the array with variable/global/upvar, or use a dict)}
 
 # ---------------------------------------------------------------- args
 test args-1.1 {args collects the remaining words as a list} {
@@ -246,5 +244,45 @@ test args-1.6 {too few words in a direct call to a variadic proc} -body {
     jit::compile ::ce::va6
 } -returnCodes error -result {jit::proc ::ce::va6::g: wrong # args in call to ::ce::va6::f (expected 2.., got 1)
     at line 1: f 1}
+
+# ---------------------------------------------------------------- catch / try
+proc ::boom {x} { if {$x eq "e"} { error "boom $x" "" {MY CODE} }; return "fine $x" }
+test catch-1.1 {catch: result, message, options} {
+    set r {}
+    lappend r [difftest c1 {x} - { list [catch {boom $x} m] $m } {{e} {k}}]
+    lappend r [difftest c2 {x} - { set rc [catch {boom $x} m o]; list $rc $m [dict get $o -code] [dict getdef $o -errorcode -] } {{e} {k}}]
+    lappend r [difftest c3 {n:int} - { if {[catch {expr {10 / $n}} m]} { return "err: $m" }; return "ok: $m" } {{0} {2}}]
+    string trim [join $r ""]
+} {}
+test catch-1.2 {catch in loops, break and continue caught as codes 3 and 4, nested} {
+    set r {}
+    lappend r [difftest c4 {l:list} - { set r {}; foreach x $l { if {[catch {boom $x} m]} { lappend r E } else { lappend r $m } }; return $r } {{{a e b e}}}]
+    lappend r [difftest c5 {l:list} - { set n 0; foreach x $l { set rc [catch { if {$x eq "b"} break; if {$x eq "c"} continue; incr n }]; lappend r $rc }; list $n $r } {{{a b c d}}}]
+    lappend r [difftest c6 {x} - { catch { catch {boom $x} inner; boom e } outer; list $inner $outer } {{e} {k}}]
+    lappend r [difftest c7 {l:list} - { set r {}; foreach x $l { lappend r [catch { list [string toupper $x] [string repeat $x 3] [boom $x] } m] $m }; return $r } {{{a e}}}]
+    string trim [join $r ""]
+} {}
+test catch-1.3 {errors of a direct call between jit::procs are caught} -body {
+    namespace eval ::dc { jit::proc inner {x} { if {$x eq "e"} { error "inner $x" }; return "in $x" } }
+    namespace eval ::dc { jit::proc outer {l:list} { set r {}; foreach x $l { lappend r [catch {inner $x} m] $m }; return $r } }
+    ::dc::outer {a e b}
+} -result {0 {in a} 1 {inner e} 0 {in b}}
+test try-1.1 {try: on error, trap, on ok, on break, finally} {
+    set r {}
+    lappend r [difftest t1 {x} - { try { boom $x } on error {m} { return "caught $m" } } {{e} {k}}]
+    lappend r [difftest t2 {x} - { try { boom $x } trap {MY CODE} {m o} { return "trapped [dict get $o -errorcode]" } on ok {r} { return "ok $r" } } {{e} {k}}]
+    lappend r [difftest t3 {x} - { set log {}; try { boom $x } on error {m} { lappend log err } finally { lappend log fin }; return $log } {{e} {k}}]
+    lappend r [difftest t4 {x} - { try { set v [boom $x] } finally { set z 1 }; return $v } {{e} {k}}]
+    lappend r [difftest t5 {l:list} - { set r {}; foreach x $l { try { if {$x eq "b"} { break } ; lappend r $x } on break {} { lappend r BRK } }; return $r } {{{a b c}}}]
+    string trim [join $r ""]
+} {}
+test try-1.2 {return -options / -code with computed values; dict set on a local} {
+    set r {}
+    lappend r [difftest r1 {c} - { return -code $c -level 0 "v" } {{ok} {error} {0} {1}}]
+    lappend r [difftest d1 {k v} - { set d {a 1}; dict set d $k $v; dict set d n m 2; return $d } {{a 9} {b 2}}]
+    lappend r [difftest d2 {} - { dict set d x 1; return $d } {{}}]
+    lappend r [difftest q1 {c:int x:int} - { expr {$c ? $x : "-"} } {{0 5} {1 5}}]
+    string trim [join $r ""]
+} {}
 
 cleanupTests

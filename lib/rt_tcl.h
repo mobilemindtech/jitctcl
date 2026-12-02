@@ -38,6 +38,9 @@ typedef struct Tcl_Obj {
 } Tcl_Obj;
 #define TCL_OK 0
 #define TCL_ERROR 1
+#define TCL_RETURN 2
+#define TCL_BREAK 3
+#define TCL_CONTINUE 4
 #define TCL_APPEND_VALUE 4
 #define TCL_LIST_ELEMENT 8
 #define TCL_LEAVE_ERR_MSG 0x200
@@ -57,10 +60,13 @@ double fmod(double, double); double hypot(double, double);
 
 extern void TclFreeObj(Tcl_Obj *objPtr);
 extern void Tcl_AppendObjToObj(Tcl_Obj *objPtr, Tcl_Obj *appendObjPtr);
+extern int Tcl_DictObjPutKeyList(Tcl_Interp *interp, Tcl_Obj *dictPtr, Tcl_Size keyc, Tcl_Obj *const *keyv, Tcl_Obj *valuePtr);
 extern Tcl_Obj * Tcl_DuplicateObj(Tcl_Obj *objPtr);
 extern int Tcl_GetBooleanFromObj(Tcl_Interp *interp, Tcl_Obj *objPtr, int *intPtr);
 extern Tcl_Size Tcl_GetCharLength(Tcl_Obj *objPtr);
 extern int Tcl_GetDoubleFromObj(Tcl_Interp *interp, Tcl_Obj *objPtr, double *doublePtr);
+extern Tcl_Obj * Tcl_GetObjResult(Tcl_Interp *interp);
+extern Tcl_Obj * Tcl_GetReturnOptions(Tcl_Interp *interp, int result);
 extern char * Tcl_GetString(Tcl_Obj *objPtr);
 extern char * Tcl_GetStringFromObj(Tcl_Obj *objPtr, Tcl_Size *lengthPtr);
 extern Tcl_UniChar * Tcl_GetUnicodeFromObj(Tcl_Obj *objPtr, Tcl_Size *lengthPtr);
@@ -69,6 +75,7 @@ extern int Tcl_ListObjAppendElement(Tcl_Interp *interp, Tcl_Obj *listPtr, Tcl_Ob
 extern int Tcl_ListObjAppendList(Tcl_Interp *interp, Tcl_Obj *listPtr, Tcl_Obj *elemListPtr);
 extern int Tcl_ListObjGetElements(Tcl_Interp *interp, Tcl_Obj *listPtr, Tcl_Size *objcPtr, Tcl_Obj ***objvPtr);
 extern int Tcl_ListObjLength(Tcl_Interp *interp, Tcl_Obj *listPtr, Tcl_Size *lengthPtr);
+extern Tcl_Obj * Tcl_NewDictObj(void);
 extern Tcl_Obj * Tcl_NewDoubleObj(double doubleValue);
 extern Tcl_Obj * Tcl_NewListObj(Tcl_Size objc, Tcl_Obj *const objv[]);
 extern Tcl_Obj * Tcl_NewObj(void);

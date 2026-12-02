@@ -306,3 +306,7 @@ JT_FN Tcl_WideInt jt_index(Tcl_Interp *interp, Tcl_Obj *o, Tcl_WideInt n);
 JT_FN Tcl_WideInt jt_index_d(Tcl_Interp *interp, double d, Tcl_WideInt n);
 /* lindex with a string index (an index list in Tcl) */
 JT_FN Tcl_Obj *jt_lindex(Tcl_Interp *interp, Tcl_Obj *l, Tcl_Obj *i);
+/* return -options $opts $value (0 go on, 2 return from the proc, 1 error) */
+JT_FN int jt_return_stk(Tcl_Interp *interp, Tcl_Obj *opts, Tcl_Obj *value, Tcl_Obj **res);
+JT_FN int jt_err_retkind(Tcl_Interp *interp);
+JT_FN void jt_set_return_opts(Tcl_Interp *interp, int code, int level);

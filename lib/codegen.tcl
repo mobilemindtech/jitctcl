@@ -107,8 +107,13 @@ proc ::jitc::tcl::codegen::slot {d t} {
     dict set used $n $t
     return $n
 }
+# Inside a catch range (curCatch: its index), error exits go to the range's
+# handler instead of the function's: E_out -> E_out_c<i>, E_ovf -> E_ovf_c<i>...
 proc ::jitc::tcl::codegen::label {name} {
-    variable labels
+    variable labels; variable curCatch
+    if {[info exists curCatch] && $curCatch ne "" && $name in {E_out E_ovf E_div0 E_dom E_nshift E_zpow}} {
+        set name ${name}_c$curCatch
+    }
     dict set labels $name 1
     return $name
 }
@@ -253,6 +258,12 @@ proc ::jitc::tcl::codegen::Materialize {from to} {
             set s [slot $k obj]
             append c "  $s = [E $k $f]; Tcl_IncrRefCount($s);\n"
         }
+        if {[owned $t] && [K $f] in {int double num char}} {
+            set s [slot $k obj]
+            lassign [Obj $k $f] p1 o p2
+            if {$p1 eq ""} { append c "  $s = $o; Tcl_IncrRefCount($s);\n" } \
+            else { append c "  \{ $p1$s = $o; Tcl_IncrRefCount($s);$p2 \}\n" }
+        }
         if {[K $t] eq "num" && [K $f] in {int double}} {
             append c "  [lindex [NumSlot $k] 0] = [expr {[K $f] eq "int" ? 0 : 1}];\n"
         }
@@ -377,6 +388,8 @@ proc ::jitc::tcl::codegen::typedProto {i P ret} {
 # ---------------------------------------------------------------- one proc
 proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     variable used {}; variable labels {}; variable ucache; variable states; variable hz {}
+    variable curCatch ""
+    set catchBase {}        ;# catch index -> stack depth at its beginCatch
     set bc [dict get $P bc]
     set lits_ [dict get $bc lits]
     set ret [dict get $info ret]
@@ -427,6 +440,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         append body [Materialize [lrange $stack 0 $keep-1] [lrange $out 0 $keep-1]]
 
         set fall 1          ;# instruction falls through to the next one
+        set curCatch [::jitc::tcl::analyze::CatchAt $bc $pc]
         set c ""
         switch -- $op {
             linked { append c [LinkC $linkOp $a $pc $stack $P $calls] }
@@ -626,7 +640,69 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 append c [Done $k1 $top $rk]
                 set fall 0
             }
+            beginCatch {
+                dict set catchBase [lindex $a 0] $n
+                append c "  _jtcode = TCL_OK;\n"
+            }
+            endCatch { append c "  Tcl_ResetResult(interp);\n" }
+            pushResult { append c "  [slot $n obj] = Tcl_GetObjResult(interp); Tcl_IncrRefCount([slot $n obj]);\n" }
+            pushReturnCode { append c "  [slot $n int] = _jtcode;\n" }
+            pushReturnOpts { append c "  [slot $n obj] = Tcl_GetReturnOptions(interp, _jtcode); Tcl_IncrRefCount([slot $n obj]);\n" }
+            break - continue {
+                # caught by the enclosing catch as code 3 / 4
+                append c "  _jtcode = [expr {$op eq "break" ? 3 : 4}]; Tcl_ResetResult(interp); goto C_$curCatch;\n"
+                set fall 0
+            }
+            syntax {
+                lassign [Obj $k2 $sec] pre mo post
+                lassign [Obj $k1 $top] pre2 oo post2
+                append c "  { $pre$pre2 jt_return_opts(interp, $mo, $oo);$post$post2 }\n  goto [label E_out];\n"
+                set fall 0
+            }
+            returnStk {
+                # stack: options, value (top)
+                lassign [Obj $k2 $sec] pre oo post
+                lassign [Obj $k1 $top] pre2 vo post2
+                append c "  \{ Tcl_Obj *_v = NULL; int _c; $pre${pre2}_c = jt_return_stk(interp, $oo, $vo, &_v);$post$post2[Drops [list $k1 $top $k2 $sec]]\n"
+                append c "    if (_c == 1) goto [label E_out];\n"
+                switch -- $rk {
+                    obj { append c "    if (_c == 2) \{ *rv = _v; goto [label Q_ok]; \}\n" }
+                    void { append c "    if (_c == 2) \{ Tcl_DecrRefCount(_v); goto [label Q_ok]; \}\n" }
+                    default { append c "    if (_c == 2) \{ Tcl_DecrRefCount(_v); jt_err_retkind(interp); goto [label E_out]; \}\n" }
+                }
+                append c "    [slot $k2 obj] = _v; \}\n"
+            }
+            dictSet {
+                lassign $a nk v
+                set base [expr {$n - $nk - 1}]
+                set pre ""; set post ""; set keys {}
+                for {set kk $base} {$kk < $n - 1} {incr kk} {
+                    lassign [Obj $kk [lindex $stack $kk]] p1 o p2
+                    append pre $p1; append post $p2; lappend keys $o
+                }
+                lassign [Obj $k1 $top] p1 vo p2
+                append pre $p1; append post $p2
+                append c "  \{ Tcl_Obj *_k\[$nk\]; int _rc; $pre"
+                set j 0
+                foreach o $keys { append c "_k\[$j\] = $o; "; incr j }
+                append c "\n    if (!v$v) \{ v$v = Tcl_NewDictObj(); Tcl_IncrRefCount(v$v); \}\n"
+                append c "    else if (Tcl_IsShared(v$v)) \{ Tcl_Obj *_d = Tcl_DuplicateObj(v$v); Tcl_IncrRefCount(_d); Tcl_DecrRefCount(v$v); v$v = _d; \}\n"
+                append c "    _rc = Tcl_DictObjPutKeyList(interp, v$v, $nk, _k, $vo);$post if (_rc != TCL_OK) goto [label E_out];[Drops [Top $stack [expr {$nk + 1}]]] \}\n"
+                append c [RefreshVar $v]
+            }
             returnImm {
+              if {[lindex $a 0] == 0} {
+                # return value (-code ok -level 1): inside a catch it is caught
+                # as code 2 (try re-raises it with returnStk); else it returns
+                if {$curCatch ne ""} {
+                    lassign [Obj $k2 $sec] pre mo post
+                    append c "  \{ ${pre}Tcl_SetObjResult(interp, $mo); jt_set_return_opts(interp, TCL_OK, 1);$post \}\n"
+                    append c "  _jtcode = TCL_RETURN; goto C_$curCatch;\n"
+                } else {
+                    append c [Done $k2 $sec $rk]
+                }
+                set fall 0
+              } else {
                 lassign [Obj $k2 $sec] pre mo post
                 if {[HasA $top text] && [A $top text] eq ""} {
                     append c "  { $pre Tcl_SetObjResult(interp, $mo);$post }\n"
@@ -636,6 +712,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 }
                 append c "  goto [label E_out];\n"
                 set fall 0
+              }
             }
             uminus - uplus {
                 switch -- [K $top] {
@@ -992,6 +1069,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     set np [llength [dict get $P sig params]]
     set cc "[typedProto $i $P $ret] {\n"
     set objvars {}
+    if {[dict size $catchBase]} { append cc "  int _jtcode = TCL_OK;\n" }
     dict for {v t} $localT {
         if {$t eq "none"} continue
         if {$t eq "link"} { append cc "  Tcl_Obj *v$v = NULL;\n"; lappend objvars v$v; continue }
@@ -1028,6 +1106,20 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     foreach {lab fn} {E_ovf jt_err_overflow E_div0 jt_err_divzero E_dom jt_err_domain
                       E_nshift jt_err_negshift E_zpow jt_err_zeropow} {
         if {[dict exists $labels $lab]} { append cc "$lab: $fn\(interp); goto E_out;\n"; dict set labels E_out 1 }
+        foreach ci [dict keys $catchBase] {
+            if {[dict exists $labels ${lab}_c$ci]} { append cc "${lab}_c$ci: $fn\(interp); goto E_out_c$ci;\n"; dict set labels E_out_c$ci 1 }
+        }
+    }
+    # catch handlers: drop the owned values above the range's stack depth,
+    # then go on at the catch target with the code in _jtcode
+    set ex [dict get $bc exceptions]
+    dict for {ci base} $catchBase {
+        if {[dict exists $labels E_out_c$ci]} { append cc "E_out_c$ci: _jtcode = TCL_ERROR;\n" }
+        append cc "C_$ci: ;"
+        dict for {name t} $used {
+            if {$t eq "obj" && [regexp {^s(\d+)o$} $name -> d] && $d >= $base} { append cc " JT_DROP($name);" }
+        }
+        append cc " goto L[dict get [lindex $ex $ci] catch];\n"
     }
     if {[dict exists $labels Q_ok]} { append cc "Q_ok: $cleanup return TCL_OK;\n" }
     if {[dict exists $labels E_out]} { append cc "E_out: $cleanup return TCL_ERROR;\n" }
@@ -1045,7 +1137,10 @@ proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
     }
     switch -- $op {
         tryCvtToBoolean - existScalar - unsetScalar - arrayExistsImm - arrayMakeImm
-            - currentNamespace { return 0 }
+            - currentNamespace - beginCatch - endCatch - pushResult - pushReturnCode
+            - pushReturnOpts - break - continue { return 0 }
+        syntax - returnStk { return 2 }
+        dictSet { return [expr {[lindex $a 0] + 1}] }
         numericType - jtBoolOr - variable - upvar - nsupvar - loadArray - incrArrayImm - originCmd
             - existArray - unsetArray { return 1 }
         storeArray - incrArray - appendArray - lappendArray { return 2 }
@@ -1549,6 +1644,10 @@ proc ::jitc::tcl::codegen::Move {from to v} {
 }
 # integer amount of incr: {pre cexpr}
 proc ::jitc::tcl::codegen::Amount {k v} {
+    if {[K $v] eq "num"} {
+        lassign [NumSlot $k] nt ni nd
+        return [list "Tcl_WideInt _amt; if (jt_num_int(interp, $nt, $ni, $nd, &_amt) != TCL_OK) goto [label E_out]; " _amt]
+    }
     if {[K $v] eq "obj"} {
         return [list "Tcl_WideInt _amt; if (Tcl_GetWideIntFromObj(interp, [E $k $v], &_amt) != TCL_OK) goto [label E_out]; " _amt]
     }

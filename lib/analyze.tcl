@@ -37,7 +37,6 @@ namespace eval ::jitc::tcl::analyze {
         yield "yield"
         verifyDict "dict operations (planned)"
         dictDone "dict operations (planned)"
-        dictSet "dict set on a variable (planned; use dict replace and set the result)"
         dictIncrImm "dict incr on a variable (planned)"
         dictAppend "dict append on a variable (planned)"
         dictLappend "dict lappend on a variable (planned)"
@@ -65,6 +64,7 @@ proc ::jitc::tcl::analyze::Fallback {op a} {
         lsetFlat     { list [lindex $a 0] ${rt}::lset obj }
         dictGet      { list [expr {[lindex $a 0] + 1}] ::tcl::dict::get obj }
         dictExists   { list [expr {[lindex $a 0] + 1}] ::tcl::dict::exists int }
+        dictGetDef   { list [expr {[lindex $a 0] + 2}] ::tcl::dict::getdef obj }
         lreplace {
             switch -- [lindex $a 1] {
                 1 { list [lindex $a 0] ::lreplace obj }
@@ -173,6 +173,20 @@ proc ::jitc::tcl::analyze::Mirrors {P localT argv} {
     dict create locals $locals links $links
 }
 
+# Innermost catch range containing pc: its index in the exception table, or ""
+proc ::jitc::tcl::analyze::CatchAt {bc pc} {
+    set best ""; set lev -1
+    set i 0
+    foreach e [dict get $bc exceptions] {
+        if {[dict get $e type] eq "catch" && $pc >= [dict get $e from] && $pc <= [dict get $e to]
+                && [dict get $e level] > $lev} {
+            set best $i; set lev [dict get $e level]
+        }
+        incr i
+    }
+    return $best
+}
+
 # absolute name of a namespace variable named in proc namespace ns
 proc ::jitc::tcl::analyze::NsVarName {ns name} {
     if {[string match ::* $name]} { return $name }
@@ -245,6 +259,8 @@ proc ::jitc::tcl::analyze::join {P pc a b what} {
     if {$kb eq "none"} { return $a }
     if {$ka ne $kb} {
         if {$ka in {int double num} && $kb in {int double num}} { return [V num] }
+        # a number or char and a string: a string (boxed on the edge)
+        if {$ka in {int double num char obj} && $kb in {int double num char obj}} { return [V obj] }
         return [V junk]
     }
     set attrs {}
@@ -649,6 +665,50 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 lappend stack [V obj src $v]
                 if {$op eq "appendScalar"} { dict set ucache $v 1 }
             }
+            beginCatch {
+                # errors in the range go to the catch target with this stack;
+                # values on it become owned (code in the range must not
+                # change what the target sees)
+                set e [lindex [dict get $bc exceptions] [lindex $a 0]]
+                foreach v [lsort -unique [lmap x $stack {expr {[HasA $x src] ? [A $x src] : ""}}]] {
+                    if {$v ne ""} { set stack [unalias $stack $v] }
+                }
+                set t [dict get $e catch]
+                dict set targets $t 1
+                lappend succ $t
+            }
+            endCatch { }
+            pushResult - pushReturnOpts { lappend stack [V obj] }
+            pushReturnCode { lappend stack [V int] }
+            break - continue {
+                # only inside a catch: caught as code 3 / 4
+                if {[CatchAt $bc $pc] eq ""} { Err $P $pc "$op outside a loop is not supported" }
+                set succ {}
+            }
+            syntax {
+                # an expression that does not compile: raises its error
+                needStr $P $pc [lindex $stack end-1] "error message"
+                set succ {}
+            }
+            returnStk {
+                # return -options $opts $value: goes on (-level 0 -code ok),
+                # returns from the proc (-level 1 -code ok), or raises an error
+                needStr $P $pc $top "return options"; needStr $P $pc [lindex $stack end-1] "return value"
+                set stack [lreplace $stack end-1 end [V obj]]
+                lappend rets obj
+            }
+            dictSet {
+                # dict set on a local
+                lassign $a nk v
+                if {[dict get $localT $v] eq "link"} { Err $P $pc "dict set on a linked variable is not supported yet" }
+                foreach w [lrange $stack end-$nk end] { needStr $P $pc $w "dict set" }
+                set stack [lrange $stack 0 end-[expr {$nk + 1}]]
+                SetVar $P $pc localT changed $v obj
+                if {![dict exists $assigned $v]} { dict set nullable $v 1 }
+                dict set assigned $v 1
+                set stack [unalias $stack $v]
+                lappend stack [V obj src $v]
+            }
             existScalar {
                 # info exists on a local
                 set v [lindex $a 0]
@@ -708,8 +768,15 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             }
             returnImm {
                 lassign $a code level
-                if {$code != 1} { Err $P $pc "return -code $code is not supported (only errors)" }
-                needStr $P $pc [lindex $stack end-1] "error message"
+                if {!($code == 1 || ($code == 0 && $level == 1))} {
+                    Err $P $pc "return -code $code -level $level is not supported (only errors and plain returns)"
+                }
+                needStr $P $pc [lindex $stack end-1] "return value"
+                # a plain return inside a catch is caught (code 2); outside, it returns
+                if {$code == 0 && [CatchAt $bc $pc] eq ""} {
+                    set rv [lindex $stack end-1]
+                    lappend rets [expr {[K $rv] eq "obj" && [HasA $rv text] && [A $rv text] eq "" ? "void" : [K $rv]}]
+                }
                 set succ {}
             }
             uminus { set stack [lreplace $stack end end [V [needNum $P $pc $top "unary minus"]]] }
@@ -1066,11 +1133,6 @@ proc ::jitc::tcl::analyze::OpName {op} {
 
 proc ::jitc::tcl::analyze::precheck {P} {
     set bc [dict get $P bc]
-    foreach e [dict get $bc exceptions] {
-        if {[dict get $e type] ne "loop"} {
-            Err $P [list [dict get $e from] enclosing] "catch/try is not supported yet"
-        }
-    }
     foreach p [dict get $P sig params] {
         set t [dict get $p type]
         if {$t eq "bytes"} { Err $P -1 "parameter type bytes is not supported yet" }

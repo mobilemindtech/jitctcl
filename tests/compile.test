@@ -188,10 +188,10 @@ test err-1.5 {untyped parameter used as a number} {
 test err-1.6 {numbers and strings in one variable} {
     difftest str {n:int} - { set s "abc"; if {$n} { set s $n }; append s x; return $s } {{0} {7}}
 } {}
-test err-1.7 {catch} {
-    compileError ctch {n:int} { catch { expr {1/$n} }; return $n }
-} {{JITC TCL COMPILE} {jit::proc ::ce::ctch::ctch: catch/try is not supported yet
-    at line 1: catch { expr {1/$n} }}}
+test err-1.7 {lmap is not supported yet} {
+    compileError ctch {l:list} { return [lmap x $l { string toupper $x }] }
+} {{JITC TCL COMPILE} {jit::proc ::ce::ctch::ctch: lmap (planned; use foreach and lappend) is not supported yet
+    at line 1: lmap x $l { string toupper $x }}}
 test err-1.8 {declared int but returns double} {
     compileError rdbl {n:int} int { expr {$n / 2.0} }
 } {{JITC TCL COMPILE} {jit::proc ::ce::rdbl::rdbl: declared to return int but returns double}}
@@ -207,7 +207,7 @@ test life-1.1 {lazy compile and redefinition} -body {
 } -result {1 compiled stubs 2}
 test life-1.2 {-onfail interp falls back to Tcl} -body {
     jit::configure -onfail interp
-    namespace eval ::dt::of { jit::proc of {s:string} { catch {incr s}; string length $s } }
+    namespace eval ::dt::of { jit::proc of {s:string} { lmap c [split $s ""] { string length $c }; string length $s } }
     set r [::dt::of::of hello]
     jit::configure -onfail error
     list $r [dict get $::jitc::tcl::modules ::dt::of state]
