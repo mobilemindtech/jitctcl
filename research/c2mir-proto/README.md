@@ -1,5 +1,7 @@
 # Protótipo: backend próprio sobre o c2mir do MIR oficial
 
+> Concluído: o protótipo virou o backend `native/jtmir.c` (docs/design.md §19).
+
 Pergunta: o jitc-tcl precisa do jitc (Cyan Ogilvie: libslimcc + forks do
 slimcc e do MIR), ou dá para ter um backend próprio direto sobre o MIR
 oficial (`vnmakarov/mir`, MIT), que já traz um compilador C (c2mir)?

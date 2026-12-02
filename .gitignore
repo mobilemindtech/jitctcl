@@ -10,3 +10,7 @@ jt_lint/
 research/tcllib-survey/out/
 research/c2mir-proto/mir/
 research/c2mir-proto/*.so
+native/mir/
+native/*.o
+lib/libjtmir.so
+research/c2mir-proto/mirfork/

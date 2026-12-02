@@ -54,7 +54,7 @@ proc compileError {name arglist args} {
 # JT_LINT=1: also compile every generated module with gcc -Wall (catches C
 # bugs such as macro variable capture that MIR silently accepts), in both
 # arrangements: rt.h + rt_impl.c on <tcl.h> (jitc), and rt.h on the minimal
-# rt_tcl.h (c2mir)
+# rt_tcl.h (mir)
 if {[info exists ::env(JT_LINT)] && $::env(JT_LINT)} {
     set ::jt_lint_n 0
     trace add execution ::jitc::tcl::CompileModule leave {apply {{cmd code res op} {

@@ -1,0 +1,465 @@
+/* jtmir.c -- the MIR backend of jitc::tcl
+ *
+ * Compiles the C that jitc::tcl generates, in process, with the C compiler
+ * (c2mir) and the code generator of MIR (https://github.com/vnmakarov/mir,
+ * MIT), and binds the entry points as Tcl commands.
+ *
+ *   jtmir::compile code ?-O level? ?-lazy bool? ?-peephole bool?  -> handle
+ *   jtmir::bind cmdName handle symbol
+ *   jtmir::release handle
+ *   jtmir::dump code                 MIR of code (after the jump peephole)
+ *   jtmir::info                      {units N peepholes N}
+ *
+ * A unit is one MIR context: the compiled module and its machine code. It
+ * lives while its handle or any command bound to it exists; the last
+ * reference frees it.  Handles are per interpreter; a unit belongs to the
+ * thread of its interpreter.
+ *
+ * Externals of the generated code are resolved from a fixed table
+ * (rt_syms.h): the Tcl API from the stub table, libm, and the runtime
+ * helpers of ../lib/rt_impl.c, which are compiled into this library.
+ */
+#include <tcl.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "mir.h"
+#include "mir-gen.h"
+#include "c2mir/c2mir.h"
+
+/* the runtime helpers (rt_impl.c, compiled into this library) */
+#define JT_FN extern
+#define JT_DATA extern
+#define JT_AOT
+#include "rt.h"
+
+#define PACKAGE_NAME "jtmir"
+#define PACKAGE_VERSION "0.1"
+
+/* ---------------------------------------------------------------- symbols */
+
+static Tcl_HashTable syms;                  /* name -> address, read-only after init */
+static int symsReady = 0;
+TCL_DECLARE_MUTEX(symsMutex)
+
+static void InitSyms(void) {
+    int isNew;
+    Tcl_MutexLock(&symsMutex);
+    if (!symsReady) {
+        Tcl_InitHashTable(&syms, TCL_STRING_KEYS);
+#define JT_STUB(name, field) Tcl_SetHashValue(Tcl_CreateHashEntry(&syms, #name, &isNew), (void *)tclStubsPtr->field);
+#define JT_SYM(name) Tcl_SetHashValue(Tcl_CreateHashEntry(&syms, #name, &isNew), (void *)&name);
+#include "rt_syms.h"
+#undef JT_STUB
+#undef JT_SYM
+        symsReady = 1;
+    }
+    Tcl_MutexUnlock(&symsMutex);
+}
+
+/* per-thread compile state: MIR's error callback has no user data */
+typedef struct {
+    jmp_buf jmp;
+    char msg[1024];
+    Tcl_Obj *missing;           /* unresolved symbols of the current link */
+    FILE *mf;                   /* c2mir diagnostics of the current compile */
+    char *msgs;
+    size_t msgLen;
+} ThreadState;
+static Tcl_ThreadDataKey stateKey;
+static ThreadState *State(void) {
+    return (ThreadState *)Tcl_GetThreadData(&stateKey, sizeof(ThreadState));
+}
+
+static MIR_NO_RETURN void OnMirError(MIR_error_type_t type, const char *fmt, ...) {
+    ThreadState *ts = State();
+    va_list ap;
+    (void)type;
+    va_start(ap, fmt);
+    vsnprintf(ts->msg, sizeof ts->msg, fmt, ap);
+    va_end(ap);
+    longjmp(ts->jmp, 1);
+}
+
+static void *Resolve(const char *name) {
+    Tcl_HashEntry *e = Tcl_FindHashEntry(&syms, name);
+    if (e) return Tcl_GetHashValue(e);
+    if (State()->missing) Tcl_ListObjAppendElement(NULL, State()->missing, Tcl_NewStringObj(name, -1));
+    return NULL;
+}
+
+/* ---------------------------------------------------------------- units */
+
+typedef struct Unit {
+    MIR_context_t ctx;
+    int refs;
+} Unit;
+
+typedef struct {
+    Tcl_HashTable units;        /* handle -> Unit* */
+    int seq;
+    long peepholes;             /* statistics */
+} InterpData;
+
+static void UnitUnref(Unit *u) {
+    if (--u->refs > 0) return;
+    MIR_gen_finish(u->ctx);
+    MIR_finish(u->ctx);
+    Tcl_Free(u);
+}
+
+static void InterpDeleted(void *cd, Tcl_Interp *interp) {
+    InterpData *d = cd;
+    Tcl_HashSearch s;
+    Tcl_HashEntry *e;
+    (void)interp;
+    for (e = Tcl_FirstHashEntry(&d->units, &s); e != NULL; e = Tcl_NextHashEntry(&s))
+        UnitUnref(Tcl_GetHashValue(e));
+    Tcl_DeleteHashTable(&d->units);
+    Tcl_Free(d);
+}
+
+/* ---------------------------------------------------------------- jump peephole
+ * c2mir compiles `if (c) goto L;` as a branch around a jump:
+ *     b<!c> Lskip; [labels]; jmp L; [dead code]; Lskip:
+ * and the MIR generator keeps the extra jump.  Generated jit code is made of
+ * such gotos, so they become a direct branch, b<c> L.  Only integer branches
+ * are inverted (a floating-point comparison is not invertible with NaN), and
+ * only when the labels between the branch and the jump have no other
+ * references. */
+static MIR_insn_code_t InvertBranch(MIR_insn_code_t c) {
+    static const MIR_insn_code_t pairs[][2] = {
+        {MIR_BT, MIR_BF}, {MIR_BTS, MIR_BFS}, {MIR_BEQ, MIR_BNE}, {MIR_BEQS, MIR_BNES},
+        {MIR_BLT, MIR_BGE}, {MIR_BLTS, MIR_BGES}, {MIR_UBLT, MIR_UBGE}, {MIR_UBLTS, MIR_UBGES},
+        {MIR_BLE, MIR_BGT}, {MIR_BLES, MIR_BGTS}, {MIR_UBLE, MIR_UBGT}, {MIR_UBLES, MIR_UBGTS},
+        {MIR_BO, MIR_BNO}, {MIR_UBO, MIR_UBNO}};
+    size_t k;
+    for (k = 0; k < sizeof pairs / sizeof pairs[0]; k++) {
+        if (pairs[k][0] == c) return pairs[k][1];
+        if (pairs[k][1] == c) return pairs[k][0];
+    }
+    return MIR_INSN_BOUND;
+}
+static void LabelRefs(MIR_context_t ctx, MIR_item_t f, Tcl_HashTable *refs) {
+    MIR_insn_t in;
+    size_t k, n;
+    int isNew;
+    for (in = DLIST_HEAD(MIR_insn_t, f->u.func->insns); in != NULL; in = DLIST_NEXT(MIR_insn_t, in)) {
+        n = MIR_insn_nops(ctx, in);
+        for (k = 0; k < n; k++) {
+            if (in->ops[k].mode == MIR_OP_LABEL) {
+                Tcl_HashEntry *e = Tcl_CreateHashEntry(refs, (char *)in->ops[k].u.label, &isNew);
+                Tcl_SetHashValue(e, (void *)((isNew ? 0 : (intptr_t)Tcl_GetHashValue(e)) + 1));
+            }
+        }
+    }
+}
+static int Referenced(Tcl_HashTable *refs, MIR_insn_t label) {
+    Tcl_HashEntry *e = Tcl_FindHashEntry(refs, (char *)label);
+    return e && (intptr_t)Tcl_GetHashValue(e) > 0;
+}
+/* returns the number of rewritten branches */
+static long JumpPeephole(MIR_context_t ctx) {
+    MIR_module_t m;
+    MIR_item_t f;
+    long count = 0;
+    for (m = DLIST_HEAD(MIR_module_t, *MIR_get_module_list(ctx)); m != NULL; m = DLIST_NEXT(MIR_module_t, m)) {
+        for (f = DLIST_HEAD(MIR_item_t, m->items); f != NULL; f = DLIST_NEXT(MIR_item_t, f)) {
+            Tcl_HashTable refs;
+            MIR_insn_t in, nx;
+            if (f->item_type != MIR_func_item) continue;
+            Tcl_InitHashTable(&refs, TCL_ONE_WORD_KEYS);
+            LabelRefs(ctx, f, &refs);
+            for (in = DLIST_HEAD(MIR_insn_t, f->u.func->insns); in != NULL; in = nx) {
+                MIR_insn_t j, k, skip, target;
+                MIR_insn_code_t inv;
+                int ok = 1, sawLabel = 0, found = 0;
+                nx = DLIST_NEXT(MIR_insn_t, in);
+                if (!MIR_int_branch_code_p(in->code) || in->ops[0].mode != MIR_OP_LABEL) continue;
+                if ((inv = InvertBranch(in->code)) == MIR_INSN_BOUND) continue;
+                skip = in->ops[0].u.label;
+                for (j = nx; j != NULL && j->code == MIR_LABEL; j = DLIST_NEXT(MIR_insn_t, j))
+                    if (Referenced(&refs, j)) { ok = 0; break; }
+                if (!ok || j == NULL || j->code != MIR_JMP || j->ops[0].mode != MIR_OP_LABEL) continue;
+                target = j->ops[0].u.label;
+                for (k = DLIST_NEXT(MIR_insn_t, j); k != NULL; k = DLIST_NEXT(MIR_insn_t, k)) {
+                    if (k->code == MIR_LABEL) { if (k == skip) { found = 1; break; } sawLabel = 1; continue; }
+                    if (sawLabel) break;          /* reachable code before skip */
+                }
+                if (!found) continue;
+                {
+                    Tcl_HashEntry *e = Tcl_FindHashEntry(&refs, (char *)skip);
+                    if (e) Tcl_SetHashValue(e, (void *)((intptr_t)Tcl_GetHashValue(e) - 1));
+                }
+                in->code = inv;
+                in->ops[0] = MIR_new_label_op(ctx, target);
+                while ((k = DLIST_NEXT(MIR_insn_t, in)) != j) MIR_remove_insn(ctx, f, k);
+                MIR_remove_insn(ctx, f, j);
+                nx = DLIST_NEXT(MIR_insn_t, in);
+                count++;
+            }
+            Tcl_DeleteHashTable(&refs);
+        }
+    }
+    return count;
+}
+
+/* ---------------------------------------------------------------- compile */
+
+typedef struct { const char *s; } Src;
+static int GetC(void *d) {
+    Src *src = d;
+    unsigned char c = (unsigned char)*src->s;
+    if (!c) return EOF;
+    src->s++;
+    return c;
+}
+
+/* c2mir diagnostics ("cdef:LINE:COL: text"), each followed by its source
+ * line and a caret */
+static Tcl_Obj *Diagnostics(const char *msgs, const char *code) {
+    Tcl_Obj *r = Tcl_NewObj();
+    const char *p = msgs;
+    while (p && *p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        int line, col;
+        Tcl_AppendToObj(r, p, (Tcl_Size)len);
+        Tcl_AppendToObj(r, "\n", 1);
+        if (sscanf(p, "cdef:%d:%d:", &line, &col) == 2 && line > 0) {
+            const char *s = code, *e;
+            int l;
+            for (l = 1; l < line && s; l++) { s = strchr(s, '\n'); if (s) s++; }
+            if (s) {
+                e = strchr(s, '\n');
+                Tcl_AppendToObj(r, "    ", 4);
+                Tcl_AppendToObj(r, s, e ? (Tcl_Size)(e - s) : -1);
+                Tcl_AppendPrintfToObj(r, "\n    %*s^\n", col > 0 ? col - 1 : 0, "");
+            }
+        }
+        p = eol ? eol + 1 : NULL;
+    }
+    return r;
+}
+
+/* compile code into a MIR context with its modules generated and linked;
+ * NULL with an error in interp */
+static MIR_context_t Compile(Tcl_Interp *interp, const char *code, int level, int lazy, int peephole, long *peepholes) {
+    ThreadState *ts = State();
+    jmp_buf saved;
+    MIR_context_t ctx;
+    MIR_module_t m;
+    struct c2mir_options ops;
+    Src src;
+    int ok;
+    volatile int phase = 0;     /* 0: c2mir, 1: link */
+
+    memcpy(saved, ts->jmp, sizeof saved);
+    ctx = MIR_init();
+    MIR_set_error_func(ctx, OnMirError);
+    /* state touched after setjmp lives in ts (memory), not in locals */
+    ts->mf = NULL; ts->msgs = NULL; ts->msgLen = 0;
+    if (setjmp(ts->jmp)) {
+        Tcl_Size n = 0;
+        if (ts->mf) { fclose(ts->mf); ts->mf = NULL; }
+        if (ts->missing) Tcl_ListObjLength(NULL, ts->missing, &n);
+        if (n) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("jtmir: undefined symbols: %s", Tcl_GetString(ts->missing)));
+        } else {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("jtmir: %s%s", ts->msgs ? ts->msgs : "", ts->msg));
+        }
+        Tcl_SetErrorCode(interp, "JTMIR", phase ? "LINK" : "COMPILE", (char *)NULL);
+        if (ts->missing) { Tcl_DecrRefCount(ts->missing); ts->missing = NULL; }
+        free(ts->msgs); ts->msgs = NULL;
+        if (phase) MIR_gen_finish(ctx);
+        MIR_finish(ctx);
+        memcpy(ts->jmp, saved, sizeof saved);
+        return NULL;
+    }
+    ts->mf = open_memstream(&ts->msgs, &ts->msgLen);
+    memset(&ops, 0, sizeof ops);
+    ops.message_file = ts->mf;
+    src.s = code;
+    c2mir_init(ctx);
+    ok = c2mir_compile(ctx, &ops, GetC, &src, "cdef", NULL);
+    c2mir_finish(ctx);
+    fclose(ts->mf);
+    ts->mf = NULL;
+    if (!ok) {
+        Tcl_Obj *d = Diagnostics(ts->msgs ? ts->msgs : "", code);
+        Tcl_IncrRefCount(d);
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("jtmir: compile failed:\n%s", Tcl_GetString(d)));
+        Tcl_DecrRefCount(d);
+        Tcl_SetErrorCode(interp, "JTMIR", "COMPILE", (char *)NULL);
+        free(ts->msgs); ts->msgs = NULL;
+        MIR_finish(ctx);
+        memcpy(ts->jmp, saved, sizeof saved);
+        return NULL;
+    }
+    free(ts->msgs);
+    ts->msgs = NULL;
+    if (peephole) *peepholes += JumpPeephole(ctx);
+    for (m = DLIST_HEAD(MIR_module_t, *MIR_get_module_list(ctx)); m != NULL; m = DLIST_NEXT(MIR_module_t, m))
+        MIR_load_module(ctx, m);
+    MIR_gen_init(ctx);
+    MIR_gen_set_optimize_level(ctx, (unsigned)level);
+    phase = 1;
+    ts->missing = Tcl_NewListObj(0, NULL);
+    Tcl_IncrRefCount(ts->missing);
+    MIR_link(ctx, lazy ? MIR_set_lazy_gen_interface : MIR_set_gen_interface, Resolve);
+    Tcl_DecrRefCount(ts->missing);
+    ts->missing = NULL;
+    memcpy(ts->jmp, saved, sizeof saved);
+    return ctx;
+}
+
+static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    InterpData *d = cd;
+    int level = 2, lazy = 1, peephole = 1, i, isNew;
+    MIR_context_t ctx;
+    Unit *u;
+    char handle[32];
+    if (objc < 2 || objc % 2) {
+        Tcl_WrongNumArgs(interp, 1, objv, "code ?-O level? ?-lazy bool? ?-peephole bool?");
+        return TCL_ERROR;
+    }
+    for (i = 2; i < objc; i += 2) {
+        const char *o = Tcl_GetString(objv[i]);
+        int *dst = strcmp(o, "-O") == 0 ? &level : strcmp(o, "-lazy") == 0 ? &lazy
+                 : strcmp(o, "-peephole") == 0 ? &peephole : NULL;
+        if (!dst) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad option \"%s\": must be -O, -lazy or -peephole", o));
+            return TCL_ERROR;
+        }
+        if ((dst == &level ? Tcl_GetIntFromObj(interp, objv[i+1], dst)
+                           : Tcl_GetBooleanFromObj(interp, objv[i+1], dst)) != TCL_OK) return TCL_ERROR;
+    }
+    if (level < 0 || level > 3) { Tcl_SetObjResult(interp, Tcl_NewStringObj("-O must be 0..3", -1)); return TCL_ERROR; }
+    ctx = Compile(interp, Tcl_GetString(objv[1]), level, lazy, peephole, &d->peepholes);
+    if (!ctx) return TCL_ERROR;
+    u = Tcl_Alloc(sizeof *u);
+    u->ctx = ctx;
+    u->refs = 1;
+    snprintf(handle, sizeof handle, "jtmir%d", ++d->seq);
+    Tcl_SetHashValue(Tcl_CreateHashEntry(&d->units, handle, &isNew), u);
+    Tcl_SetObjResult(interp, Tcl_NewStringObj(handle, -1));
+    return TCL_OK;
+}
+
+static void *FindFunc(Unit *u, const char *name) {
+    MIR_module_t m;
+    MIR_item_t it;
+    for (m = DLIST_HEAD(MIR_module_t, *MIR_get_module_list(u->ctx)); m != NULL; m = DLIST_NEXT(MIR_module_t, m))
+        for (it = DLIST_HEAD(MIR_item_t, m->items); it != NULL; it = DLIST_NEXT(MIR_item_t, it))
+            if (it->item_type == MIR_func_item && it->export_p && strcmp(it->u.func->name, name) == 0)
+                return it->addr;
+    return NULL;
+}
+
+static void CmdDeleted(void *cd) { UnitUnref(cd); }
+
+static int BindCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    InterpData *d = cd;
+    Tcl_HashEntry *e;
+    Unit *u;
+    void *f;
+    if (objc != 4) { Tcl_WrongNumArgs(interp, 1, objv, "cmdName handle symbol"); return TCL_ERROR; }
+    e = Tcl_FindHashEntry(&d->units, Tcl_GetString(objv[2]));
+    if (!e) { Tcl_SetObjResult(interp, Tcl_ObjPrintf("no jtmir unit \"%s\"", Tcl_GetString(objv[2]))); return TCL_ERROR; }
+    u = Tcl_GetHashValue(e);
+    f = FindFunc(u, Tcl_GetString(objv[3]));
+    if (!f) { Tcl_SetObjResult(interp, Tcl_ObjPrintf("no exported function \"%s\"", Tcl_GetString(objv[3]))); return TCL_ERROR; }
+    u->refs++;
+    Tcl_CreateObjCommand(interp, Tcl_GetString(objv[1]), (Tcl_ObjCmdProc *)f, u, CmdDeleted);
+    return TCL_OK;
+}
+
+static int ReleaseCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    InterpData *d = cd;
+    Tcl_HashEntry *e;
+    if (objc != 2) { Tcl_WrongNumArgs(interp, 1, objv, "handle"); return TCL_ERROR; }
+    e = Tcl_FindHashEntry(&d->units, Tcl_GetString(objv[1]));
+    if (!e) return TCL_OK;
+    UnitUnref(Tcl_GetHashValue(e));
+    Tcl_DeleteHashEntry(e);
+    return TCL_OK;
+}
+
+static int DumpCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    ThreadState *ts = State();
+    jmp_buf saved;
+    MIR_context_t ctx;
+    struct c2mir_options ops;
+    char *out = NULL, *msgs = NULL;
+    size_t outLen = 0, msgLen = 0;
+    FILE *of, *mf;
+    MIR_module_t m;
+    Src src;
+    int ok;
+    (void)cd;
+    if (objc != 2) { Tcl_WrongNumArgs(interp, 1, objv, "code"); return TCL_ERROR; }
+    memcpy(saved, ts->jmp, sizeof saved);
+    ctx = MIR_init();
+    MIR_set_error_func(ctx, OnMirError);
+    if (setjmp(ts->jmp)) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("jtmir: %s", ts->msg));
+        MIR_finish(ctx);
+        memcpy(ts->jmp, saved, sizeof saved);
+        return TCL_ERROR;
+    }
+    mf = open_memstream(&msgs, &msgLen);
+    memset(&ops, 0, sizeof ops);
+    ops.message_file = mf;
+    src.s = Tcl_GetString(objv[1]);
+    c2mir_init(ctx);
+    ok = c2mir_compile(ctx, &ops, GetC, &src, "cdef", NULL);
+    c2mir_finish(ctx);
+    fclose(mf);
+    if (!ok) {
+        Tcl_SetObjResult(interp, Diagnostics(msgs ? msgs : "", Tcl_GetString(objv[1])));
+        free(msgs);
+        MIR_finish(ctx);
+        memcpy(ts->jmp, saved, sizeof saved);
+        return TCL_ERROR;
+    }
+    free(msgs);
+    JumpPeephole(ctx);
+    of = open_memstream(&out, &outLen);
+    for (m = DLIST_HEAD(MIR_module_t, *MIR_get_module_list(ctx)); m != NULL; m = DLIST_NEXT(MIR_module_t, m))
+        MIR_output_module(ctx, of, m);
+    fclose(of);
+    Tcl_SetObjResult(interp, Tcl_NewStringObj(out, (Tcl_Size)outLen));
+    free(out);
+    MIR_finish(ctx);
+    memcpy(ts->jmp, saved, sizeof saved);
+    return TCL_OK;
+}
+
+static int InfoCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    InterpData *d = cd;
+    (void)objc; (void)objv;
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("units %ld peepholes %ld", (long)d->units.numEntries, d->peepholes));
+    return TCL_OK;
+}
+
+DLLEXPORT int Jtmir_Init(Tcl_Interp *interp);
+DLLEXPORT int Jtmir_Init(Tcl_Interp *interp) {
+    InterpData *d;
+    if (Tcl_InitStubs(interp, "9.0", 0) == NULL) return TCL_ERROR;
+    InitSyms();
+    d = Tcl_Alloc(sizeof *d);
+    Tcl_InitHashTable(&d->units, TCL_STRING_KEYS);
+    d->seq = 0;
+    d->peepholes = 0;
+    Tcl_SetAssocData(interp, PACKAGE_NAME, InterpDeleted, d);
+    Tcl_CreateObjCommand(interp, "::jtmir::compile", CompileCmd, d, NULL);
+    Tcl_CreateObjCommand(interp, "::jtmir::bind", BindCmd, d, NULL);
+    Tcl_CreateObjCommand(interp, "::jtmir::release", ReleaseCmd, d, NULL);
+    Tcl_CreateObjCommand(interp, "::jtmir::dump", DumpCmd, d, NULL);
+    Tcl_CreateObjCommand(interp, "::jtmir::info", InfoCmd, d, NULL);
+    return Tcl_PkgProvide(interp, PACKAGE_NAME, PACKAGE_VERSION);
+}

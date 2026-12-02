@@ -77,7 +77,7 @@ set t0 [clock microseconds]
 jit::compile ::jb
 set ct [expr {([clock microseconds] - $t0) / 1000.0}]
 
-puts "Tcl [info patchlevel], jitc [package present jitc], options [jit::configure -opt]"
+puts "Tcl [info patchlevel], backend [jit::configure -backend], options [jit::configure -opt]"
 puts [format "module compile (5 procs, analysis + codegen + MIR): %.1f ms\n" $ct]
 puts [format "%-8s %12s %12s %8s  %s" bench interp(us) jit(us) speedup result]
 foreach {name args} $calls {

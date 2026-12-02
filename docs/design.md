@@ -312,9 +312,9 @@ inline):
 
 ## 10. Empacotamento
 
-- Pacote separado `jitc::tcl`, escrito em Tcl, que depende de
-  `jitc >= 0.9`. **Não** é um fork do jitc: usa só a API pública dele
-  (`capply`, `bind`, `symbols`, `use`, `dump`).
+- Pacote `jitc::tcl`, escrito em Tcl, mais o backend nativo `libjtmir`
+  (`native/`, §19). O jitc (`>= 0.9`) é um backend opcional, usado só pela
+  API pública dele (`symbols`, `bind`, `dump`).
 - Estrutura:
   ```
   jitc-tcl/
@@ -351,7 +351,8 @@ inline):
    `-verify`.
 5. **Avançado**: `list`/`dict` com elementos tipados, inline nível B,
    promoção automática, `CallFrame` mínimo para saídas.
-6. **Documentação para usuários, em inglês**: o README passa para inglês
+6. **Backend próprio** ✅ (§19): libjtmir sobre o MIR oficial; jitc opcional.
+7. **Documentação para usuários, em inglês**: o README passa para inglês
    e a documentação vira um livro no estilo mdBook, publicado no GitHub
    Pages, com exemplos executáveis para cada recurso:
    instalação, assinaturas e tipos, o que compila em C × o que sai para o
@@ -827,3 +828,87 @@ continuam sendo comparações de strings diretas (§15).
   do índice do proc sobrescrita (o nome da função C saiu `JT_i0`) e
   `max(int, double)` pelo caminho estático.
 - tcllib: 1320 → **2017 procs compilando (55,9%)**, sem bugs de compilador.
+
+## 19. Backend próprio: libjtmir (MIR)
+
+O jitc (Cyan Ogilvie) deixou de ser obrigatório. O backend padrão agora é
+`libjtmir`, uma extensão nossa (`native/jtmir.c`, ~450 linhas) sobre o
+**MIR oficial** (`vnmakarov/mir`, MIT), com o compilador C dele, o
+c2mir. O jitc continua como backend opcional. Ver
+`research/c2mir-proto/README.md` para o caminho até aqui.
+
+### Por que trocar
+
+Medido no mesmo C gerado (Ryzen 7 3700U, Tcl 9.0.2):
+
+| | jitc 0.9 | libjtmir |
+|---|---:|---:|
+| compilação de módulo, Tcl aquecido | 22,7 ms | 10,2 ms |
+| código gerado: sumsq / fib / collatz / gcdsum / mandel | 68× / 61× / 64× / 24× / 89× | 68× / 65× / 64× / 25× / 114× |
+| varredura JSON ÷ validador re2c em C | 4,56× | 4,55× |
+| RSS em 400 recompilações | 22 MB | 12 MB |
+
+Além disso, há uma dependência a menos: um projeto mantido por uma pessoa,
+apoiado em dois forks próprios, sai de cena. Fica só o MIR oficial,
+fixado num commit.
+
+### Como funciona
+
+- **Runtime dividido**: `lib/rt.h` (macros, funções inline pequenas,
+  protótipos) e `lib/rt_impl.c` (os 51 helpers). No jitc os dois vão como
+  texto em cada módulo, como antes. No libjtmir os helpers são compilados
+  uma vez, com gcc, dentro da extensão.
+- **Cabeçalho mínimo**: `lib/rt_tcl.h` é gerado por
+  `tools/gen_rt_tcl.tcl` a partir do `<tcl.h>` instalado (tipos,
+  constantes, 34 protótipos; o gerador confere que eles batem com o
+  `<tcl.h>` e que o `rt.h` compila só com eles). Processar o `<tcl.h>`
+  custava 36 ms por módulo ao c2mir. Se o Tcl em uso for de outra versão,
+  o módulo inclui o `<tcl.h>` completo (mais lento, correto).
+- **Símbolos sem `dlsym`**: o gerador também emite `native/rt_syms.h`. A
+  API do Tcl é resolvida pela **tabela de stubs** (`tclStubsPtr->tcl_X`),
+  a libm e os helpers pelos próprios endereços na extensão. Funciona com
+  um Tcl estático (tclkit), e a extensão usa stubs (`-DUSE_TCL_STUBS`,
+  `libtclstub`).
+- **Peephole de saltos**: o c2mir compila `if (c) goto L;` como desvio
+  invertido em volta de um salto, e o gerador do MIR mantém o salto extra.
+  Como o código gerado é feito desses gotos, isso custava 25–30% no
+  collatz e na varredura JSON. A extensão reescreve o padrão para um
+  desvio direto antes de carregar o módulo. Só desvios de inteiros (com
+  NaN, inverter uma comparação de ponto flutuante a muda) e só quando os
+  rótulos removidos não têm outras referências.
+- **Rótulos**: o codegen emite `L58: ;`. Uma declaração logo após um
+  rótulo só é válida em C23, e o c2mir é C11.
+- **Unidades**: cada compilação é um contexto MIR. Ele vive enquanto
+  houver o handle ou um comando ligado a ele; o último libera o código.
+  Os handles são por interpretador.
+- **Threads**: o estado de erro do MIR (`jmp_buf`, mensagens) é por thread.
+  Testado com 8 threads compilando e recompilando ao mesmo tempo (960
+  compilações, sem erros). A restrição antiga continua: um módulo
+  compilado só pode ser usado pela thread que o criou (tabelas de
+  literais estáticas, §15).
+- **Erros de compilação** (bugs do gerador, em princípio) vêm com a linha
+  do C e um `^` na coluna. Símbolos não resolvidos dão `JTMIR LINK`.
+- `jit::dump mir NOME` mostra o MIR do módulo nos dois backends.
+- `jit::configure -backend mir|jitc` escolhe o backend (`$JT_BACKEND`
+  também). A ordem padrão é mir, depois jitc.
+
+### Build
+
+    cd native && make      # baixa o MIR no commit fixado, compila ../lib/libjtmir.so
+
+O Makefile acha o `tclConfig.sh` pelo `tclsh` (`TCLSH=…` para outro) e usa
+`TCL_INCLUDE_SPEC` e `TCL_STUB_LIB_SPEC`.
+
+### Verificação
+
+- As 6 suítes passam nos dois backends, com `JT_LINT=1`, que agora compila
+  cada módulo com gcc nas duas montagens (cabeçalho completo e mínimo).
+- AddressSanitizer (só no nosso C: extensão e helpers) limpo nas suítes, no
+  teste com 8 threads e nos caminhos de erro.
+
+### Falta
+
+- Depuração (`-g`, linhas do Tcl no código gerado): fase 4.
+- Build em Windows e macOS (o Makefile assume um toolchain Unix).
+- O MIR suporta x86_64, aarch64, ppc64, s390x e riscv64. Só x86_64 foi
+  testado.

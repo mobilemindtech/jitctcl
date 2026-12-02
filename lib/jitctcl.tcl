@@ -1,8 +1,9 @@
-# jitctcl.tcl -- jitc::tcl: compile a typed subset of Tcl to native code via jitc
+# jitctcl.tcl -- jitc::tcl: compile a typed subset of Tcl to native code
+# (backends: libjtmir on MIR, built in native/; or the jitc package)
 #
 #   jit::proc name arglist ?rettype? body ?-types spec? ?-module m? ?-inline|-noinline? ?-strict?
 #   jit::compile ?module ...?
-#   jit::dump c|types procName
+#   jit::dump c|mir|types procName
 #   jit::report procName
 #   jit::configure ?-option ?value? ...?
 #
@@ -12,12 +13,13 @@ namespace eval ::jitc::tcl {
     variable dir [file dirname [file normalize [info script]]]
     variable registry {}      ;# fq -> dict {sig ns module}
     variable modules {}       ;# module -> dict {procs {fq ...} state stubs|compiled|interp csrc {} infos {} cdef {}}
-    variable config {-enable 1 -onfail error -opt -O2 -backend jitc}
-    # backends: jitc (package), or the c2mir prototype (research/c2mir-proto,
-    # loaded from $JT_C2MIR)
+    variable config {-enable 1 -onfail error -opt -O2 -backend mir}
+    # backends, in order of preference:
+    #   mir   libjtmir (native/, built on MIR's c2mir), next to this file
+    #   jitc  the jitc package (libslimcc + MIR), if installed
     variable backends {}
+    if {![catch {load [file join $dir libjtmir[info sharedlibextension]] Jtmir}]} { lappend backends mir }
     if {![catch {package require jitc 0.9}]} { lappend backends jitc }
-    if {[info exists ::env(JT_C2MIR)] && ![catch {load $::env(JT_C2MIR) C2mir}]} { lappend backends c2mir }
     if {[llength $backends]} { dict set config -backend [lindex $backends 0] }
     if {[info exists ::env(JT_BACKEND)] && $::env(JT_BACKEND) in $backends} { dict set config -backend $::env(JT_BACKEND) }
     variable available [expr {[llength $backends] > 0}]
@@ -209,13 +211,13 @@ proc ::jitc::tcl::CompileModule {module} {
         # kept for inspection (jit::dump, failed compilations)
         dict set modules $module csrc $csrc
         # compile (and resolve every entry point) before replacing any command
-        if {[dict get $config -backend] eq "c2mir"} {
+        if {[dict get $config -backend] eq "mir"} {
             set level [string trimleft [dict get $config -opt] -O]
-            set h [c2mir::compile [dict get $cdef code] -O $level]
+            set h [jtmir::compile [dict get $cdef code] -O $level]
             dict for {fq P} $procs {
-                Install $fq [list c2mir::bind $fq $h JTC[dict get $P idx]]
+                Install $fq [list jtmir::bind $fq $h JTC[dict get $P idx]]
             }
-            c2mir::release $h
+            jtmir::release $h
         } else {
             jitc::symbols $cdef
             dict for {fq P} $procs {
@@ -242,15 +244,15 @@ proc ::jitc::tcl::CompileModule {module} {
 }
 
 # Runtime support prepended to every module's C:
-#   jitc:  rt.h + rt_impl.c as text (jitc provides <tcl.h>)
-#   c2mir: rt_tcl.h (minimal Tcl declarations) + rt.h; the helpers of
-#          rt_impl.c are compiled into the backend extension
+#   jitc: rt.h + rt_impl.c as text (jitc provides <tcl.h>)
+#   mir:  rt_tcl.h (minimal Tcl declarations) + rt.h; the helpers of
+#         rt_impl.c are compiled into libjtmir
 proc ::jitc::tcl::RuntimeText {backend} {
     variable dir; variable rtText
     if {![info exists rtText($backend)]} {
-        set files [expr {$backend eq "c2mir" ? {rt_tcl.h rt.h} : {rt.h rt_impl.c}}]
+        set files [expr {$backend eq "mir" ? {rt_tcl.h rt.h} : {rt.h rt_impl.c}}]
         set t ""
-        if {$backend eq "c2mir"} {
+        if {$backend eq "mir"} {
             set f [open [file join $dir rt_tcl.h]]; set h [read $f]; close $f
             if {![regexp {JT_RT_TCL_VERSION "([^"]+)"} $h -> v] || $v ne [info patchlevel]} {
                 # header generated for another Tcl: use the real one (slower)
@@ -294,6 +296,12 @@ proc ::jitc::tcl::Dump {what fq} {
     CompileModule $m
     switch -- $what {
         c { return [dict get $modules $m csrc] }
+        mir {
+            # the MIR of the module, as the backend's C compiler produces it
+            set code [dict get $modules $m cdef code]
+            if {[dict get [jit::configure] -backend] eq "mir"} { return [jtmir::dump $code] }
+            return [jitc::dump mir [dict get $modules $m cdef]]
+        }
         types {
             set info [dict get $modules $m infos $fq]
             set P [dict get $modules $m procs_ir $fq]
@@ -303,7 +311,7 @@ proc ::jitc::tcl::Dump {what fq} {
             }
             return [dict create return [dict get $info ret] variables $vars]
         }
-        default { return -code error "bad dump type \"$what\": must be c or types" }
+        default { return -code error "bad dump type \"$what\": must be c, mir or types" }
     }
 }
 

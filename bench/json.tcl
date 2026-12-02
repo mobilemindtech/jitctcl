@@ -83,7 +83,7 @@ set kb [expr {[string length $doc] / 1024.0}]
 
 set t0 [clock microseconds]; jit::compile ::jb; set ct [expr {([clock microseconds] - $t0) / 1000.0}]
 
-puts "Tcl [info patchlevel], jitc [package present jitc], doc [format %.0f $kb] KB ([string length $doc] chars)"
+puts "Tcl [info patchlevel], backend [jit::configure -backend], doc [format %.0f $kb] KB ([string length $doc] chars)"
 puts [format "jit module compile: %.1f ms\n" $ct]
 
 proc bench {label script} {

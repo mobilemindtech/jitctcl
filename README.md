@@ -1,7 +1,9 @@
 # jitc-tcl
 
 Compila um subconjunto tipado de **Tcl puro** para código nativo em tempo de
-execução, usando o [jitc](../jitc) (libslimcc + MIR) como backend.
+execução. O backend padrão é o `libjtmir` (em `native/`), sobre o
+[MIR](https://github.com/vnmakarov/mir); o [jitc](https://github.com/cyanogilvie/jitc)
+pode ser usado no lugar dele.
 
 ```tcl
 package require jitc::tcl
@@ -50,14 +52,17 @@ jit::report fib          ;# chamadas e saídas para o Tcl, com linha
 jit::configure -onfail interp   ;# se não compilar, roda interpretado (com aviso)
 ```
 
-Requer o jitc ≥ 0.9 no `auto_path`. Sem ele, `jit::proc` vira `proc`.
+Para compilar o backend: `cd native && make` (baixa o MIR no commit fixado e
+gera `lib/libjtmir.so`; precisa de um compilador C e do `tclConfig.sh` do
+Tcl 9). Sem nenhum backend, `jit::proc` vira `proc`.
 
 - Design: [docs/design.md](docs/design.md)
 - Estudo e protótipo: [docs/estudo.md](docs/estudo.md), `research/poc/`
 
 ## Testes e benchmark
 
-Os testes procuram o jitc em `$JITC_PATH` ou em `../jitc/build09`.
+Os testes usam o backend padrão (`JT_BACKEND=mir|jitc` para escolher); o jitc,
+se usado, é procurado em `$JITC_PATH` ou em `../jitc/build09`.
 
     tclsh9.0 tests/signature.test
     tclsh9.0 tests/compile.test     # fase 1, diferencial: compilado × interpretado
