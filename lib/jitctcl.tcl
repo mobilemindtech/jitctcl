@@ -203,15 +203,15 @@ proc ::jitc::tcl::CompileModule {module} {
         }
         set infos [analyze::module $procs $registry]
         set csrc [codegen::module $procs $infos]
-        set f [open [file join $dir runtime.h]]; set rt [read $f]; close $f
         # a unique marker keeps distinct compilations of the same module apart
-        set cdef [list options [dict get $config -opt] code "/* jitc::tcl module $module #[incr seq] */\n$rt\n$csrc"]
+        set cdef [list options [dict get $config -opt] \
+            code "/* jitc::tcl module $module #[incr seq] */\n[RuntimeText [dict get $config -backend]]\n$csrc"]
         # kept for inspection (jit::dump, failed compilations)
         dict set modules $module csrc $csrc
         # compile (and resolve every entry point) before replacing any command
         if {[dict get $config -backend] eq "c2mir"} {
             set level [string trimleft [dict get $config -opt] -O]
-            set h [c2mir::compile "#include <tcl.h>\n[dict get $cdef code]" -O $level]
+            set h [c2mir::compile [dict get $cdef code] -O $level]
             dict for {fq P} $procs {
                 Install $fq [list c2mir::bind $fq $h JTC[dict get $P idx]]
             }
@@ -239,6 +239,33 @@ proc ::jitc::tcl::CompileModule {module} {
     dict set modules $module infos $infos
     dict set modules $module procs_ir $procs
     dict set modules $module cdef $cdef
+}
+
+# Runtime support prepended to every module's C:
+#   jitc:  rt.h + rt_impl.c as text (jitc provides <tcl.h>)
+#   c2mir: rt_tcl.h (minimal Tcl declarations) + rt.h; the helpers of
+#          rt_impl.c are compiled into the backend extension
+proc ::jitc::tcl::RuntimeText {backend} {
+    variable dir; variable rtText
+    if {![info exists rtText($backend)]} {
+        set files [expr {$backend eq "c2mir" ? {rt_tcl.h rt.h} : {rt.h rt_impl.c}}]
+        set t ""
+        if {$backend eq "c2mir"} {
+            set f [open [file join $dir rt_tcl.h]]; set h [read $f]; close $f
+            if {![regexp {JT_RT_TCL_VERSION "([^"]+)"} $h -> v] || $v ne [info patchlevel]} {
+                # header generated for another Tcl: use the real one (slower)
+                set files {rt.h}
+                append t "#include <tcl.h>\n#define JT_FN extern\n"
+            } else {
+                append t "#define JT_FN extern\n#define JT_MINI_HEADERS\n"
+            }
+        }
+        foreach fn $files {
+            set f [open [file join $dir $fn]]; append t [read $f] "\n"; close $f
+        }
+        set rtText($backend) $t
+    }
+    return $rtText($backend)
 }
 
 # What a compiled proc does at run time: calls out to Tcl and their lines

@@ -46,8 +46,13 @@ static MIR_NO_RETURN void OnMirError(MIR_error_type_t type, const char *fmt, ...
 
 /* unresolved imports, collected for the error message */
 static Tcl_Obj *missing = NULL;
+/* this extension: it carries the jitc::tcl runtime helpers (rt_impl.c,
+ * compiled with gcc), which generated code calls; Tcl loads it with
+ * RTLD_LOCAL, so RTLD_DEFAULT does not see them */
+static void *selfHandle = NULL;
 static void *Resolve(const char *name) {
-    void *p = dlsym(RTLD_DEFAULT, name);
+    void *p = selfHandle ? dlsym(selfHandle, name) : NULL;
+    if (!p) p = dlsym(RTLD_DEFAULT, name);
     if (!p && missing) Tcl_ListObjAppendElement(NULL, missing, Tcl_NewStringObj(name, -1));
     return p;
 }
@@ -190,9 +195,16 @@ static int StatsCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
     return TCL_OK;
 }
 
+int C2mir_Init(Tcl_Interp *interp);
 int C2mir_Init(Tcl_Interp *interp) {
     static int inited = 0;
-    if (!inited) { Tcl_InitHashTable(&units, TCL_STRING_KEYS); inited = 1; }
+    if (!inited) {
+        Dl_info di;
+        Tcl_InitHashTable(&units, TCL_STRING_KEYS);
+        if (dladdr((void *)C2mir_Init, &di) && di.dli_fname)
+            selfHandle = dlopen(di.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+        inited = 1;
+    }
     Tcl_CreateObjCommand(interp, "::c2mir::compile", CompileCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::c2mir::bind", BindCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::c2mir::release", ReleaseCmd, NULL, NULL);
