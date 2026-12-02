@@ -24,7 +24,7 @@ int JTC0(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]) {
     jtmir::bind ::smoke1 $h JTC0
     smoke1
 }
-stage "Tcl call, lazy" {
+stage "Tcl call, lazy (eager on Windows)" {
     set h [jtmir::compile "$rt
 int JTC0(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]) {
   Tcl_SetObjResult(interp, Tcl_NewWideIntObj(43)); return TCL_OK; }"]

@@ -485,7 +485,13 @@ loaded:
 
 static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     InterpData *d = cd;
+    /* lazy generation (a thunk generates a function on its first call)
+     * crashes in MIR's Windows wrappers: functions are generated at once there */
+#if defined(_WIN32)
+    int level = 2, lazy = 0, peephole = 1, big = 8000, mir = 0, i, isNew;
+#else
     int level = 2, lazy = 1, peephole = 1, big = 8000, mir = 0, i, isNew;
+#endif
     MIR_context_t ctx;
     Unit *u;
     char handle[32];
@@ -509,6 +515,9 @@ static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const obj
         }
         if ((dst == &level || dst == &big ? Tcl_GetIntFromObj(interp, objv[i+1], dst)
                            : Tcl_GetBooleanFromObj(interp, objv[i+1], dst)) != TCL_OK) return TCL_ERROR;
+#if defined(_WIN32)
+        lazy = 0;
+#endif
     }
     if (level < 0 || level > 3) { Tcl_SetObjResult(interp, Tcl_NewStringObj("-O must be 0..3", -1)); return TCL_ERROR; }
     if (mir) {
