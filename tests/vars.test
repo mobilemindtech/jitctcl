@@ -166,4 +166,18 @@ test var-2.7 {namespace current and namespace origin} {
     both {proc helper {} {}} {c} { list [namespace current] [namespace origin $c] } {{%NS::f helper} {%NS::f ::set}}
 } {}
 
+# ---------------------------------------------------------------- locals that may be unset
+test unset-1.1 {variables set on some paths only, read, incr'd, tested} {
+    set r {}
+    lappend r [difftest u1 {c:int} - { if {$c} { set n 5 }; incr n; return $n } {{0} {1}}]
+    lappend r [difftest u2 {l:list} - { foreach x $l { lappend r $x }; return $r } {{{}} {{a b}}}]
+    lappend r [difftest u3 {c:int} - { if {$c} { set x 1.5 }; return $x } {{0} {1}}]
+    lappend r [difftest u4 {c:int} - { if {$c} { set s abc }; list [info exists s] [info exists nope] } {{0} {1}}]
+    lappend r [difftest u5 {c:int} - { set x 1; if {$c} { unset x }; list [info exists x] [expr {[info exists x] ? $x : -1}] } {{0} {1}}]
+    lappend r [difftest u6 {c:int} - { if {$c} { set x 1 }; unset -nocomplain x; unset x } {{0} {1}}]
+    lappend r [difftest u7 {c:int} - { set i 0; while {$i < $c} { set last $i; incr i }; return $last } {{0} {3}}]
+    lappend r [difftest u8 {c:int} - { if {$c} { set n 2 }; expr {$n * 3} } {{0} {1}}]
+    string trim [join $r ""]
+} {}
+
 cleanupTests

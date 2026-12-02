@@ -296,3 +296,6 @@ JT_FN Tcl_Obj *jt_box_num(int t, Tcl_WideInt i, double d);
 /* a num where an integer is required (typed parameter, return, incr) */
 JT_FN int jt_num_int(Tcl_Interp *interp, int t, Tcl_WideInt i, double d, Tcl_WideInt *r);
 JT_FN void jt_append_num(Tcl_Obj *r, int t, Tcl_WideInt i, double d);
+
+/* a local variable that is not set: op 0 read, 1 unset */
+JT_FN int jt_err_novar(Tcl_Interp *interp, const char *name, int op);

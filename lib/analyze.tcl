@@ -481,6 +481,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
     set states [dict create 0 [list {} $assigned0]]
     set work {0}
     set calls {}; set incrInit {}; set rets {}; set targets {}; set outs {}; set ucache {}
+    set nullable {}; set checks {}  ;# locals that may be unset; reads that check
     set changed 0
 
     while {[llength $work]} {
@@ -568,10 +569,6 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             set op linked
         } elseif {[dict exists $access $op] && [lindex [dict get $access $op] 2] || $op in {arrayExistsImm arrayMakeImm}} {
             Err $P $pc "local arrays are not supported (link the array with variable/global/upvar, or use a dict)"
-        } elseif {$op eq "existScalar"} {
-            Err $P $pc "info exists on a local variable is not supported (jit::proc variables are always set before use)"
-        } elseif {$op eq "unsetScalar"} {
-            Err $P $pc "unset of a local variable is not supported"
         }
         set nx [expr {[dict exists $next $pc] ? [dict get $next $pc] : ""}]
         set succ [expr {$nx ne "" ? [list $nx] : {}}]
@@ -585,7 +582,10 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             loadScalar {
                 set v [lindex $a 0]
                 if {![dict exists $assigned $v]} {
-                    Err $P $pc "can't read \"[VarName $P $v]\": variable may be unset here (jit::proc variables must be set before use)"
+                    # may be unset here: checked at run time, as Tcl does
+                    dict set nullable $v 1
+                    dict set checks $pc 1
+                    if {[dict get $localT $v] eq "none"} { SetVar $P $pc localT changed $v obj }
                 }
                 set t [dict get $localT $v]
                 lappend stack [expr {$t eq "obj" ? [V obj src $v] : [V $t]}]
@@ -607,7 +607,8 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 if {$vt in {double char}} {
                     Err $P $pc "incr requires an integer variable, \"[VarName $P $v]\" is $vt"
                 }
-                if {![dict exists $assigned $v]} { dict set incrInit $pc 1 }
+                # incr of a variable that may be unset: starts from 0 if it is
+                if {![dict exists $assigned $v]} { dict set incrInit $pc 1; dict set nullable $v 1 }
                 if {$vt eq "none"} { SetVar $P $pc localT changed $v int }
                 dict set assigned $v 1
                 set stack [unalias $stack $v]
@@ -617,10 +618,24 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 set v [lindex $a 0]
                 needStr $P $pc $top $op
                 SetVar $P $pc localT changed $v obj
+                if {![dict exists $assigned $v]} { dict set nullable $v 1 }
                 dict set assigned $v 1
                 set stack [unalias [lrange $stack 0 end-1] $v]
                 lappend stack [V obj src $v]
                 if {$op eq "appendScalar"} { dict set ucache $v 1 }
+            }
+            existScalar {
+                # info exists on a local
+                set v [lindex $a 0]
+                if {![dict exists $assigned $v]} { dict set nullable $v 1 }
+                lappend stack [V int]
+            }
+            unsetScalar {
+                set v [lindex $a 1]
+                dict set nullable $v 1
+                dict unset assigned $v
+                set stack [unalias $stack $v]
+                if {[dict get $localT $v] eq "none"} { SetVar $P $pc localT changed $v obj }
             }
             pop { set stack [lrange $stack 0 end-1] }
             dup { lappend stack $top }
@@ -927,6 +942,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
         }
     }
     dict create localT $localT states $states outs $outs calls $calls incrInit $incrInit \
+        nullable $nullable checks $checks \
         rets $rets targets $targets changed $changed ucache $ucache fe $fe
 }
 

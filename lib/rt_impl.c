@@ -600,3 +600,10 @@ JT_FN int jt_num_int(Tcl_Interp *interp, int t, Tcl_WideInt i, double d, Tcl_Wid
 JT_FN void jt_append_num(Tcl_Obj *r, int t, Tcl_WideInt i, double d) {
     if (t) jt_append_dbl(r, d); else jt_append_int(r, i);
 }
+
+/* a local variable that is not set: op 0 read, 1 unset (Tcl's messages) */
+JT_FN int jt_err_novar(Tcl_Interp *interp, const char *name, int op) {
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("can't %s \"%s\": no such variable", op ? "unset" : "read", name));
+    Tcl_SetErrorCode(interp, "TCL", op ? "UNSET" : "READ", "VARNAME", (char *)NULL);
+    return TCL_ERROR;
+}

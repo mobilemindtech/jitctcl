@@ -133,6 +133,13 @@ proc ::jitc::tcl::codegen::E {k v} {
     error "codegen: no single C expression for a value of kind [K $v] at depth $k"
 }
 
+# "v<i>_ok = 1;" after assigning a numeric local that may be unset
+proc ::jitc::tcl::codegen::SetOk {v} {
+    variable nullable
+    if {[info exists nullable] && [dict exists $nullable $v]} { return " v${v}_ok = 1;" }
+    return ""
+}
+
 # ---- dynamic numbers: a num is {tag int double}; at stack depth k they are
 # s<k>t, s<k>i, s<k>d (the int and double slots of that depth)
 proc ::jitc::tcl::codegen::NumSlot {k} {
@@ -368,6 +375,9 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     set calls [dict get $info calls]
     set ucache [dict get $info ucache]
     set fe [dict get $info fe]
+    # locals that may be unset: obj ones use NULL, numeric ones a flag v<i>_ok
+    variable nullable [dict get $info nullable]
+    set checks [dict get $info checks]
     set stepOf {}
     dict for {spc d} $fe { dict set stepOf [dict get $d stepPc] $spc }
     set body ""
@@ -418,6 +428,10 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
             loadScalar {
                 set v [lindex $a 0]
                 set t [dict get $localT $v]
+                if {[dict exists $checks $pc]} {
+                    set isset [expr {$t eq "obj" ? "v$v" : "v${v}_ok"}]
+                    append c "  if (!$isset) { jt_err_novar(interp, [cstr [::jitc::tcl::analyze::VarName $P $v]], 0); goto [label E_out]; }\n"
+                }
                 if {$t eq "num"} {
                     lassign [NumSlot $n] nt ni nd
                     append c "  $nt = v${v}t; $ni = v${v}i; $nd = v${v}d;\n"
@@ -439,10 +453,29 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                     append c [RefreshVar $v]
                 } elseif {$vt eq "num"} {
                     lassign [NumOf $k1 $top "" ""] pre nt ni nd
-                    append c "  v${v}t = $nt; v${v}i = $ni; v${v}d = $nd;\n"
+                    append c "  v${v}t = $nt; v${v}i = $ni; v${v}d = $nd;[SetOk $v]\n"
                 } else {
-                    append c "  v$v = [E $k1 $top];\n"
+                    append c "  v$v = [E $k1 $top];[SetOk $v]\n"
                 }
+            }
+            existScalar {
+                # info exists on a local (a linked one goes through LinkC)
+                set v [lindex $a 0]
+                set t [dict get $localT $v]
+                set e [expr {[dict exists [lindex [dict get $states $pc] 1] $v] ? 1
+                             : $t eq "none" ? 0
+                             : $t eq "obj" ? "(v$v != NULL)" : "v${v}_ok"}]
+                append c "  [slot $n int] = $e;\n"
+            }
+            unsetScalar {
+                set v [lindex $a 1]
+                set t [dict get $localT $v]
+                set name [cstr [::jitc::tcl::analyze::VarName $P $v]]
+                set isset [expr {$t eq "obj" ? "v$v" : "v${v}_ok"}]
+                if {[lindex $a 0] & 1} {
+                    append c "  if (!$isset) { jt_err_novar(interp, $name, 1); goto [label E_out]; }\n"
+                }
+                append c [expr {$t eq "obj" ? "  JT_DROP(v$v);\n" : "  v${v}_ok = 0;\n"}]
             }
             incrScalarImm - incrScalar {
                 set v [lindex $a 0]
@@ -465,22 +498,22 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 append c "  {\n$pre"
                 if {$vt eq "num"} {
                     if {[dict exists $info incrInit $pc]} {
-                        append c "  Tcl_WideInt _w = 0;\n"
+                        append c "  Tcl_WideInt _w = 0; if (v${v}_ok && jt_num_int(interp, v${v}t, v${v}i, v${v}d, &_w) != TCL_OK) goto [label E_out];\n"
                     } else {
                         append c "  Tcl_WideInt _w; if (jt_num_int(interp, v${v}t, v${v}i, v${v}d, &_w) != TCL_OK) goto [label E_out];\n"
                     }
-                    append c "  JT_ADD(_w, _w, $amt, [label E_ovf]);\n  v${v}t = 0; v${v}i = _w;\n$post  [slot $dst int] = _w;\n"
+                    append c "  JT_ADD(_w, _w, $amt, [label E_ovf]);\n  v${v}t = 0; v${v}i = _w;[SetOk $v]\n$post  [slot $dst int] = _w;\n"
                 } elseif {$vt eq "obj"} {
                     if {[dict exists $info incrInit $pc]} {
-                        append c "  Tcl_WideInt _w = 0;\n"
+                        append c "  Tcl_WideInt _w = 0; if (v$v && Tcl_GetWideIntFromObj(interp, v$v, &_w) != TCL_OK) goto [label E_out];\n"
                     } else {
                         append c "  Tcl_WideInt _w; if (Tcl_GetWideIntFromObj(interp, v$v, &_w) != TCL_OK) goto [label E_out];\n"
                     }
                     append c "  JT_ADD(_w, _w, $amt, [label E_ovf]);\n  JT_OSET(v$v, Tcl_NewWideIntObj(_w));\n"
                     append c [RefreshVar $v] $post "  [slot $dst int] = _w;\n"
                 } else {
-                    if {[dict exists $info incrInit $pc]} { append c "  v$v = 0;\n" }
-                    append c "  JT_ADD(v$v, v$v, $amt, [label E_ovf]);\n$post  [slot $dst int] = v$v;\n"
+                    if {[dict exists $info incrInit $pc]} { append c "  if (!v${v}_ok) v$v = 0;\n" }
+                    append c "  JT_ADD(v$v, v$v, $amt, [label E_ovf]);[SetOk $v]\n$post  [slot $dst int] = v$v;\n"
                 }
                 append c "  }\n"
                 if {$op eq "incrScalar" && [K $top] eq "obj"} { append c [RefreshFor] }
@@ -917,12 +950,13 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     }
 
     # ---- assemble
-    set cc "[typedProto $i $P $ret] {\n"
     set np [llength [dict get $P sig params]]
+    set cc "[typedProto $i $P $ret] {\n"
     set objvars {}
     dict for {v t} $localT {
         if {$t eq "none"} continue
         if {$t eq "link"} { append cc "  Tcl_Obj *v$v = NULL;\n"; lappend objvars v$v; continue }
+        if {$t ne "obj" && [dict exists $nullable $v]} { append cc "  int v${v}_ok = [expr {$v < $np}];\n" }
         if {$t eq "num"} { append cc "  int v${v}t = 0; Tcl_WideInt v${v}i = 0; double v${v}d = 0.0;\n"; continue }
         if {$t eq "obj"} {
             append cc "  Tcl_Obj *v$v = NULL;\n"; lappend objvars v$v
