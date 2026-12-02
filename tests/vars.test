@@ -383,4 +383,42 @@ test vptr-1.3 {written where it is not linked: an error} -body {
     list [::vp3 1] [catch {::vp3 0} m] $m $::errorCode
 } -match glob -result {1 1 {can't set "vp3g": the variable is linked*} {JITC TCL UNLINKED}}
 
+test dict-2.1 {dict for, dict map, dict incr/lappend/append on locals} -body {
+    difftest dd1 {d} - {
+        set s 0; set ks {}
+        dict for {k v} $d { incr s $v; lappend ks $k; if {$k eq "stop"} break }
+        set m [dict map {k v} $d { expr {$v * 2} }]
+        dict incr d a 3
+        dict incr d new
+        dict lappend d b x
+        dict append d c y
+        dict lappend d zz q
+        list $s $ks $m $d
+    } {{{a 1 b 2 c 3}} {{a 1 stop 5 b 7}} {{}} {{a x}} {{a 1 b}} {{b {1 2} c ab}}}
+} -result {}
+
+test dict-2.2 {dict for: return, error and continue in the body, nesting, the variable changed while iterating} -body {
+    difftest dd2 {d} - {
+        set r {}
+        dict for {k v} $d {
+            if {$k eq "skip"} continue
+            dict for {k2 v2} $d { if {$k2 eq $k} { lappend r $k$v2 } }
+            dict set d $k changed
+            if {$v eq "ret"} { return [list early $r $d] }
+            if {$v eq "err"} { error "bad $k" }
+        }
+        list $r $d
+    } {{{a 1 b 2}} {{a 1 skip 0 b ret c 4}} {{a 1 b err}} {{}}}
+} -result {}
+
+test dict-2.3 {dict incr on an unset local creates it; on a shared value it copies} -body {
+    difftest dd3 {n} - {
+        dict incr d k $n
+        set e $d
+        dict incr d k
+        dict lappend d l a b
+        list $d $e
+    } {1 5 -2}
+} -result {}
+
 cleanupTests

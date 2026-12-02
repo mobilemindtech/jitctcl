@@ -475,6 +475,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     # locals that may be unset: obj ones use NULL, numeric ones a flag v<i>_ok
     variable nullable [dict get $info nullable]
     variable unlinked [dict get $info unlinked]
+    set iters [dict get $info iters]
     set checks [dict get $info checks]
     set stepOf {}
     dict for {spc d} $fe { dict set stepOf [dict get $d stepPc] $spc }
@@ -620,10 +621,15 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 set t [dict get $localT $v]
                 set name [cstr [::jitc::tcl::analyze::VarName $P $v]]
                 set isset [expr {$t eq "obj" ? "v$v" : "v${v}_ok"}]
-                if {[lindex $a 0] & 1} {
-                    append c "  if (!$isset) { jt_err_novar(interp, $name, 1); goto [label E_out]; }\n"
+                if {[dict exists $iters $v]} {
+                    # end of a dict for: the search is let go with the dict
+                    append c "  if (v$v) \{ Tcl_DictObjDone(&ds$v); JT_DROP(v$v); \}\n"
+                } else {
+                    if {[lindex $a 0] & 1} {
+                        append c "  if (!$isset) { jt_err_novar(interp, $name, 1); goto [label E_out]; }\n"
+                    }
+                    append c [expr {$t eq "obj" ? "  JT_DROP(v$v);\n" : "  v${v}_ok = 0;\n"}]
                 }
-                append c [expr {$t eq "obj" ? "  JT_DROP(v$v);\n" : "  v${v}_ok = 0;\n"}]
             }
             incrScalarImm - incrScalar {
                 set v [lindex $a 0]
@@ -843,6 +849,41 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 append c "\n    if (!v$v) \{ v$v = Tcl_NewDictObj(); Tcl_IncrRefCount(v$v); \}\n"
                 append c "    else if (Tcl_IsShared(v$v)) \{ Tcl_Obj *_d = Tcl_DuplicateObj(v$v); Tcl_IncrRefCount(_d); Tcl_DecrRefCount(v$v); v$v = _d; \}\n"
                 append c "    _rc = Tcl_DictObjPutKeyList(interp, v$v, $nk, _k, $vo);$post if (_rc != TCL_OK) goto [label E_out];[Drops [Top $stack [expr {$nk + 1}]]] \}\n"
+                append c [RefreshVar $v]
+            }
+            dictFirst - dictNext {
+                # the dict iterated is held in v (a reference), the search in
+                # ds<v>; value and key get references of their own
+                set v [lindex $a 0]
+                if {$op eq "dictFirst"} {
+                    lassign [Obj $k1 $top] pre o post
+                    append c "  \{ Tcl_Obj *_k, *_v; int _done; ${pre}JT_OSET(v$v, $o);$post[Drops [list $k1 $top]]\n"
+                    append c "    if (Tcl_DictObjFirst(interp, v$v, &ds$v, &_k, &_v, &_done) != TCL_OK) \{ JT_DROP(v$v); goto [label E_out]; \}\n"
+                    set b $k1
+                } else {
+                    append c "  \{ Tcl_Obj *_k, *_v; int _done;\n    Tcl_DictObjNext(&ds$v, &_k, &_v, &_done);\n"
+                    set b $n
+                }
+                append c "    if (_done) \{ _k = _v = jt_lit\[0\]; \} "
+                append c "Tcl_IncrRefCount(_v); Tcl_IncrRefCount(_k); [slot $b obj] = _v; [slot [expr {$b+1}] obj] = _k; [slot [expr {$b+2}] int] = _done; \}\n"
+                lit ""
+            }
+            dictIncrImm - dictLappend - dictAppend {
+                # on the local v, in place when it holds the only reference
+                set v [lindex $a end]
+                set m [expr {$op eq "dictIncrImm" ? 1 : 2}]
+                set r [expr {$n - $m}]
+                lassign [Obj $r [lindex $stack $r]] pre ko post
+                if {$m == 2} {
+                    lassign [Obj $k1 $top] p2 vo q2
+                    append pre $p2; append post $q2
+                }
+                set call [switch -- $op {
+                    dictIncrImm { format {jt_dict_incr(interp, &v%s, %s, %s)} $v $ko [clit int [lindex $a 0]] }
+                    dictLappend { format {jt_dict_lappend(interp, &v%s, %s, %s)} $v $ko $vo }
+                    dictAppend  { format {jt_dict_append(interp, &v%s, %s, %s)} $v $ko $vo }
+                }]
+                append c "  \{ int _rc; ${pre}_rc = $call;$post if (_rc != TCL_OK) goto [label E_out];[Drops [Top $stack $m]] \}\n"
                 append c [RefreshVar $v]
             }
             returnImm {
@@ -1209,7 +1250,8 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 }
                 lappend extra $k1 $top
                 append c [Hz $pc [lmap av $argv {OE {*}$av}]]
-                append c [Escape [dict get $calls $pc] $base "" $argv [dict get $P ns] $extra]
+                append c [Escape [dict get $calls $pc] $base "" $argv [dict get $P ns] $extra \
+                    [dict getdef [dict get $info mirrors] $pc {}] $P]
                 append c [RefreshAll]
             }
             fallback {
@@ -1292,6 +1334,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         if {$t eq "num"} { append cc "  int v${v}t = 0; Tcl_WideInt v${v}i = 0; double v${v}d = 0.0;\n"; continue }
         if {$t eq "obj"} {
             append cc "  Tcl_Obj *v$v = NULL;\n"; lappend objvars v$v
+            if {[dict exists $iters $v]} { append cc "  Tcl_DictSearch ds$v;\n" }
             if {[dict exists $ucache $v]} {
                 set ut [expr {[dict exists $bytesv $v] ? "unsigned char" : "Tcl_UniChar"}]
                 append cc "  const $ut *v${v}u = NULL; Tcl_Size v${v}n = 0; int v${v}d = 1;\n"
@@ -1346,6 +1389,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
     append cc $body
     set cleanup [::join [concat [lmap v $larrays {set _ "if (v$v) jt_larray_free(interp, v$v);"}] \
                                 [lmap v $linkvars {set _ "jt_tv_unref(vp$v);"}] \
+                                [lmap v [dict keys $iters] {set _ "if (v$v) Tcl_DictObjDone(&ds$v);"}] \
                                 [lmap o $objvars {set _ "JT_DROP($o);"}]] " "]
 
     foreach {lab fn} {E_ovf jt_err_overflow E_div0 jt_err_divzero E_dom jt_err_domain
@@ -1411,6 +1455,9 @@ proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
         regexp { return 2 }
         invokeExpanded { return [expr {[llength $stack] - [lindex [lsearch -exact -index 0 -all $stack xmark] end]}] }
         dictSet { return [expr {[lindex $a 0] + 1}] }
+        dictFirst - dictIncrImm { return 1 }
+        dictNext { return 0 }
+        dictLappend - dictAppend { return 2 }
         numericType - jtBoolOr - variable - upvar - nsupvar - loadArray - incrArrayImm - originCmd
             - resolveCmd - infoLevelArgs
             - existArray - unsetArray { return 1 }

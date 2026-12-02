@@ -1599,3 +1599,52 @@ pelo `Uni`; teste `bytes-1.3`.
 Medido (contar um byte em 1 MB binário): `bytes` 4,7 ms, `string` 7,6 ms
 (mais a conversão para Unicode, 4 bytes por caractere), proc 279 ms.
 
+## 34. dict for, dict map, dict incr/lappend/append
+
+### Iteração
+
+O Tcl compila `dict for` e `dict map` em `dictFirst %t` / `dictNext %t`
+(empilham valor, chave e "acabou"), com o estado num temporário `%t`
+liberado por `unsetScalar` no fim e no tratador de erro do catch que
+envolve o laço. `dict map` junta o resultado com `dictSet` num segundo
+temporário, que já existia.
+
+- Análise: o temporário vira `obj` e entra em `iters`.
+- Codegen: `v<t>` guarda uma referência ao dict iterado (como o Tcl, que
+  segura o dict no objeto do iterador), `ds<t>` é um `Tcl_DictSearch` no
+  frame da função C, `Tcl_DictObjFirst/Next` empilham valor e chave com
+  referências próprias. `unsetScalar` de um `iters` faz
+  `Tcl_DictObjDone` e solta o dict; a saída da função também, para um
+  `return` de dentro do laço.
+- Mudar a variável durante o laço não afeta a iteração: o dict iterado é
+  compartilhado (a referência do iterador), e `dict set` copia.
+- `rt_tcl.h` agora traz `Tcl_Dict` e `Tcl_DictSearch`, extraídos do
+  `<tcl.h>` pelo gerador (mesmo layout em 9.0 e 9.1).
+
+### Atualização de variável
+
+`dictIncrImm`, `dictLappend` e `dictAppend` (nome literal, quantidade
+literal, um valor) viram `jt_dict_incr/lappend/append(interp, &v, chave,
+...)`: o dict da variável é alterado no lugar se só ela o referencia
+(senão é copiado), e uma variável não definida vira um dict novo. Os
+erros (valor que não é dict, entrada que não é inteiro ou lista) deixam a
+variável como estava e dão a mensagem do Tcl. `dict incr` além de 64
+bits é o erro de overflow de sempre.
+
+As formas que o Tcl não compila (`dict incr d k $n`, `dict lappend d k a
+b`) chegam como comando (`invokeStk`/`invokeReplace`): o `FrameCheck`
+agora aceita `dict incr/lappend/append/unset/set` com nome literal, e a
+variável é espelhada.
+
+### Achado no caminho
+
+O `invokeReplace` (despacho de ensemble, `dict lappend d l a b` vira
+`::tcl::dict::lappend`) nunca espelhava variáveis; até aqui era seguro
+porque o `FrameCheck` recusava esses subcomandos. Agora espelha só os
+nomes dos subcomandos que recebem variáveis (`dict incr/lappend/append/
+unset/set`, `binary scan`), para não transformar em `obj` uma local cujo
+nome coincida com uma palavra literal de outro comando.
+
+Levantamento do tcllib: 3469 → 3474 procs compilam, nenhum erro de
+compilador.
+

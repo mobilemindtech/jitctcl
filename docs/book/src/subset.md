@@ -36,7 +36,10 @@ each bytecode operation becomes. There are three possible outcomes:
   indexes such as `end-1` and `$i+1`.
 - **Lists**: `list`, `lindex`, `llength`, `lrange`, `lappend`, `lset` on a
   local list (modified in place when not shared), `lassign`.
-- **Dicts**: `dict get`, `dict set` on locals, `dict exists`.
+- **Dicts**: `dict get`, `dict exists`, `dict for`, `dict map`, and on
+  locals `dict set`, `dict incr`, `dict lappend`, `dict append`. Forms Tcl
+  does not compile to bytecode (`dict incr d k $n`, `dict lappend d k a b`)
+  call Tcl with the variable mirrored.
 - **Regular expressions**: `regexp` with a literal pattern.
 - **Calls** to other `jit::proc`s: direct C calls within a module.
 - `{*}` expansion, computed variable names (`set $name v`), `eval`,
@@ -63,7 +66,6 @@ the call.
 | `vwait`, `trace` on a local | need a Tcl variable that lives in a frame | use a namespace variable |
 | `return -level 2`, `return -code break` | need real frames up the stack | a plain proc |
 | `switch` with backslash escapes in patterns (`"\{"`) | Tcl doesn't compile that switch | `if`/`elseif` with `eq` |
-| `dict for`, `dict map`, `dict incr/lappend/append` on a variable | not implemented yet | `foreach {k v} $d`, `dict set` |
 | calling, from a `jit::proc`, a `jit::proc` that uses `upvar`/`uplevel` with a relative level | the callee needs its caller's Tcl frame | make the callee a plain proc, or pass and return values |
 
 A module that contains a refused procedure does not compile. Either fix the
@@ -74,6 +76,6 @@ procedure, move it to its own `-module`, wrap the fragment in
 ## Coverage on real code
 
 As a check of coverage, every procedure of tcllib 2.0 (3611 procs, no type
-annotations) was declared as a `jit::proc` and compiled: **3469 compile
-(96.1%)** and none triggers a compiler error. The rest use the constructs in
+annotations) was declared as a `jit::proc` and compiled: **3474 compile
+(96.2%)** and none triggers a compiler error. The rest use the constructs in
 the table above.

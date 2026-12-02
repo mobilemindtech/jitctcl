@@ -252,6 +252,57 @@ JT_FN int jt_isbytes(Tcl_Interp *interp, Tcl_Obj *o) {
     return Tcl_GetBytesFromObj(interp, o, &n) != NULL;
 }
 
+/* the variable's dict, unshared (a new empty one if unset) */
+static Tcl_Obj *jt_dict_own(Tcl_Obj **vp) {
+    Tcl_Obj *d = *vp;
+    if (!d) { d = Tcl_NewDictObj(); Tcl_IncrRefCount(d); *vp = d; }
+    else if (Tcl_IsShared(d)) {
+        d = Tcl_DuplicateObj(d); Tcl_IncrRefCount(d); Tcl_DecrRefCount(*vp); *vp = d;
+    }
+    return d;
+}
+JT_FN int jt_dict_incr(Tcl_Interp *interp, Tcl_Obj **vp, Tcl_Obj *key, Tcl_WideInt amount) {
+    Tcl_Obj *d, *old;
+    Tcl_WideInt w = 0, r;
+    Tcl_Size n;
+    /* check before changing anything: a value that is not a dict, or an
+     * entry that is not an integer, leaves the variable as it was */
+    if (*vp && Tcl_DictObjSize(interp, *vp, &n) != TCL_OK) return TCL_ERROR;
+    if (*vp && Tcl_DictObjGet(interp, *vp, key, &old) != TCL_OK) return TCL_ERROR;
+    if (!*vp) old = NULL;
+    if (old && Tcl_GetWideIntFromObj(interp, old, &w) != TCL_OK) return TCL_ERROR;
+    if (__builtin_add_overflow(w, amount, &r)) return jt_err_overflow(interp);
+    d = jt_dict_own(vp);
+    return Tcl_DictObjPut(interp, d, key, Tcl_NewWideIntObj(r));
+}
+JT_FN int jt_dict_lappend(Tcl_Interp *interp, Tcl_Obj **vp, Tcl_Obj *key, Tcl_Obj *val) {
+    Tcl_Obj *d, *old, *l;
+    Tcl_Size n;
+    if (*vp && Tcl_DictObjGet(interp, *vp, key, &old) != TCL_OK) return TCL_ERROR;
+    if (!*vp) old = NULL;
+    if (old && Tcl_ListObjLength(interp, old, &n) != TCL_OK) return TCL_ERROR;
+    d = jt_dict_own(vp);
+    if (Tcl_DictObjGet(interp, d, key, &old) != TCL_OK) return TCL_ERROR;
+    if (!old) l = Tcl_NewListObj(1, &val);
+    else {
+        l = Tcl_IsShared(old) ? Tcl_DuplicateObj(old) : old;
+        Tcl_ListObjAppendElement(NULL, l, val);
+    }
+    return Tcl_DictObjPut(interp, d, key, l);
+}
+JT_FN int jt_dict_append(Tcl_Interp *interp, Tcl_Obj **vp, Tcl_Obj *key, Tcl_Obj *val) {
+    Tcl_Obj *d, *old, *s;
+    if (*vp && Tcl_DictObjGet(interp, *vp, key, &old) != TCL_OK) return TCL_ERROR;
+    d = jt_dict_own(vp);
+    if (Tcl_DictObjGet(interp, d, key, &old) != TCL_OK) return TCL_ERROR;
+    if (!old) s = val;
+    else {
+        s = Tcl_IsShared(old) ? Tcl_DuplicateObj(old) : old;
+        Tcl_AppendObjToObj(s, val);
+    }
+    return Tcl_DictObjPut(interp, d, key, s);
+}
+
 JT_FN Tcl_WideInt jt_find(const Tcl_UniChar *nu, Tcl_Size nn, const Tcl_UniChar *hu, Tcl_Size hn) {
     Tcl_Size i, j;
     if (nn == 0 || nn > hn) return -1;

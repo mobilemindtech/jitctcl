@@ -47,7 +47,7 @@ AMD Ryzen 7 3700U, Tcl 9.0.2, `mir` backend, idle machine:
 | tcllib uuencode, statistics, rc4, ascii85 | 1.5–2.0x |
 | tcllib json, csv, base32, soundex (mostly calls to Tcl commands) | 1.0–1.2x |
 
-As a coverage test, 96% of tcllib's procedures (3469 of 3611) compile
+As a coverage test, 96% of tcllib's procedures (3474 of 3611) compile
 without type annotations, and none triggers a compiler error. See
 [Performance](docs/book/src/performance.md) for the full tables and what
 makes code fast.

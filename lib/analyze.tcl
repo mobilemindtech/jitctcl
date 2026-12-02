@@ -36,11 +36,6 @@ namespace eval ::jitc::tcl::analyze {
         continue "continue outside a loop"
         yield "yield"
         verifyDict "dict operations (planned)"
-        dictDone "dict operations (planned)"
-        dictIncrImm "dict incr on a variable (planned)"
-        dictAppend "dict append on a variable (planned)"
-        dictLappend "dict lappend on a variable (planned)"
-        dictFirst "dict for / dict map (planned)"
         expandStart "argument expansion {*} (planned)"
         tailcall "tailcall"
         tailcallList "tailcall"
@@ -512,6 +507,10 @@ proc ::jitc::tcl::analyze::FrameCheck {P pc name argv} {
             set bad "\"$cmd\" works on variables or scripts of the calling frame"
         }
         dict {
+            # on a variable named by a literal: the variable is mirrored
+            # (the forms Tcl compiles to opcodes are native)
+            if {$sub in {incr lappend append unset set} && [lindex $lit 1] ne "?"} { return "" }
+            if {$sub in {incr lappend append unset set}} { return all }
             if {$sub ni {get create exists keys values size merge remove replace info getdef getwithdefault}} {
                 set bad "\"dict $sub\" works on a variable or a script; use the value forms (dict replace, dict merge, dict remove...) and set the result"
             }
@@ -667,6 +666,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
     set calls {}; set incrInit {}; set rets {}; set targets {}; set outs {}; set ucache {}
     set nullable {}; set checks {}  ;# locals that may be unset; reads that check
     set unlinked {}                 ;# accesses to a link that may not be linked yet
+    set iters {}                    ;# temporaries holding a dict for iteration
     set mirrors {}                  ;# pc -> {locals {v ..} links {v ..}} (Mirrors)
     set changed 0
 
@@ -889,6 +889,34 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 if {[dict get $localT $v] in {link larray}} { Err $P $pc "dict set on a linked variable or an array is not supported yet" }
                 foreach w [lrange $stack end-$nk end] { needStr $P $pc $w "dict set" }
                 set stack [lrange $stack 0 end-[expr {$nk + 1}]]
+                SetVar $P $pc localT changed $v obj
+                if {![dict exists $assigned $v]} { dict set nullable $v 1 }
+                dict set assigned $v 1
+                set stack [unalias $stack $v]
+                lappend stack [V obj src $v]
+            }
+            dictFirst - dictNext {
+                # dict for / dict map: the iteration lives in the temporary
+                # local v (codegen: the dict held in v, the search beside it);
+                # pushes value, key, done
+                set v [lindex $a 0]
+                if {$op eq "dictFirst"} {
+                    needStr $P $pc $top "dict for"
+                    set stack [lrange $stack 0 end-1]
+                    SetVar $P $pc localT changed $v obj
+                    dict set nullable $v 1
+                    dict set iters $v 1
+                }
+                lappend stack [V obj] [V obj] [V int]
+            }
+            dictIncrImm - dictLappend - dictAppend {
+                # dict incr/lappend/append on a local: pops key (and value),
+                # pushes the new dict
+                set v [lindex $a end]
+                if {[dict get $localT $v] in {link larray}} { Err $P $pc "dict [string range [string tolower $op] 4 end-[expr {$op eq "dictIncrImm" ? 3 : 0}]] on a linked variable or an array is not supported yet" }
+                set m [expr {$op eq "dictIncrImm" ? 1 : 2}]
+                foreach w [lrange $stack end-[expr {$m - 1}] end] { needStr $P $pc $w "dict" }
+                set stack [lrange $stack 0 end-$m]
                 SetVar $P $pc localT changed $v obj
                 if {![dict exists $assigned $v]} { dict set nullable $v 1 }
                 dict set assigned $v 1
@@ -1152,6 +1180,16 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                 if {[lindex $res 0] ne "escape"} { Err $P $pc "unexpected ensemble target [A $cmd text]" }
                 foreach w $argv { needStr $P $pc $w "argument of [A $cmd text]" }
                 dict set calls $pc [list escape [A $cmd text] obj $nr]
+                # variables named by the words (dict lappend d k a b, binary
+                # scan): mirrored
+                set all [expr {[lindex $res 2] eq "all"}]
+                set margs [switch -glob -- [string trimleft [A $cmd text] :] {
+                    tcl::dict::incr - tcl::dict::lappend - tcl::dict::append
+                    - tcl::dict::unset - tcl::dict::set { lrange $argv 0 0 }
+                    tcl::binary::scan { lrange $argv 2 end }
+                    default { list }
+                }]
+                ApplyMirrors $P $pc [expr {$all ? [AllLocals $P] : $margs}] $all
                 lappend stack [V obj]
             }
             strmatch {
@@ -1366,7 +1404,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
         }
     }
     dict create localT $localT states $states outs $outs calls $calls incrInit $incrInit \
-        nullable $nullable checks $checks mirrors $mirrors unlinked $unlinked \
+        nullable $nullable checks $checks mirrors $mirrors unlinked $unlinked iters $iters \
         rets $rets targets $targets changed $changed ucache $ucache fe $fe
 }
 

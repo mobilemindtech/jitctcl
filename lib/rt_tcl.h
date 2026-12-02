@@ -36,6 +36,12 @@ typedef struct Tcl_Obj {
     const Tcl_ObjType *typePtr;
     Tcl_ObjInternalRep internalRep;
 } Tcl_Obj;
+typedef struct Tcl_Dict_ *Tcl_Dict;
+typedef struct {
+    void *next;
+    size_t epoch;
+    Tcl_Dict dictionaryPtr;
+} Tcl_DictSearch;
 #define TCL_OK 0
 #define TCL_ERROR 1
 #define TCL_RETURN 2
@@ -60,6 +66,9 @@ double fmod(double, double); double hypot(double, double);
 
 extern void TclFreeObj(Tcl_Obj *objPtr);
 extern void Tcl_AppendObjToObj(Tcl_Obj *objPtr, Tcl_Obj *appendObjPtr);
+extern void Tcl_DictObjDone(Tcl_DictSearch *searchPtr);
+extern int Tcl_DictObjFirst(Tcl_Interp *interp, Tcl_Obj *dictPtr, Tcl_DictSearch *searchPtr, Tcl_Obj **keyPtrPtr, Tcl_Obj **valuePtrPtr, int *donePtr);
+extern void Tcl_DictObjNext(Tcl_DictSearch *searchPtr, Tcl_Obj **keyPtrPtr, Tcl_Obj **valuePtrPtr, int *donePtr);
 extern int Tcl_DictObjPutKeyList(Tcl_Interp *interp, Tcl_Obj *dictPtr, Tcl_Size keyc, Tcl_Obj *const *keyv, Tcl_Obj *valuePtr);
 extern Tcl_Obj * Tcl_DuplicateObj(Tcl_Obj *objPtr);
 extern int Tcl_GetBoolFromObj(Tcl_Interp *interp, Tcl_Obj *objPtr, int flags, char *charPtr);
