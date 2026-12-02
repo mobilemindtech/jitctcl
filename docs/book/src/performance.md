@@ -79,6 +79,11 @@ How to read this table:
 
 ## Making code fast
 
+`jit::memtime` (see the [reference](reference.md#jitmemtime)) reports the
+allocations of a script along with its time. Allocation counts often
+explain a speedup or the lack of one: a compiled loop that builds strings
+still allocates each one.
+
 1. **Keep the hot loop native.** Run `jit::report` and move calls to Tcl
    commands out of the inner loop. `-strict` enforces this.
 2. **Type the parameters of hot procedures.** `int`, `double`, and `string`

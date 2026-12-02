@@ -102,6 +102,33 @@ was loaded, and the entries kept in memory. `clear` forgets the entries in
 memory and deletes the files. See
 [the compile cache](writing.md#the-compile-cache).
 
+## jit::memtime
+
+```
+jit::memtime script ?count?
+```
+
+Like `time`: runs `script` `count` times (default 1) in the caller's frame.
+It returns a dict:
+
+| key | meaning |
+|---|---|
+| `us` | microseconds per iteration |
+| `allocs`, `frees` | memory blocks allocated and freed per iteration by Tcl's allocator (this thread) |
+| `held` | change in the bytes Tcl's allocator holds, over the whole run |
+| `malloc` | change in the bytes in use by `malloc` (glibc), over the whole run; blocks over 16 KB go there directly |
+
+```tcl
+jit::memtime {build 1000} 10
+;# us 1058.2 allocs 2012.6 frees 1812.1 held 47684 malloc 38416
+```
+
+`Tcl_Obj` structures come from a cache of their own and are not counted
+in `allocs`; their strings and list storage are. The allocation keys need
+Tcl's threaded allocator (the default build on Linux and macOS); without
+it, and on Windows, only `us` is returned. `malloc` is glibc only.
+`jit::memtime` comes with the `mir` backend's library.
+
 ## Environment variables
 
 | variable | meaning |

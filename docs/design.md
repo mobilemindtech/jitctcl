@@ -1791,3 +1791,21 @@ existem no Tcl nesse ponto).
   limitada pelo aninhamento do Tcl (~1000).
 - `jitc` (C23) reserva `defer`: o parâmetro de `jt_tailcall` não pode ter
   esse nome.
+
+## 38. jit::memtime
+
+`time` com alocações, em `native/jtmir.c` (`jtmir::memtime`, com
+`interp alias` para `jit::memtime`: sem frame próprio, o script roda no
+frame de quem chama, como no `time`).
+
+- Alocador de threads do Tcl: `Tcl_GetMemoryInfo` dá, por cache de thread
+  e por bucket, `numRemoves` (blocos entregues), `numInserts` (devolvidos)
+  e `totalAssigned` (bytes vivos no bucket, líquido). Somam-se os buckets
+  do cache da thread atual (`thread%p` de `Tcl_GetCurrentThread`).
+  Os `Tcl_Obj` vêm de outro cache (`TclThreadAllocObj`) e não entram.
+- A função não passa pelo stub table (o stub dá panic: "Cannot call
+  Tcl_GetMemoryInfo from stubbed extension"): o símbolo é buscado no
+  processo com `dlsym(RTLD_DEFAULT)`. Sem ele (Tcl sem o alocador de
+  threads, Windows) só o tempo é dado.
+- glibc: `mallinfo2().uordblks` antes e depois, para os blocos acima de
+  16 KB, que o Tcl pede direto ao malloc.

@@ -36,7 +36,7 @@ jtmir.o: jtmir.c rt_syms.h $(LIBDIR)/rt.h mir/libmir.a
 	$(CC) $(CFLAGS) -c -o $@ jtmir.c
 
 $(TARGET): jtmir.o rt_impl.o mir/libmir.a
-	$(CC) -shared -o $@ jtmir.o rt_impl.o mir/libmir.a $(TCL_STUB_LIB_SPEC) -lm -lpthread
+	$(CC) -shared -o $@ jtmir.o rt_impl.o mir/libmir.a $(TCL_STUB_LIB_SPEC) -lm -lpthread -ldl
 
 clean:
 	rm -f jtmir.o rt_impl.o $(TARGET)

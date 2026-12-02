@@ -252,4 +252,10 @@ test swesc-1.1 {switch with escaped patterns in a braced list: rewritten as if/e
     list $bad [lmap p {gl rx last nested} {dict get [jit::report ::swj::$p] escapes}]
 } -result {{} {0 0 0 0}}
 
+test memtime-1.1 {jit::memtime: time and allocations, script in the caller's frame} -constraints {} -body {
+    proc ::mtp {} { set x 3; set r [jit::memtime { incr x } 5]; list $x [dict exists $r us] }
+    set r [jit::memtime {set l {}; for {set i 0} {$i < 100} {incr i} { lappend l "x$i" }} 3]
+    list [::mtp] [expr {![dict exists $r allocs] || [dict get $r allocs] > 100}] [catch {jit::memtime {error boom}} m] $m
+} -result {{8 1} 1 1 boom}
+
 cleanupTests

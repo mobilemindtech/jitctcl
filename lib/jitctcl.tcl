@@ -94,6 +94,17 @@ proc ::jit::configure {args} {
 
 # jit::cache info   -> dict {dir hits misses memory}
 # jit::cache clear  -> forget the entries in memory and delete the files
+# jit::memtime script ?count?: as time, plus allocations (native/jtmir.c):
+# dict us allocs frees held malloc.  An alias: the script runs in the
+# caller's frame, as with time.
+if {[info commands ::jtmir::memtime] ne ""} {
+    interp alias {} ::jit::memtime {} ::jtmir::memtime
+} else {
+    proc ::jit::memtime {args} {
+        return -code error "jit::memtime needs libjtmir (the mir backend)"
+    }
+}
+
 proc ::jit::cache {what} {
     variable ::jitc::tcl::config; variable ::jitc::tcl::memCache; variable ::jitc::tcl::cacheStats
     set d [dict get $config -cache]

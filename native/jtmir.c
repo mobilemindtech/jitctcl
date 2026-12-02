@@ -9,6 +9,7 @@
  *   jtmir::release handle
  *   jtmir::dump code                 MIR of code (after the jump peephole)
  *   jtmir::info                      {units N peepholes N}
+ *   jtmir::memtime script ?count?    time plus allocations (jit::memtime)
  *
  * A unit is one MIR context: the compiled module and its machine code. It
  * lives while its handle or any command bound to it exists; the last
@@ -28,6 +29,12 @@
 #include <string.h>
 #include <math.h>
 #include "mir.h"
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 #include "mir-gen.h"
 #include "c2mir/c2mir.h"
 
@@ -561,6 +568,87 @@ static int InfoCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
     return TCL_OK;
 }
 
+/* jtmir::memtime script ?count?: as time, plus the allocations of the
+ * script.  From Tcl's threaded allocator (Tcl_GetMemoryInfo, this thread's
+ * cache): blocks allocated and freed per iteration (numRemoves/numInserts
+ * of its buckets; Tcl_Obj structs come from a cache of their own and are
+ * not counted) and the change of the bytes it holds (totalAssigned), over
+ * the whole run.  From glibc's malloc (mallinfo2): the change of the bytes
+ * in use -- blocks over 16 KB go to malloc directly.  Tcl_GetMemoryInfo
+ * cannot be called through the stub table: it is looked up in the
+ * process; without it (a build without the threaded allocator, Windows)
+ * only the time is reported. */
+typedef struct { Tcl_WideInt allocs, frees, held; } MemSnap;
+static void (*getMemInfo)(Tcl_DString *);
+
+static void Snap(MemSnap *s) {
+    Tcl_DString ds;
+    Tcl_Obj *l, **caches, **b;
+    Tcl_Size nc, nb, i, j;
+    char me[64];
+    memset(s, 0, sizeof *s);
+    if (!getMemInfo) return;
+    Tcl_DStringInit(&ds);
+    getMemInfo(&ds);
+    l = Tcl_NewStringObj(Tcl_DStringValue(&ds), Tcl_DStringLength(&ds));
+    Tcl_IncrRefCount(l);
+    Tcl_DStringFree(&ds);
+    snprintf(me, sizeof me, "thread%p", (void *)Tcl_GetCurrentThread());
+    if (Tcl_ListObjGetElements(NULL, l, &nc, &caches) == TCL_OK) {
+        for (i = 0; i < nc; i++) {
+            if (Tcl_ListObjGetElements(NULL, caches[i], &nb, &b) != TCL_OK || nb == 0
+                    || strcmp(Tcl_GetString(b[0]), me) != 0) continue;
+            for (j = 1; j < nb; j++) {
+                unsigned long long sz, nfree, rem, ins, tot, locks;
+                if (sscanf(Tcl_GetString(b[j]), "%llu %llu %llu %llu %llu %llu",
+                           &sz, &nfree, &rem, &ins, &tot, &locks) != 6) continue;
+                s->allocs += (Tcl_WideInt)rem;
+                s->frees += (Tcl_WideInt)ins;
+                s->held += (Tcl_WideInt)tot;
+            }
+        }
+    }
+    Tcl_DecrRefCount(l);
+}
+
+static Tcl_WideInt MallocInUse(void) {
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+    return (Tcl_WideInt)mallinfo2().uordblks;
+#else
+    return -1;
+#endif
+}
+
+static int MemTimeCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    int count = 1, i, rc = TCL_OK;
+    MemSnap a, z;
+    Tcl_WideInt ma, mz;
+    Tcl_Time t0, t1;
+    Tcl_Obj *r;
+    (void)cd;
+    if (objc < 2 || objc > 3) { Tcl_WrongNumArgs(interp, 1, objv, "script ?count?"); return TCL_ERROR; }
+    if (objc == 3 && Tcl_GetIntFromObj(interp, objv[2], &count) != TCL_OK) return TCL_ERROR;
+    if (count < 1) count = 1;
+    Tcl_IncrRefCount(objv[1]);
+    Snap(&a); ma = MallocInUse(); Tcl_GetTime(&t0);
+    for (i = 0; i < count && rc == TCL_OK; i++) rc = Tcl_EvalObjEx(interp, objv[1], 0);
+    Tcl_GetTime(&t1); mz = MallocInUse(); Snap(&z);
+    Tcl_DecrRefCount(objv[1]);
+    if (rc != TCL_OK) return rc;
+    r = Tcl_NewDictObj();
+#define PUT(k, v) Tcl_DictObjPut(NULL, r, Tcl_NewStringObj(k, -1), v)
+    PUT("us", Tcl_NewDoubleObj(((double)(t1.sec - t0.sec) * 1e6 + (double)(t1.usec - t0.usec)) / count));
+    if (getMemInfo) {
+        PUT("allocs", Tcl_NewDoubleObj((double)(z.allocs - a.allocs) / count));
+        PUT("frees", Tcl_NewDoubleObj((double)(z.frees - a.frees) / count));
+        PUT("held", Tcl_NewWideIntObj(z.held - a.held));
+    }
+    if (ma >= 0) PUT("malloc", Tcl_NewWideIntObj(mz - ma));
+#undef PUT
+    Tcl_SetObjResult(interp, r);
+    return TCL_OK;
+}
+
 DLLEXPORT int Jtmir_Init(Tcl_Interp *interp);
 DLLEXPORT int Jtmir_Init(Tcl_Interp *interp) {
     InterpData *d;
@@ -576,5 +664,9 @@ DLLEXPORT int Jtmir_Init(Tcl_Interp *interp) {
     Tcl_CreateObjCommand(interp, "::jtmir::release", ReleaseCmd, d, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::dump", DumpCmd, d, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::info", InfoCmd, d, NULL);
+#if !defined(_WIN32)
+    getMemInfo = (void (*)(Tcl_DString *))dlsym(RTLD_DEFAULT, "Tcl_GetMemoryInfo");
+#endif
+    Tcl_CreateObjCommand(interp, "::jtmir::memtime", MemTimeCmd, NULL, NULL);
     return Tcl_PkgProvide(interp, PACKAGE_NAME, PACKAGE_VERSION);
 }
