@@ -71,6 +71,10 @@ typedef struct {
     size_t msgLen;
     int levelsReady;
     Tcl_HashTable levels;       /* MIR_context_t -> Level*, units of this thread */
+    unsigned char *wb;          /* binary MIR being written (-mirout) */
+    size_t wn, wcap;
+    const unsigned char *rb;    /* binary MIR being read (-mir) */
+    size_t rn, rpos;
 } ThreadState;
 static Tcl_ThreadDataKey stateKey;
 static ThreadState *State(void) {
@@ -297,7 +301,26 @@ static Tcl_Obj *Diagnostics(const char *msgs, const char *code) {
 
 /* compile code into a MIR context with its modules generated and linked;
  * NULL with an error in interp */
-static MIR_context_t Compile(Tcl_Interp *interp, const char *code, int level, int lazy, int peephole, int big, long *peepholes) {
+/* binary MIR to and from memory (MIR's io callbacks have no user data) */
+static int MirWriter(MIR_context_t ctx, uint8_t byte) {
+    ThreadState *ts = State();
+    if (ts->wn == ts->wcap) {
+        ts->wcap = ts->wcap ? 2 * ts->wcap : 65536;
+        ts->wb = Tcl_Realloc(ts->wb, ts->wcap);
+    }
+    ts->wb[ts->wn++] = byte;
+    return 1;
+}
+static int MirReader(MIR_context_t ctx) {
+    ThreadState *ts = State();
+    return ts->rpos < ts->rn ? ts->rb[ts->rpos++] : EOF;
+}
+
+/* code is C, or binary MIR (mirLen >= 0) as -mirout produced it; with
+ * mirOut, the binary MIR of the compiled C (after the peephole) is returned
+ * there, for a cache */
+static MIR_context_t Compile(Tcl_Interp *interp, const char *code, Tcl_Size mirLen, Tcl_Obj **mirOut,
+                             int level, int lazy, int peephole, int big, long *peepholes) {
     ThreadState *ts = State();
     jmp_buf saved;
     MIR_context_t ctx;
@@ -329,6 +352,12 @@ static MIR_context_t Compile(Tcl_Interp *interp, const char *code, int level, in
         memcpy(ts->jmp, saved, sizeof saved);
         return NULL;
     }
+    if (mirLen >= 0) {
+        ts->rb = (const unsigned char *)code; ts->rn = (size_t)mirLen; ts->rpos = 0;
+        MIR_read_with_func(ctx, MirReader);
+        ts->rb = NULL;
+        goto loaded;
+    }
     ts->mf = open_memstream(&ts->msgs, &ts->msgLen);
     memset(&ops, 0, sizeof ops);
     ops.message_file = ts->mf;
@@ -352,6 +381,13 @@ static MIR_context_t Compile(Tcl_Interp *interp, const char *code, int level, in
     free(ts->msgs);
     ts->msgs = NULL;
     if (peephole) *peepholes += JumpPeephole(ctx);
+    if (mirOut) {
+        ts->wn = 0;
+        MIR_write_with_func(ctx, MirWriter);
+        *mirOut = Tcl_NewByteArrayObj(ts->wb, (Tcl_Size)ts->wn);
+        Tcl_Free(ts->wb); ts->wb = NULL; ts->wn = ts->wcap = 0;
+    }
+loaded:
     for (m = DLIST_HEAD(MIR_module_t, *MIR_get_module_list(ctx)); m != NULL; m = DLIST_NEXT(MIR_module_t, m))
         MIR_load_module(ctx, m);
     MIR_gen_init(ctx);
@@ -374,28 +410,45 @@ static MIR_context_t Compile(Tcl_Interp *interp, const char *code, int level, in
 
 static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     InterpData *d = cd;
-    int level = 2, lazy = 1, peephole = 1, big = 8000, i, isNew;
+    int level = 2, lazy = 1, peephole = 1, big = 8000, mir = 0, i, isNew;
     MIR_context_t ctx;
     Unit *u;
     char handle[32];
+    Tcl_Obj *mirVar = NULL, *mirOut = NULL;
+    const char *code;
+    Tcl_Size mirLen = -1;
     if (objc < 2 || objc % 2) {
-        Tcl_WrongNumArgs(interp, 1, objv, "code ?-O level? ?-lazy bool? ?-peephole bool? ?-big insns?");
+        Tcl_WrongNumArgs(interp, 1, objv, "code ?-O level? ?-lazy bool? ?-peephole bool? ?-big insns? ?-mir bool? ?-mirout varName?");
         return TCL_ERROR;
     }
     for (i = 2; i < objc; i += 2) {
         const char *o = Tcl_GetString(objv[i]);
         int *dst = strcmp(o, "-O") == 0 ? &level : strcmp(o, "-lazy") == 0 ? &lazy
-                 : strcmp(o, "-peephole") == 0 ? &peephole : strcmp(o, "-big") == 0 ? &big : NULL;
+                 : strcmp(o, "-peephole") == 0 ? &peephole : strcmp(o, "-big") == 0 ? &big
+                 : strcmp(o, "-mir") == 0 ? &mir : NULL;
+        if (strcmp(o, "-mirout") == 0) { mirVar = objv[i+1]; continue; }
         if (!dst) {
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad option \"%s\": must be -O, -lazy, -peephole or -big", o));
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad option \"%s\": must be -O, -lazy, -peephole, -big, -mir or -mirout", o));
             return TCL_ERROR;
         }
         if ((dst == &level || dst == &big ? Tcl_GetIntFromObj(interp, objv[i+1], dst)
                            : Tcl_GetBooleanFromObj(interp, objv[i+1], dst)) != TCL_OK) return TCL_ERROR;
     }
     if (level < 0 || level > 3) { Tcl_SetObjResult(interp, Tcl_NewStringObj("-O must be 0..3", -1)); return TCL_ERROR; }
-    ctx = Compile(interp, Tcl_GetString(objv[1]), level, lazy, peephole, big, &d->peepholes);
+    if (mir) {
+        /* binary MIR from -mirout (a cache): no C compiler, no peephole */
+        code = (const char *)Tcl_GetBytesFromObj(interp, objv[1], &mirLen);
+        if (!code) return TCL_ERROR;
+    } else {
+        code = Tcl_GetString(objv[1]);
+    }
+    ctx = Compile(interp, code, mirLen, mirVar && !mir ? &mirOut : NULL, level, lazy, peephole, big, &d->peepholes);
     if (!ctx) return TCL_ERROR;
+    if (mirOut && !Tcl_ObjSetVar2(interp, mirVar, NULL, mirOut, TCL_LEAVE_ERR_MSG)) {
+        Tcl_DecrRefCount(mirOut);
+        ForgetLevel(ctx); MIR_gen_finish(ctx); MIR_finish(ctx);
+        return TCL_ERROR;
+    }
     u = Tcl_Alloc(sizeof *u);
     u->ctx = ctx;
     u->refs = 1;

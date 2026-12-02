@@ -279,8 +279,11 @@ as Tcl, or it fails loudly.**
 
 - **Compile time.** The analyzer is written in Tcl. A typical module
   compiles in tens to hundreds of milliseconds, but a 164-procedure package
-  takes about 3 s, most of it in analysis. Caching compiled modules and
-  speeding up the analysis are on the roadmap.
+  takes about 3.5 s, most of it in analysis. A compile cache keeps the
+  result (analysis, C, and the compiled MIR) across runs, keyed by the
+  bytecode and checked against what the analysis saw outside the module;
+  a cached module loads about 4 times faster. Speeding up the analysis
+  itself is still open.
 - **Glue code doesn't gain.** Code that mostly calls Tcl commands (regexp,
   string map, lsort) runs at about interpreter speed, sometimes a little
   slower when it passes variables by name in a loop.

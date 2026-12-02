@@ -69,8 +69,10 @@ How to read this table:
   same C code either way. csv is slightly slower: it passes variables by
   name to `regexp`/`regsub` in its inner loop, and each call has to mirror
   the variables into a frame.
-- **Compile time is paid once per module.** It is usually well under a
-  second; `statistics` compiles 164 procedures in 3.2 s.
+- **Compile time is paid once per module**, and then once per program
+  change: it is usually well under a second; `statistics` compiles 164
+  procedures in 3.2 s, and loads them from the
+  [compile cache](writing.md#the-compile-cache) in 0.9 s on later runs.
 
 ## Making code fast
 

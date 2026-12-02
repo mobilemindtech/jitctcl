@@ -88,11 +88,25 @@ Otherwise, sets options.
 | `-onfail` | `error` | `interp`: a module that fails to compile runs interpreted, with a warning on stderr |
 | `-opt` | `-O2` | backend optimization level (`-O0` … `-O2`) |
 | `-backend` | `mir` | `mir` (libjtmir) or `jitc` (the jitc package), if available |
+| `-cache` | see below | directory of the compile cache; `""` keeps it in memory only |
+
+## jit::cache
+
+```
+jit::cache info|clear
+```
+
+`info` returns a dict `{dir DIR hits N misses N memory N}`: the cache
+directory, the modules found in the cache and compiled since the package
+was loaded, and the entries kept in memory. `clear` forgets the entries in
+memory and deletes the files. See
+[the compile cache](writing.md#the-compile-cache).
 
 ## Environment variables
 
 | variable | meaning |
 |---|---|
 | `JT_BACKEND` | `mir` or `jitc`: default backend at package load |
+| `JT_CACHE` | default compile cache directory (`""`: none on disk); the tests use none unless it is set |
 | `JITC_PATH` | where the tests and benchmarks look for the jitc package |
 | `JT_LINT` | `1`: the tests also compile the generated C with `gcc -Wall` |

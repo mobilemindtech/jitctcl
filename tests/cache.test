@@ -1,0 +1,64 @@
+# cache.test -- the compile cache: hits across processes, invalidation by
+# what command resolution saw, damaged files
+source [file join [file dirname [file normalize [info script]]] common.tcl]
+
+set ::cdir [file join [file tempdir jt_cache_test] cache]
+set ::lib [file normalize [file join $::jt_here .. lib]]
+
+# run script in a fresh tclsh with the cache in ::cdir; returns its output
+proc child {script} {
+    set f [file join [file dirname $::cdir] child.tcl]
+    set h [open $f w]
+    puts $h [list set auto_path [linsert $::auto_path 0 $::jt_jitc $::lib]]
+    puts $h {package require jitc::tcl}
+    puts $h $script
+    puts $h {puts [dict get [jit::cache info] hits]/[dict get [jit::cache info] misses]}
+    close $h
+    set ::env(JT_CACHE) $::cdir
+    try { exec [info nameofexecutable] $f 2>@1 } finally { unset ::env(JT_CACHE) }
+}
+
+set ::mod {
+    namespace eval ::cm {}
+    jit::proc ::cm::sq {x:int} int { expr {$x * $x} }
+    jit::proc ::cm::sum {n:int} int {
+        set s 0
+        for {set i 0} {$i < $n} {incr i} { incr s [sq $i] }
+        incr s [helper $n]
+        return $s
+    }
+}
+
+test cache-1.1 {second process: hit, same results} -body {
+    file delete -force $::cdir
+    set a [child "$::mod; proc ::cm::helper {n} { return 1 }; puts \[::cm::sum 100\]"]
+    set b [child "$::mod; proc ::cm::helper {n} { return 1 }; puts \[::cm::sum 100\]"]
+    list $a $b [llength [glob -directory $::cdir *.jtc]]
+} -result [list "328351\n0/1" "328351\n1/0" 1]
+
+test cache-1.2 {a dependency changed: helper is now a jit::proc of another module (miss, right result)} -body {
+    child "$::mod; namespace eval ::cm2 {}; jit::proc ::cm::helper {n:int} int { return \$n } -module other; puts \[::cm::sum 100\]"
+} -result "328450\n0/2"
+
+test cache-1.3 {a damaged file is ignored and rewritten} -body {
+    foreach f [glob -directory $::cdir *.jtc] {
+        set h [open $f wb]; puts -nonewline $h garbage; close $h
+    }
+    set a [child "$::mod; proc ::cm::helper {n} { return 1 }; puts \[::cm::sum 100\]"]
+    set b [child "$::mod; proc ::cm::helper {n} { return 1 }; puts \[::cm::sum 100\]"]
+    list $a $b
+} -result [list "328351\n0/1" "328351\n1/0"]
+
+test cache-1.4 {another body is another key} -body {
+    child "[string map {{$x * $x} {$x + $x}} $::mod]; proc ::cm::helper {n} { return 1 }; puts \[::cm::sum 100\]"
+} -result "9901\n0/1"
+
+test cache-1.5 {jit::cache clear, and -cache "" keeps nothing on disk} -body {
+    child {jit::cache clear}
+    set a [llength [glob -nocomplain -directory $::cdir *.jtc]]
+    set b [child "jit::configure -cache {}; $::mod; proc ::cm::helper {n} { return 1 }; puts \[::cm::sum 100\]"]
+    list $a $b [llength [glob -nocomplain -directory $::cdir *.jtc]]
+} -result [list 0 "328351\n0/1" 0]
+
+file delete -force [file dirname $::cdir]
+cleanupTests

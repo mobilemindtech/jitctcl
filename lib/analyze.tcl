@@ -420,6 +420,9 @@ proc ::jitc::tcl::analyze::resolve {P pc name registry argv} {
         if {[lindex $cands 0] eq [lindex $cands 1]} { set cands [lrange $cands 0 0] }
     }
     foreach c $cands {
+        # what the resolution saw, for the compile cache to check later
+        variable deps
+        dict set deps $c [::jitc::tcl::DepState $c]
         if {[dict exists $registry $c]} {
             if {[FrameRel [dict get $registry $c sig body]]} {
                 Err $P $pc "$c uses upvar into its caller's frame, and a jit::proc has no Tcl frame to give it (its variables live in C); call it from Tcl code, or pass and return values"
@@ -1370,6 +1373,7 @@ proc ::jitc::tcl::analyze::precheck {P} {
 
 # Analyse all procs of a module.  procs: fq -> P.  Returns fq -> info.
 proc ::jitc::tcl::analyze::module {procs registry} {
+    variable deps {}    ;# name -> DepState, filled by resolve
     set retTypes {}
     dict for {fq P} $procs {
         precheck $P

@@ -7,6 +7,7 @@
 #   jit::report procName
 #   jit::tcl ?varNames? script
 #   jit::configure ?-option ?value? ...?
+#   jit::cache info|clear
 #
 # See docs/design.md.
 
@@ -25,6 +26,19 @@ namespace eval ::jitc::tcl {
     if {[info exists ::env(JT_BACKEND)] && $::env(JT_BACKEND) in $backends} { dict set config -backend $::env(JT_BACKEND) }
     variable available [expr {[llength $backends] > 0}]
     variable seq 0
+    # compile cache (see CompileModule): $JT_CACHE, else the user's cache
+    # directory; "" turns it off
+    if {[info exists ::env(JT_CACHE)]} {
+        dict set config -cache $::env(JT_CACHE)
+    } elseif {[info exists ::env(XDG_CACHE_HOME)] && $::env(XDG_CACHE_HOME) ne ""} {
+        dict set config -cache [file join $::env(XDG_CACHE_HOME) jitc-tcl]
+    } elseif {![catch {file home} h]} {
+        dict set config -cache [file join $h .cache jitc-tcl]
+    } else {
+        dict set config -cache ""
+    }
+    variable memCache {}      ;# file name -> {key entry}, this interpreter
+    variable cacheStats {hits 0 misses 0}
 }
 
 foreach f {signature frontend analyze codegen} {
@@ -33,7 +47,7 @@ foreach f {signature frontend analyze codegen} {
 
 namespace eval ::jitc::tcl::la {}   ;# private arrays of local arrays (§23)
 namespace eval ::jit {
-    namespace export proc compile dump configure report tcl
+    namespace export proc compile dump configure report tcl cache
 }
 
 proc ::jit::proc {name arglist args} {
@@ -75,6 +89,22 @@ proc ::jit::configure {args} {
     foreach {k v} $args {
         if {![dict exists $config $k]} { return -code error "unknown option \"$k\": must be [join [dict keys $config] {, }]" }
         dict set config $k $v
+    }
+}
+
+# jit::cache info   -> dict {dir hits misses memory}
+# jit::cache clear  -> forget the entries in memory and delete the files
+proc ::jit::cache {what} {
+    variable ::jitc::tcl::config; variable ::jitc::tcl::memCache; variable ::jitc::tcl::cacheStats
+    set d [dict get $config -cache]
+    switch -- $what {
+        info { dict create dir $d {*}$cacheStats memory [dict size $memCache] }
+        clear {
+            set memCache {}
+            if {$d ne ""} { foreach f [glob -nocomplain -directory $d *.jtc] { file delete $f } }
+            return
+        }
+        default { return -code error "bad option \"$what\": must be info or clear" }
     }
 }
 
@@ -230,23 +260,44 @@ proc ::jitc::tcl::CompileModule {module} {
             dict set procs $fq [dict create fq $fq sig $sig bc $bc ns [dict get $R ns] module $module idx $i]
             incr i
         }
-        set infos [analyze::module $procs $registry]
-        set csrc [codegen::module $procs $infos]
+        set backend [dict get $config -backend]
+        set level [string trimleft [dict get $config -opt] -O]
+        set key [CacheKey $module $procs]
+        set entry [CacheGet $key]
+        if {$entry ne ""} {
+            set infos [dict get $entry infos]
+            set csrc [dict get $entry csrc]
+        } else {
+            set infos [analyze::module $procs $registry]
+            set csrc [codegen::module $procs $infos]
+        }
         # a unique marker keeps distinct compilations of the same module apart
         set cdef [list options [dict get $config -opt] \
-            code "/* jitc::tcl module $module #[incr seq] */\n[RuntimeText [dict get $config -backend]]\n$csrc"]
+            code "/* jitc::tcl module $module #[incr seq] */\n[RuntimeText $backend]\n$csrc"]
         # kept for inspection (jit::dump, failed compilations)
         dict set modules $module csrc $csrc
         # compile (and resolve every entry point) before replacing any command
-        if {[dict get $config -backend] eq "mir"} {
-            set level [string trimleft [dict get $config -opt] -O]
-            set h [jtmir::compile [dict get $cdef code] -O $level]
+        if {$backend eq "mir"} {
+            set h ""
+            if {$entry ne "" && [dict get $entry mir] ne ""} {
+                # binary MIR from the cache: no C compiler
+                catch {set h [jtmir::compile [dict get $entry mir] -mir 1 -O $level]}
+            }
+            if {$h eq ""} {
+                set h [jtmir::compile [dict get $cdef code] -O $level -mirout mir]
+                # a new entry, or one whose MIR did not load (rewritten)
+                set deps [expr {$entry eq "" ? $analyze::deps : [dict get $entry deps]}]
+                CachePut $key [dict create deps $deps infos $infos csrc $csrc mir $mir]
+            }
             dict for {fq P} $procs {
                 Install $fq [list jtmir::bind $fq $h JTC[dict get $P idx]]
             }
             jtmir::release $h
         } else {
             jitc::symbols $cdef
+            if {$entry eq ""} {
+                CachePut $key [dict create deps $analyze::deps infos $infos csrc $csrc mir ""]
+            }
             dict for {fq P} $procs {
                 Install $fq [list jitc::bind $fq $cdef JTC[dict get $P idx]]
             }
@@ -268,6 +319,100 @@ proc ::jitc::tcl::CompileModule {module} {
     dict set modules $module infos $infos
     dict set modules $module procs_ir $procs
     dict set modules $module cdef $cdef
+}
+
+# ---------------------------------------------------------------- compile cache
+#
+# Analysis and C generation are written in Tcl and dominate compile time
+# (with c2mir); their result depends only on:
+#   - the module's procs as Tcl compiled them (bytecode, literals, ...) and
+#     their signatures: the cache key, with the Tcl version, the backend,
+#     its options and a fingerprint of the compiler itself;
+#   - what command resolution saw outside the module (which names are
+#     jit::procs, with which signature and module, or commands): recorded
+#     by analyze::resolve as deps and checked again on a hit.
+# An entry {deps infos csrc mir} is kept in memory and, if -cache names a
+# directory, in a file named after a checksum of the key; the file holds
+# the key itself, compared in full on load.  mir is the binary MIR of the
+# module (mir backend), loaded without running the C compiler.
+
+# What resolving name c depends on
+proc ::jitc::tcl::DepState {c} {
+    variable registry
+    if {[dict exists $registry $c]} {
+        return [list jit [dict get $registry $c sig] [dict get $registry $c module]]
+    }
+    expr {[llength [info commands $c]] ? "cmd" : "none"}
+}
+
+proc ::jitc::tcl::Fingerprint {} {
+    variable fingerprint; variable dir
+    if {![info exists fingerprint]} {
+        set fingerprint {}
+        foreach f [lsort [glob -nocomplain -directory $dir *.tcl *.h *.c libjtmir*]] {
+            set h [open $f rb]; set data [read $h]; close $h
+            lappend fingerprint [file tail $f] [zlib crc32 $data]
+        }
+    }
+    return $fingerprint
+}
+
+proc ::jitc::tcl::CacheKey {module procs} {
+    variable config
+    set ps {}
+    dict for {fq P} $procs {
+        lappend ps $fq [dict get $P sig] [dict get $P bc] [dict get $P ns] [dict get $P idx]
+    }
+    list jitc::tcl-cache 1 [Fingerprint] [info patchlevel] [dict get $config -backend] \
+        [dict get $config -opt] $module $ps
+}
+proc ::jitc::tcl::CacheName {key} {
+    set k [encoding convertto utf-8 $key]
+    format %08x%08x.jtc [zlib crc32 $k] [zlib adler32 $k]
+}
+
+# The cached entry for key, if any and still valid, else ""
+proc ::jitc::tcl::CacheGet {key} {
+    variable memCache; variable config; variable cacheStats
+    set name [CacheName $key]
+    set entry ""
+    if {[dict exists $memCache $name] && [lindex [dict get $memCache $name] 0] eq $key} {
+        set entry [lindex [dict get $memCache $name] 1]
+    } elseif {[dict get $config -cache] ne ""} {
+        catch {
+            set h [open [file join [dict get $config -cache] $name] rb]
+            set data [read $h]; close $h
+            lassign [encoding convertfrom utf-8 [zlib decompress $data]] k e
+            if {$k eq $key} {
+                set entry $e
+                dict set memCache $name [list $key $entry]
+            }
+        }
+    }
+    if {$entry ne ""} {
+        dict for {c st} [dict get $entry deps] {
+            if {[DepState $c] ne $st} { set entry ""; break }
+        }
+    }
+    dict incr cacheStats [expr {$entry eq "" ? "misses" : "hits"}]
+    return $entry
+}
+
+proc ::jitc::tcl::CachePut {key entry} {
+    variable memCache; variable config
+    set name [CacheName $key]
+    dict set memCache $name [list $key $entry]
+    set d [dict get $config -cache]
+    if {$d eq ""} return
+    # written to a temporary file and renamed: readers never see half a file
+    catch {
+        file mkdir $d
+        set tmp [file join $d $name.[pid].tmp]
+        set h [open $tmp wb]
+        puts -nonewline $h [zlib compress [encoding convertto utf-8 [list $key $entry]]]
+        close $h
+        file rename -force $tmp [file join $d $name]
+    }
 }
 
 # Runtime support prepended to every module's C:

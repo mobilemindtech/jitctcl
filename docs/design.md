@@ -1361,3 +1361,58 @@ especialização por tipos e constantes) continua para o futuro.
 
 Teste: `calls.test` inline-1.1 (resultados, e o especificador de cada
 porta no C gerado, inclusive os casos recursivos).
+
+## 29. Cache de compilação
+
+A análise e a geração de C são escritas em Tcl e, com o c2mir, dominam o
+tempo de compilação. No `statistics` do tcllib (164 procs, 3,8 s): análise
+1,4 s, codegen 0,7 s, MIR 1,3 s.
+
+### O que é guardado
+
+Uma entrada `{deps infos csrc mir}`: o resultado da análise, o C gerado e,
+no backend mir, o **MIR binário** do módulo depois do peephole
+(`jtmir::compile … -mirout var`, com `MIR_write_with_func`). Num acerto, o
+módulo é carregado com `jtmir::compile bytes -mir 1` (`MIR_read_with_func`),
+sem análise, sem codegen e sem o compilador C. No backend jitc, só a
+análise e o C.
+
+### A chave
+
+- O bytecode de cada proc **como o Tcl o compilou** (instruções,
+  literais, variáveis, exceções, aux), a assinatura e o namespace. Usar o
+  bytecode, e não só o texto, cobre um comando redefinido no namespace que
+  mude o que o Tcl compila em linha.
+- A versão do Tcl, o backend, `-opt`, o nome do módulo e uma impressão
+  digital do compilador (CRC32 de cada arquivo de `lib/`, inclusive a
+  `libjtmir`, que fixa a versão do MIR).
+- O nome do arquivo é CRC32 + Adler-32 da chave; o arquivo guarda a chave
+  inteira, comparada na carga.
+
+### Dependências
+
+O resultado também depende do que a resolução de comandos viu fora do
+módulo: se um nome era `jit::proc` (com que assinatura e módulo) ou um
+comando. O `resolve` registra cada nome consultado com o seu estado
+(`DepState`), e um acerto confere todos de novo; se algum mudou, o módulo
+é recompilado e a entrada substituída. É a única consulta ao ambiente que
+a análise faz.
+
+### Disco
+
+- Diretório: `-cache` (`$JT_CACHE`, senão `$XDG_CACHE_HOME/jitc-tcl`,
+  senão `~/.cache/jitc-tcl`); vazio guarda só em memória.
+- Arquivo: a lista `{chave entrada}` em UTF-8, comprimida com zlib, escrita
+  num temporário e renomeada (leitores nunca veem meio arquivo).
+- Arquivo ilegível, chave diferente ou MIR que não carrega: recompila e
+  regrava.
+- `jit::cache info|clear`. As suítes rodam sem cache em disco, salvo com
+  `JT_CACHE`; `cache.test` testa o cache em processos separados.
+
+### Efeito
+
+`statistics`: 3,8 s → **0,9 s** com o cache (MIR 0,44 s: leitura e link;
+o resto é o carregamento do bytecode e a chave). Um módulo pequeno: 19,6
+ms → 1,8 ms na parte do MIR. A entrada do `statistics` ocupa 1,9 MB.
+
+Módulos que não compilam (recusas) não são guardados.

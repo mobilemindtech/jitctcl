@@ -8,6 +8,8 @@ set ::jt_jitc [expr {[info exists ::env(JITC_PATH)] ? $::env(JITC_PATH)
                      : [file normalize [file join $::jt_here .. .. jitc build09]]}]
 set auto_path [linsert $auto_path 0 $::jt_jitc [file join $::jt_here .. lib]]
 package require jitc::tcl
+# the tests exercise the compiler: no compile cache on disk unless asked
+if {![info exists ::env(JT_CACHE)]} { jit::configure -cache "" }
 
 # Differential testing: compile body as a jit::proc in its own module and as a
 # plain proc, run both on every case, return the list of mismatches.

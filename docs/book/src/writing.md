@@ -152,7 +152,30 @@ jit::configure -onfail interp     ;# a module that fails to compile runs interpr
 jit::configure -enable 0          ;# jit::proc defines plain procs from now on
 jit::configure -opt -O1           ;# backend optimization level
 jit::configure -backend jitc      ;# use the jitc package instead of libjtmir
+jit::configure -cache ""          ;# no compile cache on disk
 ```
 
 The environment variable `JT_BACKEND=mir|jitc` picks the backend at load
 time.
+
+## The compile cache
+
+Compiling a module the first time costs its analysis, C generation, and C
+compilation: from a few milliseconds to a few seconds for a package with
+hundreds of procedures. The result is cached, in memory and on disk, so the
+next run of the program (or a redefinition back to a version already seen)
+loads it instead. With the `mir` backend the cache holds the compiled MIR,
+so the C compiler doesn't run either. For tcllib's statistics package (164
+procedures), compiling takes 3.8 s the first time and 0.9 s from the cache.
+
+- The directory is `-cache` (default: `$JT_CACHE`, else
+  `$XDG_CACHE_HOME/jitc-tcl`, else `~/.cache/jitc-tcl`). An empty value
+  keeps the cache in memory only.
+- An entry is used only when everything that went into it is the same: the
+  procedures' bytecode and signatures, the Tcl version, the backend and its
+  options, the version of jitc-tcl itself, and what the compiler saw outside
+  the module (which names were `jit::proc`s, with which signatures, or plain
+  commands). Otherwise the module is compiled again and the entry replaced.
+- `jit::cache info` reports the directory and the hits and misses;
+  `jit::cache clear` deletes the entries. Deleting the directory is safe.
+- Only load cache files you trust: an entry contains code that will run.
