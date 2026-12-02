@@ -1871,3 +1871,22 @@ macOS arm64 (`macos-latest`) e x86_64 (`macos-15-intel`) e Windows x86_64
 - `tools/smoke.tcl`: o backend por estágios (C puro, chamada ao Tcl,
   geração preguiçosa, helper do runtime, jit::proc), cada um impresso
   antes de rodar — numa plataforma nova, o estágio onde cai.
+
+## 42. Instalação e release
+
+- `Makefile` no topo: `make` (backend), `make test`, `make install`,
+  `make uninstall`, `make dist`. O destino padrão é `jitc-tcl<versão>`
+  na primeira entrada do `auto_path` do Tcl escolhido (`TCLSH`) que fica
+  sob o `libdir` dele (`tools/pkgdir.tcl`): é um pacote binário, e o
+  `package require` acha pacotes num subdiretório de uma entrada do
+  `auto_path` (no Fedora, `/usr/lib64/tcl9.0`; num Tcl compilado da fonte,
+  `PREFIX/lib/tcl9.0`). `PKGDIR` e `DESTDIR` mudam isso.
+- O pacote instalado são os `.tcl`, `rt.h`, `rt_impl.c` (backend jitc),
+  `rt_tcl.h` (gerado para a plataforma) e a `libjtmir`; nada mais do
+  repositório é usado em tempo de execução.
+- `release.yml`: num tag `vX.Y`, o pacote é compilado com o Tcl 9.0.4 (só
+  cabeçalhos e stubs: o binário serve a qualquer Tcl 9) nas cinco
+  plataformas, passa pelo `tools/smoke.tcl`, e vira um `.tar.gz` (zip no
+  Windows) com o diretório `jitc-tcl<versão>`, pronto para ir num
+  diretório do `auto_path`. O release leva esses pacotes, o código-fonte
+  e a seção da versão do `NEWS.md`.
