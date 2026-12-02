@@ -549,8 +549,8 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
             jumpTrue - jumpFalse {
                 set target [lindex $a 0]
                 switch -- [K $top] {
-                    int    { set cond "[E $k1 $top] != 0" }
-                    double { set cond "[E $k1 $top] != 0.0" }
+                    int    { set cond [expr {$op eq "jumpFalse" ? "[E $k1 $top] == 0" : "[E $k1 $top] != 0"}]; set op jumpTrue }
+                    double { set cond [expr {$op eq "jumpFalse" ? "[E $k1 $top] == 0.0" : "[E $k1 $top] != 0.0"}]; set op jumpTrue }
                     num    { lassign [NumSlot $k1] nt ni nd; set cond "($nt ? $nd != 0.0 : $ni != 0)" }
                     obj {
                         append c [Hz $pc [list [OE $k1 $top]]]

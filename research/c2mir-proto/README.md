@@ -64,3 +64,37 @@ fica estável em 22 MB com o jitc. Precisa ser investigado (valgrind).
 - **A qualidade do código gerado** é a diferença que resta. O fork do MIR
   usado pelo jitc tem inlining adiado, e o slimcc pode gerar MIR melhor que o
   c2mir. Medir caso a caso (collatz, varredura JSON) antes de concluir.
+
+## Segunda rodada: cabeçalho mínimo, helpers pré-compilados, peephole de saltos
+
+1. **Runtime dividido** (`lib/rt.h` + `lib/rt_impl.c`) e **`lib/rt_tcl.h`**
+   gerado do `<tcl.h>` instalado por `tools/gen_rt_tcl.tcl` (34 protótipos,
+   conferidos contra o `<tcl.h>` pelo próprio gerador). No c2mir, cada
+   módulo processa só `rt_tcl.h` + `rt.h` (18 KB); os 51 helpers vêm da
+   extensão, compilados com gcc -O2.
+2. **Causa da lentidão no collatz**: o c2mir compila `if (c) goto L;` como
+   desvio invertido em torno de um salto (`b!c Lskip; jmp L; Lskip:`), e o
+   gerador do MIR mantém o salto extra. O compilador C é a causa, não o
+   gerador: o c2mir sobre o gerador do fork do jitc dá o mesmo tempo. A
+   extensão reescreve o padrão para `bc L` antes de carregar o módulo
+   (`JumpPeephole`: só desvios de inteiros, só quando os rótulos removidos
+   não têm outras referências).
+
+| | jitc 0.9 | c2mir (antes) | c2mir (agora) |
+|---|---:|---:|---:|
+| compilação de módulo, Tcl aquecido | 22,7 ms | — | **10,2 ms** |
+| compilação de módulo, primeira | 47 ms | — | 23 ms |
+| sumsq / fib / collatz / gcdsum / mandel | 68× / 61× / 64× / 24× / 89× | 63× / 50× / 49× / 27× / 109× | 68× / 65× / 64× / 25× / 114× |
+| JSON tokens / varredura | 8,6× / 43,7× | 8,5× / 30× | 9,4× / 44,0× |
+| varredura JSON ÷ validador re2c em C (mesma rodada) | 4,56× | 6,08× | 4,55× |
+| RSS em 400 recompilações | 22 MB, estável | 52→55 MB | **12 MB, estável** |
+
+As 6 suítes passam nos dois backends, com `JT_LINT=1` nas duas montagens
+(cabeçalho completo e mínimo).
+
+**Conclusão:** um backend próprio sobre o MIR oficial (MIT) empata ou supera
+o jitc em velocidade do código gerado, compila 2,2× mais rápido e usa metade
+da memória. O que falta para substituir o jitc: empacotamento (build da
+extensão e do MIR por plataforma), Tcl stubs, threads (o protótipo usa um
+`jmp_buf` global), mensagens de erro de compilação com linha e coluna, e
+`-g`.
