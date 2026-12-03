@@ -2,15 +2,15 @@
 
 All commands are in the `::jit` namespace, which exports them.
 
-## jit::proc
+## tjit::proc
 
 ```
-jit::proc name arglist ?rettype? body ?-types spec? ?-module name? ?-strict? ?-inline|-noinline?
+tjit::proc name arglist ?rettype? body ?-types spec? ?-module name? ?-strict? ?-inline|-noinline?
 ```
 
 Defines `name` as a compiled procedure. The procedure is compiled with its
 module on the first call of any procedure of the module. See
-[Writing jit::procs](writing.md).
+[Writing tjit::procs](writing.md).
 
 - `arglist`: as in `proc`, with optional `name:type` hints.
 - `rettype`: optional return type, recognized because the body never
@@ -25,31 +25,31 @@ module on the first call of any procedure of the module. See
 Types: `int`, `double`, `bool`, `char`, `string`, `bytes`, `list`, `dict`, `obj`,
 and `void` (return only).
 
-## jit::compile
+## tjit::compile
 
 ```
-jit::compile ?module ...?
+tjit::compile ?module ...?
 ```
 
 Compiles the given modules now instead of on first call, or all modules if
 no module is given. Use it to pay the compile time at startup, or to see
 compile errors early.
 
-## jit::tcl
+## tjit::tcl
 
 ```
-jit::tcl ?varNames? script
+tjit::tcl ?varNames? script
 ```
 
 Runs `script` interpreted inside a compiled procedure, with the listed
 locals (or every local named in the script) visible to it and updated
-afterwards. Outside a `jit::proc`, runs `script` in the caller's frame. See
+afterwards. Outside a `tjit::proc`, runs `script` in the caller's frame. See
 [the hatch](calls.md#the-jittcl-hatch).
 
-## jit::report
+## tjit::report
 
 ```
-jit::report procName
+tjit::report procName
 ```
 
 Compiles the procedure's module if needed and returns a dict:
@@ -60,10 +60,10 @@ Compiles the procedure's module if needed and returns a dict:
   one per call the compiled code makes, sorted by line.
 - `escapes`: the number of calls out to the Tcl interpreter (`kind tcl`).
 
-## jit::dump
+## tjit::dump
 
 ```
-jit::dump types|c|mir procName
+tjit::dump types|c|mir procName
 ```
 
 - `types`: dict `{return TYPE variables {name type ...}}` with the inferred
@@ -73,10 +73,10 @@ jit::dump types|c|mir procName
 - `mir`: the MIR code of the module, as produced by the backend's C
   compiler.
 
-## jit::configure
+## tjit::configure
 
 ```
-jit::configure ?-option ?value? ...?
+tjit::configure ?-option ?value? ...?
 ```
 
 With no arguments, returns all options. With one, returns its value.
@@ -84,17 +84,17 @@ Otherwise, sets options.
 
 | option | default | meaning |
 |---|---|---|
-| `-enable` | `1` | `0`: later `jit::proc`s are defined as plain procs |
+| `-enable` | `1` | `0`: later `tjit::proc`s are defined as plain procs |
 | `-onfail` | `error` | `interp`: a module that fails to compile runs interpreted, with a warning on stderr |
 | `-opt` | `-O2` | backend optimization level (`-O0` … `-O2`) |
 | `-backend` | `mir` | `mir` (libjtmir) or `jitc` (the jitc package), if available |
 | `-cache` | see below | directory of the compile cache; `""` keeps it in memory only |
 | `-perfmap` | `0` | `1`: write `/tmp/perf-PID.map`, so Linux `perf` names compiled code (see [Profiling](performance.md#profiling)); `mir` backend |
 
-## jit::cache
+## tjit::cache
 
 ```
-jit::cache info|clear
+tjit::cache info|clear
 ```
 
 `info` returns a dict `{dir DIR hits N misses N memory N}`: the cache
@@ -103,10 +103,10 @@ was loaded, and the entries kept in memory. `clear` forgets the entries in
 memory and deletes the files. See
 [the compile cache](writing.md#the-compile-cache).
 
-## jit::memtime
+## tjit::memtime
 
 ```
-jit::memtime script ?count?
+tjit::memtime script ?count?
 ```
 
 Like `time`: runs `script` `count` times (default 1) in the caller's frame.
@@ -120,7 +120,7 @@ It returns a dict:
 | `malloc` | change in the bytes in use by `malloc` (glibc), over the whole run; blocks over 16 KB go there directly |
 
 ```tcl
-jit::memtime {build 1000} 10
+tjit::memtime {build 1000} 10
 ;# us 1058.2 allocs 2012.6 frees 1812.1 held 47684 malloc 38416
 ```
 
@@ -128,7 +128,7 @@ jit::memtime {build 1000} 10
 in `allocs`; their strings and list storage are. The allocation keys need
 Tcl's threaded allocator (the default build on Linux and macOS); without
 it, and on Windows, only `us` is returned. `malloc` is glibc only.
-`jit::memtime` comes with the `mir` backend's library.
+`tjit::memtime` comes with the `mir` backend's library.
 
 ## Environment variables
 
@@ -138,4 +138,4 @@ it, and on Windows, only `us` is returned. `malloc` is glibc only.
 | `JT_CACHE` | default compile cache directory (`""`: none on disk); the tests use none unless it is set |
 | `JITC_PATH` | where the tests and benchmarks look for the jitc package |
 | `JT_LINT` | `1`: the tests also compile the generated C with `gcc -Wall` |
-| `JT_PERFMAP` | `1`: `jit::configure -perfmap 1` at package load |
+| `JT_PERFMAP` | `1`: `tjit::configure -perfmap 1` at package load |

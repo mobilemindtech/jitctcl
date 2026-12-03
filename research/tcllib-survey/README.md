@@ -1,6 +1,6 @@
-# Levantamento: tcllib como `jit::proc`
+# Levantamento: tcllib como `tjit::proc`
 
-Quanto do tcllib compila com o jitc::tcl, e o que bloqueia o resto.
+Quanto do tcllib compila com o tjit, e o que bloqueia o resto.
 Levantamento feito em 2026-12-01, sobre o commit `72fed9a` (fase 3 +
 fallback de opcodes), com Tcl 9.0.2.
 
@@ -11,7 +11,7 @@ fallback de opcodes), com Tcl 9.0.2.
     tclsh9.0 groups.tcl out/*.txt         # recusas por causa raiz
 
 Para cada proc que o pacote define, o script cria uma cópia **sem tipos**
-como `jit::proc`. A cópia fica no mesmo namespace (a resolução de comandos
+como `tjit::proc`. A cópia fica no mesmo namespace (a resolução de comandos
 não muda) e num módulo próprio. Depois o script compila e registra o
 resultado. Cada pacote roda num processo separado.
 
@@ -101,13 +101,13 @@ levantamento), `join`, `split`, `lsort`, `::tcl::namespace::*`,
 2. **Variáveis que vivem no Tcl** (44,3%, e é o que bloqueia todo o
    código quente). `variable`, `global`, `upvar #0` e arrays acessados
    pela API (`Tcl_ObjGetVar2`/`Tcl_ObjSetVar2`), por nome resolvido uma
-   vez. O `upvar` relativo também funciona quando o `jit::proc` é chamado
+   vez. O `upvar` relativo também funciona quando o `tjit::proc` é chamado
    do Tcl, porque o quadro corrente é o de quem chamou. Chamado direto de
-   outro `jit::proc`, não funciona, já que quem chama não tem quadro. Esse
+   outro `tjit::proc`, não funciona, já que quem chama não tem quadro. Esse
    caso precisa virar erro de compilação ou forçar a chamada pelo Tcl.
 3. **Números dinâmicos** (22,9%). Um tipo `num` (int ou double decidido
    em tempo de execução, com as regras do Tcl). Resolve também a
-   consequência descrita em design.md §16: trocar um `jit::proc` por
+   consequência descrita em design.md §16: trocar um `tjit::proc` por
    `proc` deixa de quebrar quem usa o resultado como número. Os
    operadores só de inteiros (`& | ^ << >> % ~`) podem converter direto
    com `Tcl_GetWideIntFromObj`, sem ambiguidade.
@@ -199,7 +199,7 @@ que devolve números e strings sem tipo declarado (115), `info level` (50),
 `rand()` (46), `subst` (35), `{*}` (25), `switch` com escapes (21),
 `namespace which` (17), `return -level 2` (16).
 
-## Re-levantamento após jit::tcl, arrays locais, uplevel, variable $nome
+## Re-levantamento após tjit::tcl, arrays locais, uplevel, variable $nome
 
 | | antes | depois |
 |---|---:|---:|
@@ -237,7 +237,7 @@ Evolução desde o primeiro levantamento (mesmos 3611 procs):
 | números dinâmicos | 2017 (55,9%) |
 | locais não definidas, variáveis por nome | 2370 (65,6%) |
 | índices de strings, `catch`/`try` | 2575 (71,3%) |
-| `jit::tcl`, arrays locais, `uplevel` | 2827 (78,3%) |
+| `tjit::tcl`, arrays locais, `uplevel` | 2827 (78,3%) |
 | `eval`/`subst`, `info level`, `rand()`, retornos mistos | 3314 (91,8%) |
 | nomes calculados, `expr $e`, `{*}`, `lmap`, opcode `regexp` | **3467 (96,0%)** |
 

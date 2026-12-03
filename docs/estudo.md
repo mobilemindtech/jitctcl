@@ -1,6 +1,6 @@
 # Estudo: JIT para Tcl (2026-12-01)
 
-Resumo do estudo que motivou o jitc-tcl.
+Resumo do estudo que motivou o tjit.
 
 ## Projetos existentes analisados
 

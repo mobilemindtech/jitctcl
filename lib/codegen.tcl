@@ -1,7 +1,7 @@
 # codegen.tcl -- C generation for a module (phases 1-2)
 #
-# Each jit::proc gets two entry points:
-#   static int JT<i>(Tcl_Interp*, RT *rv, PT p0, ...)   typed, used by other jit::procs
+# Each tjit::proc gets two entry points:
+#   static int JT<i>(Tcl_Interp*, RT *rv, PT p0, ...)   typed, used by other tjit::procs
 #   int JTC<i>(void*, Tcl_Interp*, int, Tcl_Obj *const[]) Tcl_ObjCmdProc, bound with jitc::bind
 #
 # Value representation in C:
@@ -26,7 +26,7 @@
 # after every operation that may change an object's internal representation
 # (list operations, numeric/boolean conversion, calls).
 
-namespace eval ::jitc::tcl::codegen {
+namespace eval ::tjit::codegen {
     variable inlineMode {}   ;# proc index -> always|hint|never|auto (InlineModes)
     variable float1C {sqrt sqrt exp exp log log log10 log10 sin sin cos cos tan tan
         asin asin acos acos atan atan sinh sinh cosh cosh tanh tanh floor floor ceil ceil}
@@ -37,11 +37,11 @@ namespace eval ::jitc::tcl::codegen {
     variable ulits {}     ;# constant unicode arrays: text -> index
 }
 
-namespace eval ::jitc::tcl::codegen {
-    namespace import ::jitc::tcl::analyze::K ::jitc::tcl::analyze::A ::jitc::tcl::analyze::HasA
+namespace eval ::tjit::codegen {
+    namespace import ::tjit::analyze::K ::tjit::analyze::A ::tjit::analyze::HasA
 }
 
-proc ::jitc::tcl::codegen::ctype {t} {
+proc ::tjit::codegen::ctype {t} {
     switch -- $t {
         int - bool - char { return Tcl_WideInt }
         tag { return int }
@@ -50,9 +50,9 @@ proc ::jitc::tcl::codegen::ctype {t} {
     }
     error "no C type for $t"
 }
-proc ::jitc::tcl::codegen::vk {t} { ::jitc::tcl::analyze::vtype $t }
+proc ::tjit::codegen::vk {t} { ::tjit::analyze::vtype $t }
 
-proc ::jitc::tcl::codegen::clit {t v} {
+proc ::tjit::codegen::clit {t v} {
     if {$t eq "int"} {
         set v [expr {$v + 0}]
         if {$v == -9223372036854775808} { return JT_WMIN }
@@ -69,10 +69,10 @@ proc ::jitc::tcl::codegen::clit {t v} {
 # C string literal for arbitrary text (UTF-8, octal escapes)
 # the bytes of a string as Tcl holds it: UTF-8, with U+0000 as C0 80 (a NUL
 # byte inside a Tcl string corrupts it)
-proc ::jitc::tcl::codegen::TclUtf {s} {
+proc ::tjit::codegen::TclUtf {s} {
     string map [list \x00 \xC0\x80] [encoding convertto utf-8 $s]
 }
-proc ::jitc::tcl::codegen::cstr {s} {
+proc ::tjit::codegen::cstr {s} {
     set b [TclUtf $s]
     set r "\""
     foreach ch [split $b ""] {
@@ -82,20 +82,20 @@ proc ::jitc::tcl::codegen::cstr {s} {
     return "$r\""
 }
 
-proc ::jitc::tcl::codegen::lit {text} {
+proc ::tjit::codegen::lit {text} {
     variable lits
     if {![dict exists $lits $text]} { dict set lits $text [dict size $lits] }
     return "jt_lit\[[dict get $lits $text]\]"
 }
 
 # static Tcl_UniChar array for a constant string: {name length}
-proc ::jitc::tcl::codegen::ulit {text} {
+proc ::tjit::codegen::ulit {text} {
     variable ulits
     if {![dict exists $ulits $text]} { dict set ulits $text [dict size $ulits] }
     list "jt_u[dict get $ulits $text]" [string length $text]
 }
 
-proc ::jitc::tcl::codegen::coerce {e from to} {
+proc ::tjit::codegen::coerce {e from to} {
     if {$from eq $to} { return $e }
     switch -- $from/$to {
         int/double    { return "((double)($e))" }
@@ -106,7 +106,7 @@ proc ::jitc::tcl::codegen::coerce {e from to} {
 }
 
 # ---------------------------------------------------------------- slots
-proc ::jitc::tcl::codegen::slot {d t} {
+proc ::tjit::codegen::slot {d t} {
     variable used
     set suffix [dict get {int i double d char c obj o} $t]
     set n "s$d$suffix"
@@ -118,7 +118,7 @@ proc ::jitc::tcl::codegen::slot {d t} {
 # Within a command of the body (curCmd), an error exit is the command's own
 # label, <exit>_k<cmd>, which logs the command and its line in errorInfo as
 # Tcl's bytecode does (§39) and goes on to the exit.
-proc ::jitc::tcl::codegen::label {name} {
+proc ::tjit::codegen::label {name} {
     variable labels; variable curCatch; variable curCmd; variable errk
     if {$name in {E_out E_ovf E_div0 E_dom E_nshift E_zpow}} {
         if {[info exists curCatch] && $curCatch ne ""} { set name ${name}_c$curCatch }
@@ -133,15 +133,15 @@ proc ::jitc::tcl::codegen::label {name} {
     return $name
 }
 
-proc ::jitc::tcl::codegen::borrowed {v} {
+proc ::tjit::codegen::borrowed {v} {
     expr {[K $v] eq "obj" && ([HasA $v src] || [HasA $v text])}
 }
-proc ::jitc::tcl::codegen::owned {v} {
+proc ::tjit::codegen::owned {v} {
     expr {[K $v] eq "obj" && ![HasA $v src] && ![HasA $v text]}
 }
 
 # C expression of the value at stack depth k
-proc ::jitc::tcl::codegen::E {k v} {
+proc ::tjit::codegen::E {k v} {
     switch -- [K $v] {
         int - double - char { return [slot $k [K $v]] }
         obj {
@@ -154,7 +154,7 @@ proc ::jitc::tcl::codegen::E {k v} {
 }
 
 # "v<i>_ok = 1;" after assigning a numeric local that may be unset
-proc ::jitc::tcl::codegen::SetOk {v} {
+proc ::tjit::codegen::SetOk {v} {
     variable nullable
     if {[info exists nullable] && [dict exists $nullable $v]} { return " v${v}_ok = 1;" }
     return ""
@@ -162,14 +162,14 @@ proc ::jitc::tcl::codegen::SetOk {v} {
 
 # ---- dynamic numbers: a num is {tag int double}; at stack depth k they are
 # s<k>t, s<k>i, s<k>d (the int and double slots of that depth)
-proc ::jitc::tcl::codegen::NumSlot {k} {
+proc ::tjit::codegen::NumSlot {k} {
     variable used
     dict set used s${k}t tag
     list s${k}t [slot $k int] [slot $k double]
 }
 # {pre t i d}: a numeric view of any value; strings are converted with
 # Tcl's operand rules (side "left "/"right "/"", op as in expr)
-proc ::jitc::tcl::codegen::NumOf {k v side op} {
+proc ::tjit::codegen::NumOf {k v side op} {
     switch -- [K $v] {
         int    { return [list "" 0 [E $k $v] 0.0] }
         double { return [list "" 1 0 [E $k $v]] }
@@ -183,7 +183,7 @@ proc ::jitc::tcl::codegen::NumOf {k v side op} {
     error "codegen: no number for kind [K $v]"
 }
 # {pre expr}: an integer operand of an integer-only operator
-proc ::jitc::tcl::codegen::IntOf {k v side op} {
+proc ::tjit::codegen::IntOf {k v side op} {
     switch -- [K $v] {
         int { return [list "" [E $k $v]] }
         num {
@@ -197,14 +197,14 @@ proc ::jitc::tcl::codegen::IntOf {k v side op} {
     }
     error "codegen: no integer for kind [K $v]"
 }
-proc ::jitc::tcl::codegen::AsDouble {t i d} {
+proc ::tjit::codegen::AsDouble {t i d} {
     if {$t eq "0"} { return "((double)($i))" }
     if {$t eq "1"} { return $d }
     return "($t ? $d : (double)($i))"
 }
 
 # Tcl_Obj* view of a value: {pre expr post}
-proc ::jitc::tcl::codegen::Obj {k v} {
+proc ::tjit::codegen::Obj {k v} {
     switch -- [K $v] {
         obj { return [list "" [E $k $v] ""] }
         char {
@@ -230,7 +230,7 @@ proc ::jitc::tcl::codegen::Obj {k v} {
 # bytesOk: the caller also takes the byte view of a bytes variable (5th
 # element 1: u is unsigned char *); otherwise such a variable is read as
 # Unicode, which changes its representation: its byte view is refreshed
-proc ::jitc::tcl::codegen::Uni {k v {bytesOk 0}} {
+proc ::tjit::codegen::Uni {k v {bytesOk 0}} {
     variable ucache; variable bytesv
     if {[K $v] eq "obj" && [HasA $v src] && [dict exists $bytesv [A $v src]]} {
         set s [A $v src]
@@ -257,7 +257,7 @@ proc ::jitc::tcl::codegen::Uni {k v {bytesOk 0}} {
 }
 
 # drop the owned values among stack positions (dict k -> value)
-proc ::jitc::tcl::codegen::Drops {pairs} {
+proc ::tjit::codegen::Drops {pairs} {
     set c ""
     foreach {k v} $pairs {
         if {[owned $v]} { append c " JT_DROP([slot $k obj]);" }
@@ -267,7 +267,7 @@ proc ::jitc::tcl::codegen::Drops {pairs} {
 }
 
 # the last n entries of stack as a k v ... list
-proc ::jitc::tcl::codegen::Top {stack n} {
+proc ::tjit::codegen::Top {stack n} {
     set r {}
     set base [expr {[llength $stack] - $n}]
     for {set k $base} {$k < [llength $stack]} {incr k} { lappend r $k [lindex $stack $k] }
@@ -275,7 +275,7 @@ proc ::jitc::tcl::codegen::Top {stack n} {
 }
 
 # code materializing borrowed values where the next state wants them owned
-proc ::jitc::tcl::codegen::Materialize {from to} {
+proc ::tjit::codegen::Materialize {from to} {
     set c ""
     set n [expr {min([llength $from], [llength $to])}]
     for {set k 0} {$k < $n} {incr k} {
@@ -297,13 +297,13 @@ proc ::jitc::tcl::codegen::Materialize {from to} {
     return $c
 }
 
-proc ::jitc::tcl::codegen::Edge {out target} {
+proc ::tjit::codegen::Edge {out target} {
     variable states
     Materialize $out [lindex [dict get $states $target] 0]
 }
 
 # jump to target with edge fix-ups
-proc ::jitc::tcl::codegen::Goto {out target} {
+proc ::tjit::codegen::Goto {out target} {
     set e [Edge $out $target]
     if {$e eq ""} { return "goto L$target;" }
     return "{\n$e  goto L$target; }"
@@ -316,7 +316,7 @@ proc ::jitc::tcl::codegen::Goto {out target} {
 # one of the operands are refreshed (a pointer comparison at run time).
 # Hz captures the operand pointers before the operation (owned operands may
 # be dropped by it); RefreshFor emits the comparisons afterwards.
-proc ::jitc::tcl::codegen::Hz {pc exprs} {
+proc ::tjit::codegen::Hz {pc exprs} {
     variable ucache; variable hz
     set hz {}
     if {![dict size $ucache]} { return "" }
@@ -334,7 +334,7 @@ proc ::jitc::tcl::codegen::Hz {pc exprs} {
     }
     return $c
 }
-proc ::jitc::tcl::codegen::RefreshFor {} {
+proc ::tjit::codegen::RefreshFor {} {
     variable ucache; variable hz
     set c ""
     set ptrs {}
@@ -358,7 +358,7 @@ proc ::jitc::tcl::codegen::RefreshFor {} {
 # refreshed when next used (JT_UFRESH), not here -- Tcl_GetUnicodeFromObj
 # costs about a microsecond even when the representation is there, and a
 # byte array (binary scan $data) would be converted back to Unicode.
-proc ::jitc::tcl::codegen::RefreshAll {} {
+proc ::tjit::codegen::RefreshAll {} {
     variable ucache; variable hz
     set hz {}
     set c ""
@@ -366,11 +366,11 @@ proc ::jitc::tcl::codegen::RefreshAll {} {
     return $c
 }
 # operand pointer expression of a stack value ("" if it is not an object)
-proc ::jitc::tcl::codegen::OE {k v} {
+proc ::tjit::codegen::OE {k v} {
     if {[K $v] eq "obj"} { return [E $k $v] }
     return ""
 }
-proc ::jitc::tcl::codegen::RefreshVar {v} {
+proc ::tjit::codegen::RefreshVar {v} {
     variable ucache
     if {[dict exists $ucache $v]} { return "  v${v}d = 1;\n" }
     return ""
@@ -380,30 +380,30 @@ proc ::jitc::tcl::codegen::RefreshVar {v} {
 # C expression of an index operand for a sequence of n elements.  Dynamic
 # ones (strings that are not constant indexes, nums) evaluate to JT_WMIN
 # after an error: see IndexCheck.
-proc ::jitc::tcl::codegen::Index {k v n} {
+proc ::tjit::codegen::Index {k v n} {
     if {[K $v] eq "int" && ![HasA $v text]} { return [E $k $v] }
     if {[K $v] eq "num"} {
         lassign [NumSlot $k] nt ni nd
         return "($nt ? jt_index_d(interp, $nd, $n) : $ni)"
     }
-    set spec [expr {[HasA $v text] ? [::jitc::tcl::analyze::parseIndex [A $v text]] : ""}]
+    set spec [expr {[HasA $v text] ? [::tjit::analyze::parseIndex [A $v text]] : ""}]
     if {$spec eq ""} { return "jt_index(interp, [E $k $v], $n)" }
     lassign $spec kind x
     if {$kind eq "abs"} { return "((Tcl_WideInt)$x)" }
     return "((Tcl_WideInt)($n) - 1 + ($x))"
 }
 # "if (var == JT_WMIN) ..." when the index expression can fail
-proc ::jitc::tcl::codegen::IndexCheck {expr var post} {
+proc ::tjit::codegen::IndexCheck {expr var post} {
     if {[string match *jt_index* $expr]} { return " if ($var == JT_WMIN) {$post goto [label E_out]; }" }
     return ""
 }
-proc ::jitc::tcl::codegen::IndexSpec {spec n} {
-    lassign [::jitc::tcl::analyze::parseIndex $spec] kind x
+proc ::tjit::codegen::IndexSpec {spec n} {
+    lassign [::tjit::analyze::parseIndex $spec] kind x
     if {$kind eq "abs"} { return "((Tcl_WideInt)$x)" }
     return "((Tcl_WideInt)($n) - 1 + ($x))"
 }
 
-proc ::jitc::tcl::codegen::typedParams {P ret} {
+proc ::tjit::codegen::typedParams {P ret} {
     set ps [list "Tcl_Interp *interp"]
     if {$ret ne "void"} { lappend ps "[ctype [vk $ret]] *rv" }
     set k 0
@@ -412,7 +412,7 @@ proc ::jitc::tcl::codegen::typedParams {P ret} {
     }
     return $ps
 }
-proc ::jitc::tcl::codegen::typedProto {i P ret} {
+proc ::tjit::codegen::typedProto {i P ret} {
     variable inlineMode
     set spec [dict get {
         always "static inline __attribute__((always_inline)) int"
@@ -429,7 +429,7 @@ proc ::jitc::tcl::codegen::typedProto {i P ret} {
 #           inline, since always_inline would expand without end
 #   never   -noinline: other procs call it through a volatile pointer
 #   auto    MIR decides (the default)
-proc ::jitc::tcl::codegen::InlineModes {procs infos} {
+proc ::tjit::codegen::InlineModes {procs infos} {
     set edges {}
     dict for {fq P} $procs {
         set out {}
@@ -459,7 +459,7 @@ proc ::jitc::tcl::codegen::InlineModes {procs infos} {
 }
 
 # ---------------------------------------------------------------- one proc
-proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
+proc ::tjit::codegen::proc1 {i P info infos procs} {
     variable used {}; variable labels {}; variable ucache; variable states; variable hz {}
     variable curCatch ""
     variable curPc ""
@@ -526,15 +526,15 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         set keep [expr {$n - [Pops $op $a $stack $fe $stepOf $pc $calls]}]
         if {$op ne "invokeStk" && [dict exists $calls $pc] && [lindex [dict get $calls $pc] 0] eq "builtin"} { set op fallback }
         if {[lindex [dict getdef $calls $pc {}] 0] eq "lsetvar"} { set op lsetvar }
-        set lv [::jitc::tcl::analyze::LinkVarOf $op $a]
+        set lv [::tjit::analyze::LinkVarOf $op $a]
         if {$op in {variable upvar nsupvar} || ($lv ne "" && [dict get $localT $lv] in {link larray})
-                || [::jitc::tcl::analyze::IsStkAccess $op]} {
+                || [::tjit::analyze::IsStkAccess $op]} {
             set linkOp $op; set op linked
         }
         append body [Materialize [lrange $stack 0 $keep-1] [lrange $out 0 $keep-1]]
 
         set fall 1          ;# instruction falls through to the next one
-        set curCatch [::jitc::tcl::analyze::CatchAt $bc $pc]
+        set curCatch [::tjit::analyze::CatchAt $bc $pc]
         set curPc $pc
         # the innermost command around pc
         set curCmd ""; set bl inf; set ci 0
@@ -562,7 +562,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
             }
             lmap_collect {
                 set f [lindex [lsearch -exact -index 0 -all $stack fe] end-1]
-                set nl [llength [dict get $fe [::jitc::tcl::analyze::A [lindex $stack $f] spc] lists]]
+                set nl [llength [dict get $fe [::tjit::analyze::A [lindex $stack $f] spc] lists]]
                 set ai [expr {$f - $nl - 1}]
                 set acc [lindex $stack $ai]
                 set s0 [slot $ai obj]
@@ -588,7 +588,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                     set argv [lrange $argv 1 end]
                     set cw [lindex $stack $xm+2]
                     append c [Escape {tail ""} $xm [list [expr {$xm + 2}] $cw] $argv [dict get $P ns] {} {} $P]
-                    append c [Done $xm [::jitc::tcl::analyze::V obj] $rk]
+                    append c [Done $xm [::tjit::analyze::V obj] $rk]
                     set fall 0
                 } else {
                 append c [Escape $res $xm [list [expr {$xm + 1}] $cw] $argv [dict get $P ns] {} \
@@ -603,7 +603,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
             }
             push {
                 set l [lindex $lits_ [lindex $a 0]]
-                set cv [::jitc::tcl::analyze::classify $l]
+                set cv [::tjit::analyze::classify $l]
                 if {[K $cv] in {int double}} {
                     append c "  [slot $n [K $cv]] = [clit [K $cv] $l];\n"
                     if {[K $cv] eq "int"} { set lastConst [list $n [expr {$l + 0}]] }
@@ -614,7 +614,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 set t [dict get $localT $v]
                 if {[dict exists $checks $pc]} {
                     set isset [expr {$t eq "obj" ? "v$v" : "v${v}_ok"}]
-                    append c "  if (!$isset) { jt_err_novar(interp, [cstr [::jitc::tcl::analyze::VarName $P $v]], 0); goto [label E_out]; }\n"
+                    append c "  if (!$isset) { jt_err_novar(interp, [cstr [::tjit::analyze::VarName $P $v]], 0); goto [label E_out]; }\n"
                 }
                 if {$t eq "num"} {
                     lassign [NumSlot $n] nt ni nd
@@ -654,7 +654,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
             unsetScalar {
                 set v [lindex $a 1]
                 set t [dict get $localT $v]
-                set name [cstr [::jitc::tcl::analyze::VarName $P $v]]
+                set name [cstr [::tjit::analyze::VarName $P $v]]
                 set isset [expr {$t eq "obj" ? "v$v" : "v${v}_ok"}]
                 if {[dict exists $iters $v]} {
                     # end of a dict for: the search is let go with the dict
@@ -965,7 +965,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                 set fall 0
             }
             returnImm {
-              if {[::jitc::tcl::analyze::NormReturn {*}$a] eq {0 1}} {
+              if {[::tjit::analyze::NormReturn {*}$a] eq {0 1}} {
                 # return value (-code ok -level 1): inside a catch it is caught
                 # as code 2 (try re-raises it with returnStk); else it returns
                 if {$curCatch ne ""} {
@@ -976,7 +976,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
                     append c [Done $k2 $sec $rk]
                 }
                 set fall 0
-              } elseif {[::jitc::tcl::analyze::NormReturn {*}$a] ni {{1 1} {1 0}}} {
+              } elseif {[::tjit::analyze::NormReturn {*}$a] ni {{1 1} {1 0}}} {
                 # return -code C -level L (§35): Tcl's return options; the
                 # caller gets the code (level 1) or TCL_RETURN
                 lassign [Obj $k2 $sec] pre mo post
@@ -1183,7 +1183,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
             }
             listIndex - listIndexImm {
                 if {$op eq "listIndex" && [K $top] eq "obj"
-                        && !([HasA $top text] && [::jitc::tcl::analyze::parseIndex [A $top text]] ne "")} {
+                        && !([HasA $top text] && [::tjit::analyze::parseIndex [A $top text]] ne "")} {
                     # the index is an index list in Tcl: jt_lindex
                     append c [Hz $pc [list [OE $k2 $sec] [OE $k1 $top]]]
                     lassign [Obj $k2 $sec] pre o post
@@ -1480,7 +1480,7 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
         }
     }
     foreach v $larrays {
-        append cc "  v$v = jt_larray_new([cstr [::jitc::tcl::analyze::VarName $P $v]]); Tcl_IncrRefCount(v$v);\n"
+        append cc "  v$v = jt_larray_new([cstr [::tjit::analyze::VarName $P $v]]); Tcl_IncrRefCount(v$v);\n"
     }
     variable lastDefer $tailDefer
     if {$tailSelf} {
@@ -1570,9 +1570,9 @@ proc ::jitc::tcl::codegen::proc1 {i P info infos procs} {
 }
 
 # number of stack values consumed by an instruction (for materialization)
-proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
-    if {[dict exists $::jitc::tcl::analyze::access $op] && $op ni {loadScalar storeScalar incrScalarImm incrScalar appendScalar lappendScalar lappendList}} {
-        return [lindex [::jitc::tcl::analyze::AccessShape $op] 0]
+proc ::tjit::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
+    if {[dict exists $::tjit::analyze::access $op] && $op ni {loadScalar storeScalar incrScalarImm incrScalar appendScalar lappendScalar lappendList}} {
+        return [lindex [::tjit::analyze::AccessShape $op] 0]
     }
     if {$op ne "invokeStk" && [dict exists $calls $pc] && [lindex [dict get $calls $pc] 0] eq "builtin"} {
         return [lindex [dict get $calls $pc] 3]
@@ -1621,7 +1621,7 @@ proc ::jitc::tcl::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
 # frame reset (every local unset, as in a new call), and a jump back to
 # the parameter copies (T_top).  Owned argument values are kept in _tco<k>
 # (released at the next jump and at exit).
-proc ::jitc::tcl::codegen::TailSelf {TP pre post cargs rk argv} {
+proc ::tjit::codegen::TailSelf {TP pre post cargs rk argv} {
     variable tailObj
     set cargs [lrange $cargs [expr {$rk eq "void" ? 1 : 2}] end]
     set c "  \{ $pre"
@@ -1645,7 +1645,7 @@ proc ::jitc::tcl::codegen::TailSelf {TP pre post cargs rk argv} {
 
 # info of a procedure that may end with a tailcall other than of itself
 # (JT_TAILPEND)
-proc ::jitc::tcl::codegen::HasTail {info idx procs} {
+proc ::tjit::codegen::HasTail {info idx procs} {
     foreach c [dict values [dict get $info calls]] {
         if {[lindex $c 0] ne "tail"} continue
         if {[lindex $c 1] eq "call" && [dict get $procs [lindex $c 2] idx] == $idx} continue
@@ -1657,14 +1657,14 @@ proc ::jitc::tcl::codegen::HasTail {info idx procs} {
 # a code other than ok in rcv, out of any catch: what the procedure
 # returns, as Tcl's procedure epilogue (TCL_RETURN: one level less; break
 # and continue: an error)
-proc ::jitc::tcl::codegen::AbnOut {rcv} {
+proc ::tjit::codegen::AbnOut {rcv} {
     variable curRk
     set ok [expr {$curRk eq "obj" ? "*rv = Tcl_GetObjResult(interp); Tcl_IncrRefCount(*rv); " : ""}]
     label Q_ok; label X_out
     return "if ($rcv != TCL_ERROR) \{ _jtx = jt_callcode(interp, $rcv); if (_jtx == TCL_OK) \{ ${ok}goto Q_ok; \} if (_jtx != TCL_ERROR) goto X_out; \} goto [label E_out];"
 }
 
-proc ::jitc::tcl::codegen::Done {k v rk} {
+proc ::tjit::codegen::Done {k v rk} {
     if {$rk eq "void"} {
         label Q_ok
         return "  [string trim [Drops [list $k $v]]] goto Q_ok;\n"
@@ -1702,7 +1702,7 @@ proc ::jitc::tcl::codegen::Done {k v rk} {
     }
 }
 
-proc ::jitc::tcl::codegen::JumpTable {pc k v mapping out} {
+proc ::tjit::codegen::JumpTable {pc k v mapping out} {
     set c ""
     set cases {}
     switch -- [K $v] {
@@ -1724,7 +1724,7 @@ proc ::jitc::tcl::codegen::JumpTable {pc k v mapping out} {
             }
         }
         default {
-            lassign [::jitc::tcl::codegen::Obj $k $v] pre o post
+            lassign [::tjit::codegen::Obj $k $v] pre o post
             append c "  { int _j = -1; ${pre}"
             set j 0; set gotos ""
             foreach {key off} $mapping {
@@ -1740,7 +1740,7 @@ proc ::jitc::tcl::codegen::JumpTable {pc k v mapping out} {
 }
 
 # eq/ne/lt/... and streq/strneq/strcmp on strings and chars
-proc ::jitc::tcl::codegen::StrCompare {op ka a kb b} {
+proc ::tjit::codegen::StrCompare {op ka a kb b} {
     set cmp [dict getdef {lt < gt > le <= ge >= eq == neq != streq == strneq !=} $op ""]
     set dst [slot $ka int]
     set drops [Drops [list $ka $a $kb $b]]
@@ -1766,7 +1766,7 @@ proc ::jitc::tcl::codegen::StrCompare {op ka a kb b} {
 }
 
 # C expression for a char-like value (char, or constant of <= 1 character), else ""
-proc ::jitc::tcl::codegen::CharLike {k v} {
+proc ::tjit::codegen::CharLike {k v} {
     if {[K $v] eq "char"} { return [E $k $v] }
     if {[HasA $v text] && [string length [A $v text]] <= 1} {
         set t [A $v text]
@@ -1776,7 +1776,7 @@ proc ::jitc::tcl::codegen::CharLike {k v} {
 }
 
 # k > 0 and a power of two -> log2(k), else -1
-proc ::jitc::tcl::codegen::Log2 {k} {
+proc ::tjit::codegen::Log2 {k} {
     if {$k eq "" || $k <= 0 || ($k & ($k - 1)) != 0} { return -1 }
     set n 0; while {$k > 1} { set k [expr {$k >> 1}]; incr n }
     return $n
@@ -1784,9 +1784,9 @@ proc ::jitc::tcl::codegen::Log2 {k} {
 
 # Arithmetic with a dynamic operand (num, or a string used as a number).
 # rk: the result kind the analysis gave (int, double or num)
-proc ::jitc::tcl::codegen::NumBinary {pc op ka a kb b rk} {
-    variable ::jitc::tcl::analyze::intOnly
-    set opn [::jitc::tcl::analyze::OpName $op]
+proc ::tjit::codegen::NumBinary {pc op ka a kb b rk} {
+    variable ::tjit::analyze::intOnly
+    set opn [::tjit::analyze::OpName $op]
     set c [Hz $pc [list [OE $ka $a] [OE $kb $b]]]
     set drops [Drops [list $ka $a $kb $b]]
     if {$op in $intOnly} {
@@ -1814,12 +1814,12 @@ proc ::jitc::tcl::codegen::NumBinary {pc op ka a kb b rk} {
     return $c
 }
 # C expression for a comparison result from a -1/0/1/2 (unordered) code
-proc ::jitc::tcl::codegen::CmpResult {op c} {
+proc ::tjit::codegen::CmpResult {op c} {
     set cmp [dict get {lt < gt > le <= ge >= eq == neq !=} $op]
     return "($c == 2 ? [expr {$op eq "neq" ? 1 : 0}] : ($c $cmp 0))"
 }
 # A comparison Tcl decides at run time: numeric when both are numbers
-proc ::jitc::tcl::codegen::DynCompare {pc op ka a kb b} {
+proc ::tjit::codegen::DynCompare {pc op ka a kb b} {
     set c [Hz $pc [list [OE $ka $a] [OE $kb $b]]]
     set drops [Drops [list $ka $a $kb $b]]
     set sa [expr {[K $a] in {obj char}}]; set sb [expr {[K $b] in {obj char}}]
@@ -1861,11 +1861,11 @@ proc ::jitc::tcl::codegen::DynCompare {pc op ka a kb b} {
 # (whatever their type: every use of such a variable is an
 # operand that converts it to an integer).  Returns a dict whose keys are the pcs to compute with
 # wraparound.
-proc ::jitc::tcl::codegen::ModEdge {e edge} {
+proc ::tjit::codegen::ModEdge {e edge} {
     upvar 1 edges edges
     if {[lindex $e 0] eq "n"} { dict lappend edges [lindex $e 1] $edge }
 }
-proc ::jitc::tcl::codegen::Modular {bc states outs targets localT calls mirrors} {
+proc ::tjit::codegen::Modular {bc states outs targets localT calls mirrors} {
     set lits [dict get $bc lits]
     set INF 65
     set pass {add sub mult bitor bitxor bitand}
@@ -1877,7 +1877,7 @@ proc ::jitc::tcl::codegen::Modular {bc states outs targets localT calls mirrors}
         foreach m [dict values $mirrors] { foreach v [dict getdef $m locals {}] { dict unset vok $v } }
         foreach {pc op a} [dict get $bc ins] {
             if {$op in {loadScalar storeScalar}} continue
-            set lv [::jitc::tcl::analyze::LinkVarOf $op $a]
+            set lv [::tjit::analyze::LinkVarOf $op $a]
             if {$lv ne ""} { dict unset vok $lv }
         }
     }
@@ -1981,7 +1981,7 @@ proc ::jitc::tcl::codegen::Modular {bc states outs targets localT calls mirrors}
 }
 
 # bconst: value of b when it is an int literal pushed just before, else ""
-proc ::jitc::tcl::codegen::Binary {op a ta b tb d {bconst ""}} {
+proc ::tjit::codegen::Binary {op a ta b tb d {bconst ""}} {
     variable curWrap
     set rint [expr {$ta eq "int" && $tb eq "int"}]
     if {$rint && $curWrap} {
@@ -2038,7 +2038,7 @@ proc ::jitc::tcl::codegen::Binary {op a ta b tb d {bconst ""}} {
     error "codegen: unhandled binary op $op ($ta, $tb)"
 }
 
-proc ::jitc::tcl::codegen::Mathfunc {fn argv base} {
+proc ::tjit::codegen::Mathfunc {fn argv base} {
     variable float1C; variable float2C
     lassign [lindex $argv 0] kx vx
     set tx [K $vx]
@@ -2104,7 +2104,7 @@ proc ::jitc::tcl::codegen::Mathfunc {fn argv base} {
 }
 
 # math functions with dynamic arguments (num, or strings: Tcl's messages)
-proc ::jitc::tcl::codegen::MathfuncNum {fn argv base} {
+proc ::tjit::codegen::MathfuncNum {fn argv base} {
     variable float1C; variable float2C
     set E_out [label E_out]
     set c "  \{ "
@@ -2173,7 +2173,7 @@ proc ::jitc::tcl::codegen::MathfuncNum {fn argv base} {
     return "$c \}\n"
 }
 
-proc ::jitc::tcl::codegen::Call {target argv base infos procs {mode ""}} {
+proc ::tjit::codegen::Call {target argv base infos procs {mode ""}} {
     set TP [dict get $procs $target]
     set ti [dict get $TP idx]
     set ret [dict get $infos $target ret]
@@ -2318,7 +2318,7 @@ proc ::jitc::tcl::codegen::Call {target argv base infos procs {mode ""}} {
 # v<i> holds the variable's name; see runtime.h (jt_tv_*) and analyze Link.
 
 # move the value at stack depth from to depth to
-proc ::jitc::tcl::codegen::Move {from to v} {
+proc ::tjit::codegen::Move {from to v} {
     switch -- [K $v] {
         obj { if {[owned $v]} { return " [slot $to obj] = [slot $from obj]; [slot $from obj] = NULL;" } }
         int - double - char { return " [slot $to [K $v]] = [slot $from [K $v]];" }
@@ -2326,7 +2326,7 @@ proc ::jitc::tcl::codegen::Move {from to v} {
     return ""
 }
 # integer amount of incr: {pre cexpr}
-proc ::jitc::tcl::codegen::Amount {k v} {
+proc ::tjit::codegen::Amount {k v} {
     if {[K $v] eq "num"} {
         lassign [NumSlot $k] nt ni nd
         return [list "Tcl_WideInt _amt; if (jt_num_int(interp, $nt, $ni, $nd, &_amt) != TCL_OK) goto [label E_out]; " _amt]
@@ -2337,7 +2337,7 @@ proc ::jitc::tcl::codegen::Amount {k v} {
     return [list "" [E $k $v]]
 }
 
-proc ::jitc::tcl::codegen::LinkC {op a pc stack P calls} {
+proc ::tjit::codegen::LinkC {op a pc stack P calls} {
     upvar 1 localT localT
     set n [llength $stack]; set k1 [expr {$n-1}]; set k2 [expr {$n-2}]
     set top [lindex $stack end]; set sec [lindex $stack end-1]
@@ -2367,16 +2367,16 @@ proc ::jitc::tcl::codegen::LinkC {op a pc stack P calls} {
             }
         }
     }
-    lassign [dict get $::jitc::tcl::analyze::access $op] kind stk key val
-    lassign [::jitc::tcl::analyze::AccessShape $op] m rk
+    lassign [dict get $::tjit::analyze::access $op] kind stk key val
+    lassign [::tjit::analyze::AccessShape $op] m rk
     if {$stk} {
         set qn [lindex [dict get $calls $pc] 1]
         set N [lit $qn]
-        set L [cstr [::jitc::tcl::analyze::A [lindex $stack $n-$m] text]]
+        set L [cstr [::tjit::analyze::A [lindex $stack $n-$m] text]]
     } else {
-        set v [::jitc::tcl::analyze::LinkVarOf $op $a]
+        set v [::tjit::analyze::LinkVarOf $op $a]
         set N v$v
-        set L [cstr [::jitc::tcl::analyze::VarName $P $v]]
+        set L [cstr [::tjit::analyze::VarName $P $v]]
     }
     # operand positions: [name] [key] [value]; the result goes to r
     set r [expr {$n - $m}]
@@ -2457,9 +2457,9 @@ proc ::jitc::tcl::codegen::LinkC {op a pc stack P calls} {
 
 # variable access by a computed name: the Tcl command (set, incr, append,
 # lappend, info exists, unset) with every local mirrored into its frame
-proc ::jitc::tcl::codegen::StkCmdC {op a pc stack P calls mirrors} {
+proc ::tjit::codegen::StkCmdC {op a pc stack P calls mirrors} {
     lassign [dict get $calls $pc] - kind x
-    lassign [::jitc::tcl::analyze::AccessShape $op] m
+    lassign [::tjit::analyze::AccessShape $op] m
     set n [llength $stack]
     set r [expr {$n - $m}]
     set name [list $r [lindex $stack $r]]
@@ -2482,7 +2482,7 @@ proc ::jitc::tcl::codegen::StkCmdC {op a pc stack P calls mirrors} {
 }
 
 # upvar ?level? other my ... called as a command (no literal level)
-proc ::jitc::tcl::codegen::UpvarStk {res base stack} {
+proc ::tjit::codegen::UpvarStk {res base stack} {
     lassign $res - mode pairs
     set c ""
     foreach {off v} $pairs {
@@ -2504,11 +2504,11 @@ proc ::jitc::tcl::codegen::UpvarStk {res base stack} {
 # Call out to Tcl.  kinds:
 #   escape   command named by a stack word (cmdkv = {k v}) or, from
 #            invokeReplace, by name (cmdkv = "")
-#   xcall    jit::proc of another module, result converted to its type
+#   xcall    tjit::proc of another module, result converted to its type
 #   builtin  runtime helper / Tcl command for an opcode without C code
 # escape and xcall run through {::apply {args {{*}$args} NS}} (see runtime.h);
 # builtins are called directly.  extra: more stack positions to drop.
-proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}} {P {}}} {
+proc ::tjit::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}} {P {}}} {
     lassign $res kind name rt
     set pre ""; set post ""
     set ov {}
@@ -2543,14 +2543,14 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
             list $__jt_r $__jt_o $__jt_d
         }}
         lappend lambda $ns
-        set names [lmap v $locals {::jitc::tcl::analyze::VarName $P $v}]
+        set names [lmap v $locals {::tjit::analyze::VarName $P $v}]
         append pre "Tcl_Obj *_mi = Tcl_NewListObj(0, NULL), *_ml = Tcl_NewListObj(0, NULL); Tcl_IncrRefCount(_mi); Tcl_IncrRefCount(_ml); "
         foreach v $locals nm $names {
             append pre "if (v$v) { Tcl_ListObjAppendElement(NULL, _mi, [lit $nm]); Tcl_ListObjAppendElement(NULL, _mi, v$v); } "
         }
         # a link not linked on this path (analysis unlinked) is left out
         foreach v $links {
-            append pre "if (v$v) \{ Tcl_ListObjAppendElement(NULL, _ml, [lit [::jitc::tcl::analyze::VarName $P $v]]); Tcl_ListObjAppendElement(NULL, _ml, v$v); \} "
+            append pre "if (v$v) \{ Tcl_ListObjAppendElement(NULL, _ml, [lit [::tjit::analyze::VarName $P $v]]); Tcl_ListObjAppendElement(NULL, _ml, v$v); \} "
         }
         append pre "if (!_jtdyn) { _jtdyn = Tcl_NewObj(); Tcl_IncrRefCount(_jtdyn); } "
         append post " Tcl_DecrRefCount(_mi); Tcl_DecrRefCount(_ml);"
@@ -2558,10 +2558,10 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
     } elseif {$mirrored} {
         # the named variables live in the frame of a lambda of the proc's
         # namespace during the call (jt_call_ns): links are upvar'd (#0 for
-        # absolute names, 1 = the jit::proc's caller otherwise), locals are
+        # absolute names, 1 = the tjit::proc's caller otherwise), locals are
         # set from their values and read back
         set fast 1
-        set lam [lit [list __jt_p {::jitc::tcl::rt::here $__jt_p} $ns]]
+        set lam [lit [list __jt_p {::tjit::rt::here $__jt_p} $ns]]
         set nl [llength $locals]; set nk [llength $links]
         append pre "Tcl_Obj *_in\[[expr {2*$nl+1}]\], *_ln\[[expr {2*$nk+1}]\], *_out\[[expr {$nl+1}]\]; "
         set j 0
@@ -2570,23 +2570,23 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
             # command can change the value in place) -- unless the value is
             # also an operand of the call, which must outlive the variable
             set operand 0
-            foreach av $argv { if {[::jitc::tcl::analyze::A [lindex $av 1] src] eq $v} { set operand 1 } }
+            foreach av $argv { if {[::tjit::analyze::A [lindex $av 1] src] eq $v} { set operand 1 } }
             set move [expr {$operand ? "if (v$v) Tcl_IncrRefCount(v$v);" : "v$v = NULL;"}]
-            append pre "_in\[[expr {2*$j}]\] = [lit [::jitc::tcl::analyze::VarName $P $v]]; _in\[[expr {2*$j+1}]\] = v$v; $move "
+            append pre "_in\[[expr {2*$j}]\] = [lit [::tjit::analyze::VarName $P $v]]; _in\[[expr {2*$j+1}]\] = v$v; $move "
             incr j
         }
         # links: those linked on this path (analysis unlinked), counted in _nk
         append pre "Tcl_Size _nk = 0; "
         foreach v $links {
-            append pre "if (v$v) \{ _ln\[2*_nk\] = [lit [::jitc::tcl::analyze::VarName $P $v]]; _ln\[2*_nk+1\] = v$v; _nk++; \} "
+            append pre "if (v$v) \{ _ln\[2*_nk\] = [lit [::tjit::analyze::VarName $P $v]]; _ln\[2*_nk+1\] = v$v; _nk++; \} "
         }
         set nk _nk
     } elseif {$kind ni {builtin tail}} {
         # resolved in the proc's namespace, from a frame of its own (as in
-        # a proc body; the jit::proc itself pushes no frame)
+        # a proc body; the tjit::proc itself pushes no frame)
         set fast 1
         set nl 0; set nk 0
-        set lam [lit [list __jt_p {::jitc::tcl::rt::here $__jt_p} $ns]]
+        set lam [lit [list __jt_p {::tjit::rt::here $__jt_p} $ns]]
         append pre "Tcl_Obj **_in = NULL, **_ln = NULL, **_out = NULL; "
     }
     set expand [lrepeat [llength $ov] 0]     ;# {*}: words whose elements are the words
@@ -2595,13 +2595,13 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
     } elseif {$cmdkv ne ""} {
         lassign [Obj {*}$cmdkv] p1 cmd p2
         append pre $p1; append post $p2
-        lappend ov $cmd; lappend expand [::jitc::tcl::analyze::HasA [lindex $cmdkv 1] expand]
+        lappend ov $cmd; lappend expand [::tjit::analyze::HasA [lindex $cmdkv 1] expand]
     }
     set subst [lindex $res 4]
     set j 0
     foreach av $argv {
         lassign $av kk v
-        lappend expand [::jitc::tcl::analyze::HasA $v expand]
+        lappend expand [::tjit::analyze::HasA $v expand]
         if {[dict exists $subst $j]} {
             # a linked local named as an argument: pass the link's name
             lappend ov v[dict get $subst $j]
@@ -2688,7 +2688,7 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
     append c "   [Drops $dl]\n"
     # result: an object, or converted to the declared type
     switch -- $kind {
-        xcall { set rt [dict get $::jitc::tcl::registry $name sig ret] }
+        xcall { set rt [dict get $::tjit::registry $name sig ret] }
         escape { set rt obj }
     }
     switch -- $rt {
@@ -2712,7 +2712,7 @@ proc ::jitc::tcl::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}}
 # result.  regexp: element k of the match list to the k-th name ("" or
 # {-1 -1} past the subexpressions), nothing on no match; the result is 1/0.
 # regsub: the string to its variable (the count is discarded).
-proc ::jitc::tcl::codegen::VFormC {res base cmdkv argv ns P} {
+proc ::tjit::codegen::VFormC {res base cmdkv argv ns P} {
     set vf [lindex $res 2]
     set first [dict get $vf first]
     set keep [lrange $argv 0 $first-1]
@@ -2720,7 +2720,7 @@ proc ::jitc::tcl::codegen::VFormC {res base cmdkv argv ns P} {
     set extra {}
     foreach av $names { lappend extra {*}$av }
     set regexp [expr {[dict get $vf cmd] eq "regexp"}]
-    if {$regexp} { set keep [linsert $keep 0 [list -1 [::jitc::tcl::analyze::V obj text -inline]]] }
+    if {$regexp} { set keep [linsert $keep 0 [list -1 [::tjit::analyze::V obj text -inline]]] }
     # the builtin itself, called without a frame: the value forms use no
     # variables and resolve no names
     lappend extra {*}$cmdkv
@@ -2751,7 +2751,7 @@ proc ::jitc::tcl::codegen::VFormC {res base cmdkv argv ns P} {
     return $c
 }
 
-proc ::jitc::tcl::codegen::DefaultC {p} {
+proc ::tjit::codegen::DefaultC {p} {
     set d [dict get $p default]
     switch -- [vk [dict get $p type]] {
         int    { return [expr {[dict get $p type] eq "bool" ? ($d ? "1LL" : "0LL") : [clit int $d]}] }
@@ -2762,7 +2762,7 @@ proc ::jitc::tcl::codegen::DefaultC {p} {
 }
 
 # Tcl_ObjCmdProc wrapper
-proc ::jitc::tcl::codegen::entry {i P ret} {
+proc ::tjit::codegen::entry {i P ret} {
     set rk [vk $ret]
     set params [dict get $P sig params]
     set np [llength $params]
@@ -2838,7 +2838,7 @@ proc ::jitc::tcl::codegen::entry {i P ret} {
 }
 
 # procs: fq -> P (with idx); infos: fq -> analysis
-proc ::jitc::tcl::codegen::module {procs infos} {
+proc ::tjit::codegen::module {procs infos} {
     variable lits {}; variable ulits {}; variable inlineMode
     # specialized variants (analysis Specialize): only the typed C function
     dict for {name info} $infos {
@@ -2884,7 +2884,7 @@ proc ::jitc::tcl::codegen::module {procs infos} {
     }
     # literal table (filled while generating the bodies)
     set nl [dict size $lits]
-    set h "/* generated by jitc::tcl */\nstatic Tcl_Obj *jt_lit\[[expr {max($nl,1)}]\];\nstatic int jt_inited;\n"
+    set h "/* generated by tjit */\nstatic Tcl_Obj *jt_lit\[[expr {max($nl,1)}]\];\nstatic int jt_inited;\n"
     append h "static void jt_init(void) {\n"
     dict for {text idx} $lits {
         append h "  jt_lit\[$idx\] = Tcl_NewStringObj([cstr $text], [string length [TclUtf $text]]); Tcl_IncrRefCount(jt_lit\[$idx\]);\n"

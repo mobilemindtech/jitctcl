@@ -19,10 +19,10 @@ Integers are 64 bits. Tcl promotes integers that grow too large to
 bignums; compiled code raises an error instead:
 
 ```tcl
-jit::proc square {n:int} { expr {$n * $n} }
+tjit::proc square {n:int} { expr {$n * $n} }
 square 10000000000
-;# integer overflow in jit::proc (value does not fit in 64 bits)
-;# errorCode: JITC TCL OVERFLOW
+;# integer overflow in tjit::proc (value does not fit in 64 bits)
+;# errorCode: TJIT OVERFLOW
 ```
 
 You never get a wrong result: either the value fits and is exact, or it is
@@ -35,7 +35,7 @@ because the result is masked with `& 0xFFFFFFFF`, it computes the result
 modulo 2^64. Those bits are exactly the ones Tcl computes with bignums.
 
 ```tcl
-jit::proc rotl32 {x:int n:int} int {
+tjit::proc rotl32 {x:int n:int} int {
     expr {(($x << $n) | ($x >> (32 - $n))) & 0xFFFFFFFF}
 }
 rotl32 0xDEADBEEF 8   ;# 2914971614, same as Tcl
@@ -51,36 +51,36 @@ the overflow error.
 
 A construct the compiler can't handle (see [What compiles](subset.md))
 raises an error at the first call of the module, with
-`errorCode JITC TCL COMPILE` and the line:
+`errorCode TJIT COMPILE` and the line:
 
 ```
-jit::proc ::t: yield is not supported yet
+tjit::proc ::t: yield is not supported yet
     at line 1: yield $x
 ```
 
 Signature mistakes, such as an unknown type or a bad default, are reported
-when the `jit::proc` is defined (`JITC TCL SIGNATURE`).
+when the `tjit::proc` is defined (`TJIT SIGNATURE`).
 
-With `jit::configure -onfail interp`, a module that doesn't compile prints a
+With `tjit::configure -onfail interp`, a module that doesn't compile prints a
 warning to stderr and runs interpreted instead.
 
 ## Other error codes
 
 | errorCode | meaning |
 |---|---|
-| `JITC TCL OVERFLOW` | 64-bit integer overflow |
-| `JITC TCL COMPILE` | the module did not compile |
-| `JITC TCL SIGNATURE` | invalid `jit::proc` signature or options |
-| `JITC TCL ESCAPECODE` | `return`/`break`/`continue` inside `jit::tcl` |
-| `JITC TCL RETURNCODE` | a called command returned a code the compiled procedure can't pass on |
-| `JITC TCL UPVAR0` | `upvar 0` to an unqualified local name |
+| `TJIT OVERFLOW` | 64-bit integer overflow |
+| `TJIT COMPILE` | the module did not compile |
+| `TJIT SIGNATURE` | invalid `tjit::proc` signature or options |
+| `TJIT ESCAPECODE` | `return`/`break`/`continue` inside `tjit::tcl` |
+| `TJIT RETURNCODE` | a called command returned a code the compiled procedure can't pass on |
+| `TJIT UPVAR0` | `upvar 0` to an unqualified local name |
 
 ## Known divergences
 
 - `info level 0` returns the procedure's fully qualified name, not the name
   as it was typed at the call.
-- A `jit::proc` that uses `upvar` or `uplevel` with a relative level works
-  when called from Tcl, but another `jit::proc` can't call it: the caller has
+- A `tjit::proc` that uses `upvar` or `uplevel` with a relative level works
+  when called from Tcl, but another `tjit::proc` can't call it: the caller has
   no Tcl frame to offer, and this is a compile error in the caller. Plain
   procs that use `upvar` can be called from compiled code without
   restrictions.

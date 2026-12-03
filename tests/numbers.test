@@ -71,19 +71,19 @@ test num-1.11 {numbers stored into a string variable} {
 } {}
 test num-1.12 {returns: undeclared num, declared int and double} -body {
     namespace eval ::dn {
-        jit::proc half {a} { expr {$a / 2} }
-        jit::proc toint {a} int { expr {$a * 1} }
-        jit::proc todbl {a} double { expr {$a * 1} }
-        jit::proc use {a} { list [half $a] [expr {[half $a] + 1}] [todbl $a] }
+        tjit::proc half {a} { expr {$a / 2} }
+        tjit::proc toint {a} int { expr {$a * 1} }
+        tjit::proc todbl {a} double { expr {$a * 1} }
+        tjit::proc use {a} { list [half $a] [expr {[half $a] + 1}] [todbl $a] }
     }
     list [::dn::half 7] [::dn::half 7.0] [::dn::toint 3] [catch {::dn::toint 1.5} m] $m [::dn::todbl 3] [::dn::use 5]
 } -result {3 3.5 3 1 {expected integer but got "1.5"} 3.0 {2 3 5.0}}
 test num-1.13 {typed parameters fed with dynamic values (direct calls)} -body {
     namespace eval ::dp {
-        jit::proc sq {x:int} int { expr {$x * $x} }
-        jit::proc hv {x:double} double { expr {$x / 2} }
-        jit::proc use {a} { list [sq $a] [hv $a] }
-        jit::proc same {a} { sq [expr {$a * 1}] }
+        tjit::proc sq {x:int} int { expr {$x * $x} }
+        tjit::proc hv {x:double} double { expr {$x / 2} }
+        tjit::proc use {a} { list [sq $a] [hv $a] }
+        tjit::proc same {a} { sq [expr {$a * 1}] }
     }
     list [::dp::use 6] [catch {::dp::use abc} m] $m [::dp::same 4] [catch {::dp::same 1.5} m] $m
 } -result {{36 3.0} 1 {expected integer but got "abc"} 16 1 {expected integer but got "1.5"}}
@@ -131,12 +131,12 @@ test num-1.16 {modular arithmetic: overflow that only feeds masked bits is not a
         list $h [expr {$B & 0xffffffff}]
     } {{0x12345678} {1} {0xFFFFFFFF}}]
     # the bits needed go past 64: still an error (Tcl gives 0 with a bignum)
-    jit::proc ::far {} {
+    tjit::proc ::far {} {
         set x 1
         for {set i 0} {$i < 5} {incr i} { set x [expr {$x << 20}] }
         expr {($x >> 60) & 0xff}
     }
     list [string trim [join $r ""]] [catch ::far m o] [dict get $o -errorcode]
-} {{} 1 {JITC TCL OVERFLOW}}
+} {{} 1 {TJIT OVERFLOW}}
 
 cleanupTests

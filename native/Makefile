@@ -1,4 +1,4 @@
-# native/Makefile -- the MIR backend of jitc::tcl: ../lib/libjtmir.so
+# native/Makefile -- the MIR backend of tjit: ../lib/libjtmir.so
 #
 #   make            fetch MIR (pinned commit), build it and the backend
 #   make clean      remove the backend's objects and library

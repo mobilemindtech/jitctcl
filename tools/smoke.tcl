@@ -40,18 +40,18 @@ int JTC0(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]) {
 }
 stage "package" {
     lappend ::auto_path $lib
-    package require jitc::tcl
+    package require tjit
 }
-stage "jit::proc int" {
-    jit::proc ::sq {x:int} { expr {$x * $x} }
+stage "tjit::proc int" {
+    tjit::proc ::sq {x:int} { expr {$x * $x} }
     sq 7
 }
-stage "jit::proc obj" {
-    jit::proc ::cat {a b} { return "$a-$b" }
+stage "tjit::proc obj" {
+    tjit::proc ::cat {a b} { return "$a-$b" }
     cat p q
 }
-stage "jit::proc error" {
-    jit::proc ::bad {} { error boom }
+stage "tjit::proc error" {
+    tjit::proc ::bad {} { error boom }
     list [catch bad m] $m
 }
 puts "smoke: all stages passed"

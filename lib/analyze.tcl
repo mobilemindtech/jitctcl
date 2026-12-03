@@ -21,7 +21,7 @@
 # char and obj may share a variable (it becomes obj); numbers never mix with
 # strings, and int never mixes with double.
 
-namespace eval ::jitc::tcl::analyze {
+namespace eval ::tjit::analyze {
     namespace export V K A HasA
     variable exitsOf {}
     variable intOnly  {mod bitand bitor bitxor lshift rshift}
@@ -44,8 +44,8 @@ namespace eval ::jitc::tcl::analyze {
 # Opcodes with no C translation yet that only compute a value from their
 # operands (no variables, no control flow) run the equivalent Tcl command.
 # Returns {npop command resultKind}, or "" when there is no fallback.
-proc ::jitc::tcl::analyze::Fallback {op a} {
-    set rt ::jitc::tcl::rt
+proc ::tjit::analyze::Fallback {op a} {
+    set rt ::tjit::rt
     switch -- $op {
         strtrim      { list 2 ::tcl::string::trim obj }
         strtrimLeft  { list 2 ::tcl::string::trimleft obj }
@@ -85,8 +85,8 @@ proc ::jitc::tcl::analyze::Fallback {op a} {
 #   kind: get set incrImm incr append lappend lappendList exists unset
 #         arrexists arrmake
 # The *Stk forms carry the variable name on the stack (`$::ns::x`); a
-# jit::proc supports them when the name is a qualified literal.
-variable ::jitc::tcl::analyze::access {
+# tjit::proc supports them when the name is a qualified literal.
+variable ::tjit::analyze::access {
     loadScalar {get 0 0 0}     storeScalar {set 0 0 1}     incrScalarImm {incrImm 0 0 0}
     incrScalar {incr 0 0 1}    appendScalar {append 0 0 1} lappendScalar {lappend 0 0 1}
     lappendList {lappendList 0 0 1}
@@ -103,25 +103,25 @@ variable ::jitc::tcl::analyze::access {
     unsetStk {unset 1 0 0}     unsetArrayStk {unset 1 1 0}
 }
 # local variable index an instruction works on ("" if none)
-proc ::jitc::tcl::analyze::LinkVarOf {op a} {
+proc ::tjit::analyze::LinkVarOf {op a} {
     variable access
     if {![dict exists $access $op] || [lindex [dict get $access $op] 1]} { return "" }
     if {$op in {unsetScalar unsetArray}} { return [lindex $a 1] }
     return [lindex $a 0]
 }
 # a *Stk access whose name is not a qualified literal
-proc ::jitc::tcl::analyze::StkComputed {op stack} {
+proc ::tjit::analyze::StkComputed {op stack} {
     lassign [AccessShape $op] m
     set nm [lindex $stack end-[expr {$m-1}]]
     expr {![HasA $nm text] || [string first :: [A $nm text]] < 0}
 }
-proc ::jitc::tcl::analyze::IsStkAccess {op} {
+proc ::tjit::analyze::IsStkAccess {op} {
     variable access
     expr {[dict exists $access $op] && [lindex [dict get $access $op] 1]}
 }
 # stack effect of an access: number of operands, and the result kind
 # (value: the stored value itself; "" nothing)
-proc ::jitc::tcl::analyze::AccessShape {op} {
+proc ::tjit::analyze::AccessShape {op} {
     variable access
     lassign [dict get $access $op] kind stk key val
     set m [expr {$stk + $key + $val}]
@@ -134,7 +134,7 @@ proc ::jitc::tcl::analyze::AccessShape {op} {
 # qualified literal name, as is.  Called directly (no throwaway frame), so
 # frame-relative links (upvar 1) resolve in the caller's frame.
 # Returns a builtin call entry, or "" (then the frame check refuses it).
-proc ::jitc::tcl::analyze::ArrayCmd {P localT cmd argv} {
+proc ::tjit::analyze::ArrayCmd {P localT cmd argv} {
     if {![regexp {^(?:::)?tcl::array::(\w+)$} $cmd -> sub]} { return "" }
     set nm [lindex $argv 0]
     if {$nm eq "" || ![HasA $nm text]} { return "" }
@@ -152,11 +152,11 @@ proc ::jitc::tcl::analyze::ArrayCmd {P localT cmd argv} {
     list builtin ::tcl::array::$sub obj [expr {[llength $argv] + 1}] $subst
 }
 
-# Arguments of a call out to Tcl that name variables of the jit::proc: a
+# Arguments of a call out to Tcl that name variables of the tjit::proc: a
 # command may read or write them through upvar (getByte data tag, binary
 # scan, regexp ... -> m).  Literal words equal to a local's name, and
 # NAME or NAME(..) for a linked one.  {locals {v ...} links {v ...}}
-proc ::jitc::tcl::analyze::Mirrors {P localT argv} {
+proc ::tjit::analyze::Mirrors {P localT argv} {
     set names [lmap x [dict get $P bc vars] {dict get $x name}]
     set locals {}; set links {}
     foreach w $argv {
@@ -175,7 +175,7 @@ proc ::jitc::tcl::analyze::Mirrors {P localT argv} {
 }
 
 # Innermost catch range containing pc: its index in the exception table, or ""
-proc ::jitc::tcl::analyze::CatchAt {bc pc} {
+proc ::tjit::analyze::CatchAt {bc pc} {
     set best ""; set lev -1
     set i 0
     foreach e [dict get $bc exceptions] {
@@ -189,7 +189,7 @@ proc ::jitc::tcl::analyze::CatchAt {bc pc} {
 }
 
 # the innermost exception range around pc: {catch|loop index} or ""
-proc ::jitc::tcl::analyze::RangeAt {bc pc} {
+proc ::tjit::analyze::RangeAt {bc pc} {
     set best ""; set lev -1
     set i 0
     foreach e [dict get $bc exceptions] {
@@ -203,25 +203,25 @@ proc ::jitc::tcl::analyze::RangeAt {bc pc} {
 
 # return -code C -level L, as Tcl's TclProcessReturn sees it (-code return:
 # one level more, code ok)
-proc ::jitc::tcl::analyze::NormReturn {code level} {
+proc ::tjit::analyze::NormReturn {code level} {
     if {$code == 2} { return [list 0 [expr {$level + 1}]] }
     list $code $level
 }
 
 # a linked variable passed to a command by name must be linked on every path
-proc ::jitc::tcl::analyze::NeedLinked {P pc localT assigned v} {
+proc ::tjit::analyze::NeedLinked {P pc localT assigned v} {
     if {[dict get $localT $v] eq "link" && ![dict exists $assigned $v]} {
         Err $P $pc "\"[VarName $P $v]\" is passed by name where variable/global/upvar may not have linked it yet"
     }
 }
 
 # every local of the proc, as literal words for Mirrors
-proc ::jitc::tcl::analyze::AllLocals {P} {
+proc ::tjit::analyze::AllLocals {P} {
     lmap x [dict get $P bc vars] {V obj text [dict get $x name]}
 }
 # mirror the variables named by margs (literal words) for the call at pc:
 # record them, and make the mirrored locals obj and possibly unset after it
-proc ::jitc::tcl::analyze::ApplyMirrors {P pc margs {all 0}} {
+proc ::tjit::analyze::ApplyMirrors {P pc margs {all 0}} {
     upvar 1 localT localT changed changed mirrors mirrors nullable nullable assigned assigned stack stack
     set mi [Mirrors $P $localT $margs]
     # all: names computed at run time -- variables the call creates that are
@@ -243,7 +243,7 @@ proc ::jitc::tcl::analyze::ApplyMirrors {P pc margs {all 0}} {
 # a name that is no local of the proc, set in the call's frame and gone with
 # it -- or "" when the names are not all plain variables (mirrored then).
 # regsub's count must be discarded: its value form returns the string.
-proc ::jitc::tcl::analyze::VForm {P localT fc argv nextOp} {
+proc ::tjit::analyze::VForm {P localT fc argv nextOp} {
     lassign $fc - cmd first ind
     if {$cmd eq "regsub" && [lindex $nextOp 0] ne "pop"} { return "" }
     foreach w $argv { if {[HasA $w expand]} { return "" } }
@@ -262,7 +262,7 @@ proc ::jitc::tcl::analyze::VForm {P localT fc argv nextOp} {
 
 # eval/subst: the locals a script may use -- the identifiers of literal
 # words, or every local when a word is computed
-proc ::jitc::tcl::analyze::ScriptNames {P argv} {
+proc ::tjit::analyze::ScriptNames {P argv} {
     set names {}
     foreach w $argv {
         if {![HasA $w text]} {
@@ -273,23 +273,23 @@ proc ::jitc::tcl::analyze::ScriptNames {P argv} {
     lmap n [lsort -unique $names] { V obj text $n }
 }
 
-# jit::tcl ?varNames? script: the variables to mirror, as literal words for
+# tjit::tcl ?varNames? script: the variables to mirror, as literal words for
 # Mirrors -- the listed names, or every identifier of the script
-proc ::jitc::tcl::analyze::EscapeHatchNames {P pc argv} {
+proc ::tjit::analyze::EscapeHatchNames {P pc argv} {
     if {[llength $argv] == 2} {
         set nl [lindex $argv 0]
-        if {![HasA $nl text]} { Err $P $pc "jit::tcl: the variable names must be a literal list" }
+        if {![HasA $nl text]} { Err $P $pc "tjit::tcl: the variable names must be a literal list" }
         set names [A $nl text]
     } else {
         set sc [lindex $argv end]
-        if {![HasA $sc text]} { Err $P $pc "jit::tcl: with a computed script, list the variables it uses (jit::tcl {names} \$script)" }
+        if {![HasA $sc text]} { Err $P $pc "tjit::tcl: with a computed script, list the variables it uses (tjit::tcl {names} \$script)" }
         set names [lsort -unique [regexp -all -inline {[A-Za-z_][A-Za-z0-9_]*} [A $sc text]]]
     }
     lmap n $names { V obj text $n }
 }
 
 # absolute name of a namespace variable named in proc namespace ns
-proc ::jitc::tcl::analyze::NsVarName {ns name} {
+proc ::tjit::analyze::NsVarName {ns name} {
     if {[string match ::* $name]} { return $name }
     if {$ns eq "::"} { return ::$name }
     # relative qualified names (a::b) are relative to the proc's namespace
@@ -297,12 +297,12 @@ proc ::jitc::tcl::analyze::NsVarName {ns name} {
     return ${ns}::$name
 }
 # does a proc body use upvar into its caller's frame (level 1, or no level)?
-proc ::jitc::tcl::analyze::FrameRel {body} {
+proc ::tjit::analyze::FrameRel {body} {
     # upvar #N and upvar 0 (a qualified name: the same as #0) do not
     regexp {(?:^|[\s;\[\{])(?:upvar\s+(?!#|0\s)|uplevel\s+(?!#))} $body
 }
 # link local v at pc: {mode data} (see codegen::LinkC)
-proc ::jitc::tcl::analyze::Link {P pc localTVar changedVar assignedVar callsVar v how} {
+proc ::tjit::analyze::Link {P pc localTVar changedVar assignedVar callsVar v how} {
     upvar 1 $localTVar localT $changedVar changed $assignedVar assigned $callsVar calls
     set old [dict get $localT $v]
     if {$old eq "larray"} { set old none }      ;# an array that is linked, not local
@@ -315,24 +315,24 @@ proc ::jitc::tcl::analyze::Link {P pc localTVar changedVar assignedVar callsVar 
 }
 
 # ---------------------------------------------------------------- values
-proc ::jitc::tcl::analyze::V {kind args} { list $kind [dict create {*}$args] }
-proc ::jitc::tcl::analyze::K {v} { lindex $v 0 }
-proc ::jitc::tcl::analyze::A {v key} { dict getdef [lindex $v 1] $key "" }
-proc ::jitc::tcl::analyze::HasA {v key} { dict exists [lindex $v 1] $key }
+proc ::tjit::analyze::V {kind args} { list $kind [dict create {*}$args] }
+proc ::tjit::analyze::K {v} { lindex $v 0 }
+proc ::tjit::analyze::A {v key} { dict getdef [lindex $v 1] $key "" }
+proc ::tjit::analyze::HasA {v key} { dict exists [lindex $v 1] $key }
 
-proc ::jitc::tcl::analyze::Err {P pc msg} {
-    set where [expr {$pc < 0 ? {} : [::jitc::tcl::frontend::where [dict get $P bc] {*}$pc]}]
-    set text "jit::proc [dict get $P fq]: $msg"
+proc ::tjit::analyze::Err {P pc msg} {
+    set where [expr {$pc < 0 ? {} : [::tjit::frontend::where [dict get $P bc] {*}$pc]}]
+    set text "tjit::proc [dict get $P fq]: $msg"
     if {[llength $where]} {
         lassign $where line script
         if {[string length $script] > 70} { set script "[string range $script 0 66]..." }
         append text "\n    at line $line: $script"
     }
-    return -code error -level 2 -errorcode {JITC TCL COMPILE} $text
+    return -code error -level 2 -errorcode {TJIT COMPILE} $text
 }
 
 # literal -> abstract value (keeps the source text)
-proc ::jitc::tcl::analyze::classify {s} {
+proc ::tjit::analyze::classify {s} {
     if {[string is wideinteger -strict $s]} { return [V int text $s] }
     if {[string is entier -strict $s]}      { return [V big text $s] }
     if {[string is double -strict $s] && ![string match -nocase *nan* $s]} { return [V double text $s] }
@@ -340,7 +340,7 @@ proc ::jitc::tcl::analyze::classify {s} {
 }
 
 # Tcl index syntax -> {abs N} | {end K} (end+K) | "" if not a constant index
-proc ::jitc::tcl::analyze::parseIndex {s} {
+proc ::tjit::analyze::parseIndex {s} {
     if {[string index $s 0] eq "."} { set s [string range $s 1 end] }
     if {[regexp {^([-+]?\d+)$} $s -> n]} { return [list abs [expr {$n}]] }
     if {$s eq "end"} { return {end 0} }
@@ -349,13 +349,13 @@ proc ::jitc::tcl::analyze::parseIndex {s} {
     return ""
 }
 
-proc ::jitc::tcl::analyze::Show {v} {
+proc ::tjit::analyze::Show {v} {
     if {[HasA $v text]} { return "\"[A $v text]\"" }
     switch -- [K $v] { obj { return "a string" } char { return "a char" } default { return [K $v] } }
 }
 
 # merge of two stack values at a join point
-proc ::jitc::tcl::analyze::join {P pc a b what} {
+proc ::tjit::analyze::join {P pc a b what} {
     if {$a eq $b} { return $a }
     set ka [K $a]; set kb [K $b]
     if {$ka eq "none"} { return $b }
@@ -374,7 +374,7 @@ proc ::jitc::tcl::analyze::join {P pc a b what} {
 }
 
 # merge of variable kinds
-proc ::jitc::tcl::analyze::joinVar {P pc old new name} {
+proc ::tjit::analyze::joinVar {P pc old new name} {
     if {$old eq $new || $new eq "none"} { return $old }
     if {($old in {link larray} || $new in {link larray}) && $old ne "none"} {
         Err $P $pc "variable \"$name\" is linked to a Tcl variable (variable/global/upvar): only set, incr, append, lappend, unset, info exists and array elements work on it"
@@ -389,7 +389,7 @@ proc ::jitc::tcl::analyze::joinVar {P pc old new name} {
     Err $P $pc "variable \"$name\" mixes $old and $new"
 }
 
-proc ::jitc::tcl::analyze::needNum {P pc v what} {
+proc ::tjit::analyze::needNum {P pc v what} {
     switch -- [K $v] {
         int - double - none - num { return [K $v] }
         big  { Err $P $pc "integer literal [A $v text] does not fit in 64 bits" }
@@ -399,14 +399,14 @@ proc ::jitc::tcl::analyze::needNum {P pc v what} {
     }
 }
 
-proc ::jitc::tcl::analyze::needInt {P pc v what} {
+proc ::tjit::analyze::needInt {P pc v what} {
     set t [needNum $P $pc $v $what]
     if {$t eq "double"} { Err $P $pc "$what requires integer operands (got double)" }
     return $t
 }
 
 # any value usable as a string (numbers are formatted, chars boxed)
-proc ::jitc::tcl::analyze::needStr {P pc v what} {
+proc ::tjit::analyze::needStr {P pc v what} {
     switch -- [K $v] {
         int - double - char - obj - none - num { return [K $v] }
         big  { Err $P $pc "integer literal [A $v text] does not fit in 64 bits" }
@@ -416,7 +416,7 @@ proc ::jitc::tcl::analyze::needStr {P pc v what} {
 }
 
 # index operand: int value or constant index text
-proc ::jitc::tcl::analyze::needIndex {P pc v what} {
+proc ::tjit::analyze::needIndex {P pc v what} {
     switch -- [K $v] {
         int - none - num { return }
         obj {
@@ -431,7 +431,7 @@ proc ::jitc::tcl::analyze::needIndex {P pc v what} {
 }
 
 # map a declared signature type to a value kind
-proc ::jitc::tcl::analyze::vtype {t} {
+proc ::tjit::analyze::vtype {t} {
     switch -- $t {
         bool { return int }
         string - bytes - list - dict - obj { return obj }
@@ -441,10 +441,10 @@ proc ::jitc::tcl::analyze::vtype {t} {
 
 # Resolve a command used in an invokeStk:
 #   {mathfunc NAME}   built-in math function, compiled inline
-#   {call FQ}         jit::proc of the same module: direct C call
-#   {xcall FQ}        jit::proc of another module: through its Tcl command
+#   {call FQ}         tjit::proc of the same module: direct C call
+#   {xcall FQ}        tjit::proc of another module: through its Tcl command
 #   {escape NAME}     any other command: Tcl_EvalObjv (NAME "" if computed)
-proc ::jitc::tcl::analyze::resolve {P pc name registry argv} {
+proc ::tjit::analyze::resolve {P pc name registry argv} {
     if {[regexp {^(?:::)?tcl::mathfunc::(\w+)$} $name -> fn]} {
         variable float1; variable float2
         if {$fn in $float1 || $fn in $float2 || $fn in {int double entier wide round bool abs min max}} {
@@ -466,13 +466,13 @@ proc ::jitc::tcl::analyze::resolve {P pc name registry argv} {
     foreach c $cands {
         # what the resolution saw, for the compile cache to check later
         variable deps
-        dict set deps $c [::jitc::tcl::DepState $c]
+        dict set deps $c [::tjit::DepState $c]
         if {[dict exists $registry $c]} {
             if {[FrameRel [dict get $registry $c sig body]]} {
-                Err $P $pc "$c uses upvar into its caller's frame, and a jit::proc has no Tcl frame to give it (its variables live in C); call it from Tcl code, or pass and return values"
+                Err $P $pc "$c uses upvar into its caller's frame, and a tjit::proc has no Tcl frame to give it (its variables live in C); call it from Tcl code, or pass and return values"
             }
             if {[dict get $registry $c module] eq [dict get $P module]} { return [list call $c] }
-            Strict $P $pc "call to jit::proc $c of another module"
+            Strict $P $pc "call to tjit::proc $c of another module"
             return [list xcall $c]
         }
         if {[llength [info commands $c]]} break
@@ -484,16 +484,16 @@ proc ::jitc::tcl::analyze::resolve {P pc name registry argv} {
     return [list escape $name $fc]
 }
 
-proc ::jitc::tcl::analyze::Strict {P pc what} {
+proc ::tjit::analyze::Strict {P pc what} {
     if {[dict get $P sig options strict]} {
         Err $P $pc "$what is not allowed with -strict"
     }
 }
 
 # Commands that read or write variables of the calling frame, or evaluate
-# scripts in it, cannot be called out of a jit::proc: its variables live in
+# scripts in it, cannot be called out of a tjit::proc: its variables live in
 # C, not in a Tcl frame.  Value-only forms are allowed.
-proc ::jitc::tcl::analyze::FrameCheck {P pc name argv} {
+proc ::tjit::analyze::FrameCheck {P pc name argv} {
     # Tcl compiles ensemble subcommands straight to their implementation:
     # `info vars` arrives as ::tcl::info::vars with the subcommand dropped
     if {[regexp {^(?:::)?tcl::(\w+)::(\w+)$} $name -> ens sub]} {
@@ -575,18 +575,18 @@ proc ::jitc::tcl::analyze::FrameCheck {P pc name argv} {
         }
         info {
             if {$sub in {exists locals vars level frame default args body}} {
-                set bad "\"info $sub\" inspects the calling frame, which a jit::proc does not have"
+                set bad "\"info $sub\" inspects the calling frame, which a tjit::proc does not have"
             }
         }
         namespace {
             if {$sub eq "upvar"} { set bad "\"namespace upvar\" creates local variables" }
         }
     }
-    if {$bad ne ""} { Err $P $pc "$bad (jit::proc variables live in C, not in a Tcl frame)" }
+    if {$bad ne ""} { Err $P $pc "$bad (tjit::proc variables live in C, not in a Tcl frame)" }
     return ""
 }
 
-proc ::jitc::tcl::analyze::mathfunc {P pc fn argv} {
+proc ::tjit::analyze::mathfunc {P pc fn argv} {
     variable float1; variable float2
     set n [llength $argv]
     set arity [expr {$fn in {min max} ? "1+" : $fn in $float2 ? 2 : 1}]
@@ -620,14 +620,14 @@ proc ::jitc::tcl::analyze::mathfunc {P pc fn argv} {
 }
 
 # Stack values aliasing variable v become owned copies (v is being modified)
-proc ::jitc::tcl::analyze::unalias {stack v} {
+proc ::tjit::analyze::unalias {stack v} {
     lmap x $stack {
         if {[HasA $x src] && [A $x src] == $v} { list [K $x] [dict remove [lindex $x 1] src] } else { set x }
     }
 }
 
 # Foreach descriptors from the aux data: startPc -> dict {lists stepPc bodyPc}
-proc ::jitc::tcl::analyze::foreaches {bc} {
+proc ::tjit::analyze::foreaches {bc} {
     set r {}
     foreach {pc op a} [dict get $bc ins] {
         if {$op ne "foreach_start"} continue
@@ -649,11 +649,11 @@ proc ::jitc::tcl::analyze::foreaches {bc} {
 #   targets  jump target pcs
 #   ucache   vars whose unicode representation is used for indexing
 #   fe       foreach descriptors (see foreaches)
-proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
+proc ::tjit::analyze::once {P localT registry retTypes} {
     variable intOnly; variable arith; variable compare; variable friendly; variable classes
     variable access
     set bc [dict get $P bc]
-    set ops [::jitc::tcl::frontend::supported]
+    set ops [::tjit::frontend::supported]
     set lits [dict get $bc lits]
     set fe [foreaches $bc]
     set stepOf {}
@@ -748,7 +748,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                     set lev [lindex $stack end-1]
                     set lt [expr {[HasA $lev text] ? [A $lev text] : "?"}]
                     if {$lt ni {1 #0 0}} {
-                        Err $P $pc "upvar level $lt: a jit::proc supports levels 1 and #0 only"
+                        Err $P $pc "upvar level $lt: a tjit::proc supports levels 1 and #0 only"
                     }
                     set how [dict get {#0 global 1 frame 0 zero} $lt]
                 }
@@ -779,7 +779,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             lassign [dict get $access $op] kind stk key val
             lassign [AccessShape $op] m rk
             if {$key || $kind ni {get set incrImm incr append lappend exists unset}} {
-                Err $P $pc "array access by computed name is not supported (jit::proc variables live in C); use a qualified literal name, or jit::tcl"
+                Err $P $pc "array access by computed name is not supported (tjit::proc variables live in C); use a qualified literal name, or tjit::tcl"
             }
             foreach w [lrange $stack end-[expr {$m-1}] end] { needStr $P $pc $w "variable access" }
             set stack [lrange $stack 0 end-$m]
@@ -799,7 +799,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
             } elseif {[dict get $localT $lv] ne "larray" && ![dict exists $assigned $lv]} {
                 # linked on some paths only (`if {$m} { upvar $n v }` ... `if
                 # {$m} { set v .. }`): checked at run time.  Unlinked, the
-                # variable is an unset local -- a jit::proc keeps no plain
+                # variable is an unset local -- a tjit::proc keeps no plain
                 # copy of a linked variable: reads fail as in Tcl, writes fail
                 dict set unlinked $pc 1
             }
@@ -1211,21 +1211,21 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                     dict set calls $pc self
                 } else {
                     needStr $P $pc $top "info level"
-                    dict set calls $pc [list builtin ::jitc::tcl::rt::levelargs obj 1]
+                    dict set calls $pc [list builtin ::tjit::rt::levelargs obj 1]
                 }
                 set stack [lreplace $stack end end [V obj]]
             }
             infoLevelNumber {
-                dict set calls $pc [list builtin ::jitc::tcl::rt::level int 0]
+                dict set calls $pc [list builtin ::tjit::rt::level int 0]
                 lappend stack [V int]
             }
             resolveCmd {
                 needStr $P $pc $top "namespace which"
-                dict set calls $pc [list escape ::jitc::tcl::rt::which]
+                dict set calls $pc [list escape ::tjit::rt::which]
                 set stack [lreplace $stack end end [V obj]]
             }
             currentNamespace {
-                # a jit::proc always runs in its own namespace
+                # a tjit::proc always runs in its own namespace
                 lappend stack [V obj text [dict get $P ns]]
             }
             originCmd {
@@ -1352,7 +1352,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                     if {[llength $argv] % 2} {
                         set lev [lindex $argv 0]
                         set lt [expr {[HasA $lev text] ? [A $lev text] : "?"}]
-                        if {$lt ni {1 #0 0}} { Err $P $pc "upvar level $lt: a jit::proc supports levels 1 and #0 only" }
+                        if {$lt ni {1 #0 0}} { Err $P $pc "upvar level $lt: a tjit::proc supports levels 1 and #0 only" }
                         set argv [lrange $argv 1 end]
                         set off 2
                     }
@@ -1420,7 +1420,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
                             # locals passed by name: mirrored into the call's frame and
                             # read back after it (they may be set or unset by it)
                             set margs [lrange $words 1 end]
-                            if {[lindex $res 1] in {jit::tcl ::jit::tcl}} { set margs [EscapeHatchNames $P $pc $margs] }
+                            if {[lindex $res 1] in {tjit::tcl ::tjit::tcl}} { set margs [EscapeHatchNames $P $pc $margs] }
                             set script [expr {[lindex $res 1] in {eval ::eval subst ::subst}}]
                             if {[lindex $res 1] in {subst ::subst}} {
                                 # subst -nocommands -novariables: backslashes only, no variables
@@ -1492,7 +1492,7 @@ proc ::jitc::tcl::analyze::once {P localT registry retTypes} {
 # a direct call of tgt, which may end with other codes than ok and error
 # (return -code/-level): what the caller does with them, as Tcl's
 # bytecode and procedure epilogue do
-proc ::jitc::tcl::analyze::CalleeExits {P pc tgt} {
+proc ::tjit::analyze::CalleeExits {P pc tgt} {
     variable exitsOf
     upvar 1 exits exits abn abn rets rets bc bc
     set xs [dict getdef $exitsOf $tgt {}]
@@ -1519,20 +1519,20 @@ proc ::jitc::tcl::analyze::CalleeExits {P pc tgt} {
     }
 }
 
-proc ::jitc::tcl::analyze::SetVar {P pc localTVar changedVar v t} {
+proc ::tjit::analyze::SetVar {P pc localTVar changedVar v t} {
     upvar 1 $localTVar localT $changedVar changed
     set old [dict get $localT $v]
     set new [joinVar $P $pc $old $t [VarName $P $v]]
     if {$new ne $old} { dict set localT $v $new; set changed 1 }
 }
 
-proc ::jitc::tcl::analyze::MarkU {ucacheVar v} {
+proc ::tjit::analyze::MarkU {ucacheVar v} {
     upvar 1 $ucacheVar ucache
     if {[K $v] eq "obj" && [HasA $v src]} { dict set ucache [A $v src] 1 }
 }
 
 # Which comparisons are statically typable (see docs/design.md §15)
-proc ::jitc::tcl::analyze::CompareKinds {P pc op x b} {
+proc ::tjit::analyze::CompareKinds {P pc op x b} {
     set kx [K $x]; set kb [K $b]
     if {$kx in {int double none num} && $kb in {int double none num}} return
     foreach {u w} [list $x $b $b $x] {
@@ -1556,8 +1556,8 @@ proc ::jitc::tcl::analyze::CompareKinds {P pc op x b} {
 # compile, or more than maxVariants per procedure, falls back to the
 # procedure itself.  The value is the same a Tcl caller would pass: a
 # computed number's string is its canonical form.
-set ::jitc::tcl::analyze::maxVariants 4
-proc ::jitc::tcl::analyze::Specialize {target argv registry} {
+set ::tjit::analyze::maxVariants 4
+proc ::tjit::analyze::Specialize {target argv registry} {
     variable variants; variable badVariants; variable maxVariants
     set base [lindex [split $target %] 0]
     if {$base ne $target} { return $target }
@@ -1585,7 +1585,7 @@ proc ::jitc::tcl::analyze::Specialize {target argv registry} {
     return $name
 }
 
-proc ::jitc::tcl::analyze::CallType {P pc target argv registry retTypes} {
+proc ::tjit::analyze::CallType {P pc target argv registry retTypes} {
     variable variants
     set T [expr {[dict exists $variants $target] ? [dict create sig [dict get $variants $target]] : [dict get $registry $target]}]
     set params [dict get $T sig params]
@@ -1625,28 +1625,28 @@ proc ::jitc::tcl::analyze::CallType {P pc target argv registry retTypes} {
     }
 }
 
-proc ::jitc::tcl::analyze::VarName {P idx} {
+proc ::tjit::analyze::VarName {P idx} {
     dict get [lindex [dict get $P bc vars] $idx] name
 }
 
-proc ::jitc::tcl::analyze::OpName {op} {
+proc ::tjit::analyze::OpName {op} {
     dict getdef {add + sub - mult * div / mod % expon ** bitand & bitor | bitxor ^
         lshift << rshift >> lt < gt > le <= ge >= eq == neq !=} $op $op
 }
 
-proc ::jitc::tcl::analyze::precheck {P} {
+proc ::tjit::analyze::precheck {P} {
     set bc [dict get $P bc]
 }
 
 # Analyse all procs of a module.  procs: fq -> P.  Returns fq -> info.
-proc ::jitc::tcl::analyze::module {procs registry} {
+proc ::tjit::analyze::module {procs registry} {
     variable deps {}    ;# name -> DepState, filled by resolve
     variable variants {}; variable badVariants {}
     set base [dict keys $procs]
     while 1 {
         try {
             set infos [Module $procs $registry]
-        } trap {JITC TCL VARIANT} {msg opts} {
+        } trap {TJIT VARIANT} {msg opts} {
             # a variant that does not compile: its callers call the procedure
             dict set badVariants $msg 1
             dict unset variants $msg
@@ -1661,7 +1661,7 @@ proc ::jitc::tcl::analyze::module {procs registry} {
     }
     return $infos
 }
-proc ::jitc::tcl::analyze::Module {procs registry} {
+proc ::tjit::analyze::Module {procs registry} {
     variable variants
     upvar 1 variantPs variantPs
     set variantPs {}
@@ -1769,26 +1769,26 @@ proc ::jitc::tcl::analyze::Module {procs registry} {
     return $infos
 }
 
-# Err for the module checks: in a variant, JITC TCL VARIANT (module drops it)
-proc ::jitc::tcl::analyze::MErr {P msg} {
+# Err for the module checks: in a variant, TJIT VARIANT (module drops it)
+proc ::tjit::analyze::MErr {P msg} {
     if {[dict exists $P variant]} {
-        return -code error -level 2 -errorcode {JITC TCL VARIANT} [dict get $P variant]
+        return -code error -level 2 -errorcode {TJIT VARIANT} [dict get $P variant]
     }
     tailcall Err $P -1 $msg
 }
 
 # run script in the caller; a compile error in a variant (P variant) is
-# raised as JITC TCL VARIANT with the variant's name (module drops it)
-proc ::jitc::tcl::analyze::Variant {P script} {
+# raised as TJIT VARIANT with the variant's name (module drops it)
+proc ::tjit::analyze::Variant {P script} {
     if {![dict exists $P variant]} { return [uplevel 1 $script] }
     try {
         uplevel 1 $script
-    } trap {JITC TCL COMPILE} {} {
-        return -code error -errorcode {JITC TCL VARIANT} [dict get $P variant]
+    } trap {TJIT COMPILE} {} {
+        return -code error -errorcode {TJIT VARIANT} [dict get $P variant]
     }
 }
 
-proc ::jitc::tcl::analyze::Used {info v} {
+proc ::tjit::analyze::Used {info v} {
     dict for {pc st} [dict get $info states] {
         if {[dict exists [lindex $st 1] $v]} { return 1 }
     }

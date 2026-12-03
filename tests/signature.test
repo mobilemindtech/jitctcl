@@ -1,7 +1,7 @@
 package require tcltest
 namespace import ::tcltest::*
 source [file join [file dirname [file normalize [info script]]] .. lib signature.tcl]
-namespace import ::jitc::tcl::sig::parse
+namespace import ::tjit::sig::parse
 
 proc sigsum {d} {
     # compact form: {name:type[=default] ...} ret procArgs

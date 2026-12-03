@@ -14,7 +14,7 @@ foreach r $rows {
         regsub {^(variable|parameter|operator|expr operand|argument of) \S+:?} $k {\1 X:} k
         regsub -all {"[^"]*" (used as a number)} $k {X \1} k
         regsub -all {\$\S+} $k {$X} k
-        regsub {(call to jit::proc) \S+} $k {\1 X} k
+        regsub {(call to tjit::proc) \S+} $k {\1 X} k
         dict incr reasons $k
     }
     if {$status in {cerror crash-guard}} { lappend cerr "$fq: [string range $detail 0 200]" }

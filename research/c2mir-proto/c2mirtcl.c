@@ -1,4 +1,4 @@
-/* c2mirtcl.c -- prototype backend for jitc::tcl on upstream MIR's c2mir
+/* c2mirtcl.c -- prototype backend for tjit on upstream MIR's c2mir
  *
  *   c2mir::compile code ?-O level? ?-lazy 0|1?   -> handle
  *   c2mir::bind cmdName handle symbol            creates a Tcl command
@@ -47,7 +47,7 @@ static MIR_NO_RETURN void OnMirError(MIR_error_type_t type, const char *fmt, ...
 
 /* unresolved imports, collected for the error message */
 static Tcl_Obj *missing = NULL;
-/* this extension: it carries the jitc::tcl runtime helpers (rt_impl.c,
+/* this extension: it carries the tjit runtime helpers (rt_impl.c,
  * compiled with gcc), which generated code calls; Tcl loads it with
  * RTLD_LOCAL, so RTLD_DEFAULT does not see them */
 static void *selfHandle = NULL;

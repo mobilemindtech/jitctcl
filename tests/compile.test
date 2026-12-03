@@ -112,55 +112,55 @@ test param-1.2 {bool parameter accepts Tcl booleans} {
     difftest bools {b:bool n:int} - {expr {$b ? $n : -$n}} {{1 5} {0 5} {yes 5} {false 5} {on 7}}
 } {}
 test param-1.3 {bad argument types raise the Tcl conversion error} -body {
-    namespace eval ::dt::pt { jit::proc pt {a:int} { expr {$a} } }
+    namespace eval ::dt::pt { tjit::proc pt {a:int} { expr {$a} } }
     list [catch {::dt::pt::pt abc} m] $m [catch {::dt::pt::pt 1.5} m] $m
 } -result {1 {expected integer but got "abc"} 1 {expected integer but got "1.5"}}
 test param-1.4 {wrong # args} -body {
-    namespace eval ::dt::wa { jit::proc wa {a:int {b:int 1}} { expr {$a+$b} } }
+    namespace eval ::dt::wa { tjit::proc wa {a:int {b:int 1}} { expr {$a+$b} } }
     list [catch {::dt::wa::wa} m] $m [catch {::dt::wa::wa 1 2 3} m] $m $::errorCode
 } -result {1 {wrong # args: should be "::dt::wa::wa a ?b?"} 1 {wrong # args: should be "::dt::wa::wa a ?b?"} {TCL WRONGARGS}}
 
-# ---------------------------------------------------------------- calls between jit::procs
+# ---------------------------------------------------------------- calls between tjit::procs
 test call-1.1 {recursion with inferred return type} {
     difftest fib {n:int} - { if {$n < 2} { return $n }; expr {[fib [expr {$n-1}]] + [fib [expr {$n-2}]]} } {{0} {1} {10} {20}}
 } {}
 test call-1.2 {mutual recursion, inferred return types} -body {
     namespace eval ::dt::eo {
-        jit::proc even {n:int} { if {$n == 0} { return 1 }; odd [expr {$n - 1}] }
-        jit::proc odd {n:int} { if {$n == 0} { return 0 }; even [expr {$n - 1}] }
+        tjit::proc even {n:int} { if {$n == 0} { return 1 }; odd [expr {$n - 1}] }
+        tjit::proc odd {n:int} { if {$n == 0} { return 0 }; even [expr {$n - 1}] }
     }
-    list [::dt::eo::even 10] [::dt::eo::odd 7] [::dt::eo::even 7] [jit::dump types ::dt::eo::odd]
+    list [::dt::eo::even 10] [::dt::eo::odd 7] [::dt::eo::even 7] [tjit::dump types ::dt::eo::odd]
 } -result {1 1 0 {return int variables {n int}}}
 test call-1.3 {int argument passed to double parameter, defaults filled in} -body {
     namespace eval ::dt::cv {
-        jit::proc half {x:double {d:double 2.0}} { expr {$x / $d} }
-        jit::proc use {n:int} { expr {[half $n] + [half $n 4]} }
+        tjit::proc half {x:double {d:double 2.0}} { expr {$x / $d} }
+        tjit::proc use {n:int} { expr {[half $n] + [half $n 4]} }
     }
     ::dt::cv::use 6
 } -result 4.5
 test call-1.4 {errors propagate from callee} -body {
     namespace eval ::dt::ep {
-        jit::proc inner {a:int} { expr {10 / $a} }
-        jit::proc outer {a:int} { expr {[inner $a] + 1} }
+        tjit::proc inner {a:int} { expr {10 / $a} }
+        tjit::proc outer {a:int} { expr {[inner $a] + 1} }
     }
     list [::dt::ep::outer 5] [catch {::dt::ep::outer 0} m] $m $::errorCode
 } -result {3 1 {divide by zero} {ARITH DIVZERO {divide by zero}}}
 test call-1.5 {runaway recursion is an error, not a crash} -body {
-    namespace eval ::dt::rr { jit::proc down {n:int} { down [expr {$n + 1}] } -types {-> int} }
+    namespace eval ::dt::rr { tjit::proc down {n:int} { down [expr {$n + 1}] } -types {-> int} }
     list [catch {::dt::rr::down 0} m] $m $::errorCode
 } -result {1 {too many nested evaluations (infinite loop?)} {TCL LIMIT STACK}}
 test call-1.6 {void return} -body {
-    namespace eval ::dt::vr { jit::proc nothing {a:int} void { set x [expr {$a * 2}] } }
+    namespace eval ::dt::vr { tjit::proc nothing {a:int} void { set x [expr {$a * 2}] } }
     list [::dt::vr::nothing 3] [catch {::dt::vr::nothing x}]
 } -result {{} 1}
 
 # ---------------------------------------------------------------- deliberate divergences (documented)
 test div-1.1 {integer overflow is an error instead of a bignum} -body {
-    namespace eval ::dt::ov { jit::proc ov {a:int} { expr {$a * $a} } }
+    namespace eval ::dt::ov { tjit::proc ov {a:int} { expr {$a * $a} } }
     list [::dt::ov::ov 3037000499] [catch {::dt::ov::ov 3037000500} m] $m $::errorCode
-} -result {9223372030926249001 1 {integer overflow in jit::proc (value does not fit in 64 bits)} {JITC TCL OVERFLOW}}
+} -result {9223372030926249001 1 {integer overflow in tjit::proc (value does not fit in 64 bits)} {TJIT OVERFLOW}}
 test div-1.2 {typed parameters are normalised on entry} -body {
-    namespace eval ::dt::nm { jit::proc nm {x:double} { return $x } }
+    namespace eval ::dt::nm { tjit::proc nm {x:double} { return $x } }
     ::dt::nm::nm 3
 } -result 3.0
 
@@ -176,11 +176,11 @@ test err-1.2 {possibly unset variable: checked at run time, like Tcl} {
 } {}
 test err-1.3 {construct from a later phase} {
     compileError fe {s:string} { set d [dict create a 1]; return [dict get $d a] }
-} {{JITC TCL COMPILE} {jit::proc ::ce::fe::fe: dict operations (planned) is not supported yet
+} {{TJIT COMPILE} {tjit::proc ::ce::fe::fe: dict operations (planned) is not supported yet
     at line 1: dict create a 1}}
 test err-1.4 {call out to Tcl with -strict} {
     compileError out {n:int} { puts $n; return $n } -strict
-} {{JITC TCL COMPILE} {jit::proc ::ce::out::out: call out to Tcl command "puts" is not allowed with -strict
+} {{TJIT COMPILE} {tjit::proc ::ce::out::out: call out to Tcl command "puts" is not allowed with -strict
     at line 1: puts $n}}
 test err-1.5 {untyped parameter used as a number} {
     difftest untyped {n} - { expr {$n + 1} } {{1} {1.5} {0x10} {abc} {""} {{1 2}} {nan} {1e400}}
@@ -190,32 +190,32 @@ test err-1.6 {numbers and strings in one variable} {
 } {}
 test err-1.7 {switch with escaped patterns as separate words is not compiled by Tcl} {
     compileError ctch {s:string} { switch -- $s "\t" { return tab } default { return other } }
-} {{JITC TCL COMPILE} {jit::proc ::ce::ctch::ctch: this switch was not compiled by Tcl (patterns with backslash escapes such as "\t", given as separate words or with -matchvar/-indexvar); put the patterns and bodies in one braced list, or use if/elseif
+} {{TJIT COMPILE} {tjit::proc ::ce::ctch::ctch: this switch was not compiled by Tcl (patterns with backslash escapes such as "\t", given as separate words or with -matchvar/-indexvar); put the patterns and bodies in one braced list, or use if/elseif
     at line 1: switch -- $s "\t" { return tab } default { return other }}}
 test err-1.8 {declared int but returns double} {
     compileError rdbl {n:int} int { expr {$n / 2.0} }
-} {{JITC TCL COMPILE} {jit::proc ::ce::rdbl::rdbl: declared to return int but returns double}}
+} {{TJIT COMPILE} {tjit::proc ::ce::rdbl::rdbl: declared to return int but returns double}}
 
 # ---------------------------------------------------------------- lifecycle
 test life-1.1 {lazy compile and redefinition} -body {
-    namespace eval ::dt::lc { jit::proc v {} int { return 1 } }
+    namespace eval ::dt::lc { tjit::proc v {} int { return 1 } }
     set a [::dt::lc::v]
-    set s1 [dict get $::jitc::tcl::modules ::dt::lc state]
-    namespace eval ::dt::lc { jit::proc v {} int { return 2 } }
-    set s2 [dict get $::jitc::tcl::modules ::dt::lc state]
+    set s1 [dict get $::tjit::modules ::dt::lc state]
+    namespace eval ::dt::lc { tjit::proc v {} int { return 2 } }
+    set s2 [dict get $::tjit::modules ::dt::lc state]
     list $a $s1 $s2 [::dt::lc::v]
 } -result {1 compiled stubs 2}
 test life-1.2 {-onfail interp falls back to Tcl} -body {
-    jit::configure -onfail interp
-    namespace eval ::dt::of { jit::proc of {s:string} { switch -- $s "\t" { return 1 }; string length $s } }
+    tjit::configure -onfail interp
+    namespace eval ::dt::of { tjit::proc of {s:string} { switch -- $s "\t" { return 1 }; string length $s } }
     set r [::dt::of::of hello]
-    jit::configure -onfail error
-    list $r [dict get $::jitc::tcl::modules ::dt::of state]
+    tjit::configure -onfail error
+    list $r [dict get $::tjit::modules ::dt::of state]
 } -match glob -errorOutput "*not compiled, running interpreted*" -result {5 interp}
 test life-1.3 {-enable 0 defines plain procs} -body {
-    jit::configure -enable 0
-    namespace eval ::dt::en { jit::proc en {a:int {b:int 2}} { expr {$a * $b} } }
-    jit::configure -enable 1
+    tjit::configure -enable 0
+    namespace eval ::dt::en { tjit::proc en {a:int {b:int 2}} { expr {$a * $b} } }
+    tjit::configure -enable 1
     list [::dt::en::en 21] [info args ::dt::en::en]
 } -result {42 {a b}}
 
@@ -241,7 +241,7 @@ test swesc-1.1 {switch with escaped patterns in a braced list: rewritten as if/e
         proc nested {a b} { switch -- $a {"\{" { switch -- $b {"\}" {return both} default {return first}} } default {return none}} }
     }
     namespace eval ::swi $defs
-    namespace eval ::swj [string map {"proc " "jit::proc "} $defs]
+    namespace eval ::swj [string map {"proc " "tjit::proc "} $defs]
     set bad {}
     foreach c [list [list lex "a{ b}\t\\cqzz"] [list gl "*x"] [list gl "a\tz"] [list gl bx] [list gl zz] [list rx 123] [list rx abc] [list rx "?"] \
                    [list last "\n"] [list last x] [list last y] [list nested "\{" "\}"] [list nested "\{" x] [list nested x x]] {
@@ -249,23 +249,23 @@ test swesc-1.1 {switch with escaped patterns in a braced list: rewritten as if/e
         set b [list [catch {::swj::[lindex $c 0] {*}[lrange $c 1 end]} m] $m]
         if {$a ne $b} { lappend bad $c $a $b }
     }
-    list $bad [lmap p {gl rx last nested} {dict get [jit::report ::swj::$p] escapes}]
+    list $bad [lmap p {gl rx last nested} {dict get [tjit::report ::swj::$p] escapes}]
 } -result {{} {0 0 0 0}}
 
-test memtime-1.1 {jit::memtime: time and allocations, script in the caller's frame} -constraints {} -body {
-    proc ::mtp {} { set x 3; set r [jit::memtime { incr x } 5]; list $x [dict exists $r us] }
-    set r [jit::memtime {set l {}; for {set i 0} {$i < 100} {incr i} { lappend l "x$i" }} 3]
-    list [::mtp] [expr {![dict exists $r allocs] || [dict get $r allocs] > 100}] [catch {jit::memtime {error boom}} m] $m
+test memtime-1.1 {tjit::memtime: time and allocations, script in the caller's frame} -constraints {} -body {
+    proc ::mtp {} { set x 3; set r [tjit::memtime { incr x } 5]; list $x [dict exists $r us] }
+    set r [tjit::memtime {set l {}; for {set i 0} {$i < 100} {incr i} { lappend l "x$i" }} 3]
+    list [::mtp] [expr {![dict exists $r allocs] || [dict get $r allocs] > 100}] [catch {tjit::memtime {error boom}} m] $m
 } -result {{8 1} 1 1 boom}
 
-testConstraint perfmapOk [expr {[info commands ::jtmir::perfmap] ne "" && $tcl_platform(os) eq "Linux" && [dict get $::jitc::tcl::config -backend] eq "mir"}]
-test perfmap-1.1 {jit::configure -perfmap: compiled functions named in /tmp/perf-PID.map} -constraints perfmapOk -body {
+testConstraint perfmapOk [expr {[info commands ::jtmir::perfmap] ne "" && $tcl_platform(os) eq "Linux" && [dict get $::tjit::config -backend] eq "mir"}]
+test perfmap-1.1 {tjit::configure -perfmap: compiled functions named in /tmp/perf-PID.map} -constraints perfmapOk -body {
     set f /tmp/perf-[pid].map
     set had [file exists $f]
-    jit::configure -perfmap 1
-    namespace eval ::pmt { jit::proc sq {x:int} { expr {$x * $x} } }
+    tjit::configure -perfmap 1
+    namespace eval ::pmt { tjit::proc sq {x:int} { expr {$x * $x} } }
     ::pmt::sq 3
-    jit::configure -perfmap 0
+    tjit::configure -perfmap 0
     set h [open $f]; set d [read $h]; close $h
     if {!$had} { file delete $f }
     list [regexp {(?n)^[0-9a-f]+ [0-9a-f]+ ::pmt::sq$} $d] [regexp {(?n)^[0-9a-f]+ [0-9a-f]+ ::pmt::sq \(entry\)$} $d]

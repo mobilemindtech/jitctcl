@@ -43,17 +43,17 @@ test out-1.7 {unknown command} {
     difftest o7 {n:int} - { return [nosuch $n] } [each {1}]
 } {}
 test out-1.8 {break out of a called command is an error} -body {
-    namespace eval ::dt::o8 { jit::proc o8 {} string { return [::dt::brk] } }
+    namespace eval ::dt::o8 { tjit::proc o8 {} string { return [::dt::brk] } }
     ::dt::o8::o8
 } -returnCodes error -result {invoked "break" outside of a loop}
 test out-1.9 {upvar/uplevel in the callee land in a throwaway frame} -body {
-    namespace eval ::dt::o9 { jit::proc o9 {} { return [::dt::up] } }
+    namespace eval ::dt::o9 { tjit::proc o9 {} { return [::dt::up] } }
     proc ::dt::o9::caller {} { set lvl [::dt::o9::o9]; list $lvl [info exists leaked] }
     ::dt::o9::caller
 } -result {2 0}
-test out-1.10 {jit::report lists the calls out} -body {
-    namespace eval ::dt::rp { jit::proc rp {s:string} { set u [::dt::upper $s]; return [lsort [list $u !]] } }
-    jit::report ::dt::rp::rp
+test out-1.10 {tjit::report lists the calls out} -body {
+    namespace eval ::dt::rp { tjit::proc rp {s:string} { set u [::dt::upper $s]; return [lsort [list $u !]] } }
+    tjit::report ::dt::rp::rp
 } -result {module ::dt::rp return obj calls {{line 1 kind tcl command ::dt::upper} {line 1 kind tcl command lsort}} escapes 2}
 
 # ---------------------------------------------------------------- frame commands
@@ -67,9 +67,9 @@ test frame-1.1 {commands that need the calling frame are rejected} {
         lappend r [lindex [split [lindex [compileError fr[llength $r] {} $body] 1] \n] 0]
     }
     join $r \n
-} {jit::proc ::ce::fr0::fr0: "if" works on variables or scripts of the calling frame (jit::proc variables live in C, not in a Tcl frame)
-jit::proc ::ce::fr1::fr1: "info vars" inspects the calling frame, which a jit::proc does not have (jit::proc variables live in C, not in a Tcl frame)
-jit::proc ::ce::fr2::fr2: "while" works on variables or scripts of the calling frame (jit::proc variables live in C, not in a Tcl frame)}
+} {tjit::proc ::ce::fr0::fr0: "if" works on variables or scripts of the calling frame (tjit::proc variables live in C, not in a Tcl frame)
+tjit::proc ::ce::fr1::fr1: "info vars" inspects the calling frame, which a tjit::proc does not have (tjit::proc variables live in C, not in a Tcl frame)
+tjit::proc ::ce::fr2::fr2: "while" works on variables or scripts of the calling frame (tjit::proc variables live in C, not in a Tcl frame)}
 test frame-1.2 {value forms are allowed} {
     difftest fv {s:string} - {
         list [regexp -inline {(b+)} $s] [regsub -all {b+} $s B] [scan "12 ab" "%d %s"]
@@ -77,61 +77,61 @@ test frame-1.2 {value forms are allowed} {
 } {}
 test frame-1.3 {-strict rejects calls out} {
     compileError st {s:string} { return [lsort $s] } -strict
-} {{JITC TCL COMPILE} {jit::proc ::ce::st::st: call out to Tcl command "lsort" is not allowed with -strict
+} {{TJIT COMPILE} {tjit::proc ::ce::st::st: call out to Tcl command "lsort" is not allowed with -strict
     at line 1: lsort $s}}
 
 # ---------------------------------------------------------------- modules
 test mod-1.1 {cross-module call converts to the declared return type} -body {
-    namespace eval ::dt::ma { jit::proc g {n:int} int { expr {$n * 2} } }
-    namespace eval ::dt::mb { jit::proc k {n:int} int { expr {[::dt::ma::g $n] + 100} } }
-    list [::dt::mb::k 5] [dict get [jit::report ::dt::mb::k] calls]
+    namespace eval ::dt::ma { tjit::proc g {n:int} int { expr {$n * 2} } }
+    namespace eval ::dt::mb { tjit::proc k {n:int} int { expr {[::dt::ma::g $n] + 100} } }
+    list [::dt::mb::k 5] [dict get [tjit::report ::dt::mb::k] calls]
 } -result {110 {{line 1 kind module command ::dt::ma::g}}}
-test mod-1.2 {redefining a jit::proc recompiles its callers in other modules} -body {
-    namespace eval ::dt::mc { jit::proc p {n:int} int { expr {$n + 1} } }
-    namespace eval ::dt::md { jit::proc q {n:int} int { expr {[::dt::mc::p $n] * 2} } }
+test mod-1.2 {redefining a tjit::proc recompiles its callers in other modules} -body {
+    namespace eval ::dt::mc { tjit::proc p {n:int} int { expr {$n + 1} } }
+    namespace eval ::dt::md { tjit::proc q {n:int} int { expr {[::dt::mc::p $n] * 2} } }
     set r [::dt::md::q 1]
-    namespace eval ::dt::mc { jit::proc p {n:int} double { expr {$n + 0.5} } }
-    lappend r [dict get $::jitc::tcl::modules ::dt::md state]
-    namespace eval ::dt::md { jit::proc q {n:int} double { expr {[::dt::mc::p $n] * 2} } }
+    namespace eval ::dt::mc { tjit::proc p {n:int} double { expr {$n + 0.5} } }
+    lappend r [dict get $::tjit::modules ::dt::md state]
+    namespace eval ::dt::md { tjit::proc q {n:int} double { expr {[::dt::mc::p $n] * 2} } }
     lappend r [::dt::md::q 1]
 } -result {4 stubs 3.0}
 
 # ---------------------------------------------------------------- invalidation
-test inv-1.1 {proc over a jit::proc takes it out of jit control} -body {
+test inv-1.1 {proc over a tjit::proc takes it out of jit control} -body {
     namespace eval ::dt::ia {
-        jit::proc g {n:int} int { expr {$n * 2} }
-        jit::proc h {n:int} { return "h[g $n]" }
+        tjit::proc g {n:int} int { expr {$n * 2} }
+        tjit::proc h {n:int} { return "h[g $n]" }
     }
     set r [::dt::ia::h 5]
     proc ::dt::ia::g {n} { expr {$n * 10} }
-    lappend r [dict exists $::jitc::tcl::registry ::dt::ia::g] [::dt::ia::h 5]
+    lappend r [dict exists $::tjit::registry ::dt::ia::g] [::dt::ia::h 5]
 } -result {h10 0 h50}
-test inv-1.2 {renaming a compiled jit::proc keeps it working} -body {
-    namespace eval ::dt::ib { jit::proc f {n:int} int { expr {$n + 1} } }
+test inv-1.2 {renaming a compiled tjit::proc keeps it working} -body {
+    namespace eval ::dt::ib { tjit::proc f {n:int} int { expr {$n + 1} } }
     set r [::dt::ib::f 1]
     rename ::dt::ib::f ::dt::ib::f2
-    lappend r [::dt::ib::f2 1] [dict exists $::jitc::tcl::registry ::dt::ib::f]
+    lappend r [::dt::ib::f2 1] [dict exists $::tjit::registry ::dt::ib::f]
 } -result {2 2 0}
 test inv-1.3 {renaming a stub turns it into the plain proc} -body {
-    namespace eval ::dt::ic { jit::proc f {n:int} int { expr {$n + 1} } }
+    namespace eval ::dt::ic { tjit::proc f {n:int} int { expr {$n + 1} } }
     rename ::dt::ic::f ::dt::ic::f2
     list [::dt::ic::f2 1] [string trim [info body ::dt::ic::f2]]
 } -result {2 {expr {$n + 1}}}
 test inv-1.4 {deleting one proc recompiles the rest of the module} -body {
     namespace eval ::dt::id {
-        jit::proc a {n:int} int { expr {$n + 1} }
-        jit::proc b {n:int} int { expr {$n * 3} }
+        tjit::proc a {n:int} int { expr {$n + 1} }
+        tjit::proc b {n:int} int { expr {$n * 3} }
     }
     set r [::dt::id::b 2]
     rename ::dt::id::a {}
-    lappend r [dict get $::jitc::tcl::modules ::dt::id procs] [::dt::id::b 2] \
-        [dict get $::jitc::tcl::modules ::dt::id state]
+    lappend r [dict get $::tjit::modules ::dt::id procs] [::dt::id::b 2] \
+        [dict get $::tjit::modules ::dt::id state]
 } -result {6 ::dt::id::b 6 compiled}
 test inv-1.5 {namespace delete drops the module's procs} -body {
-    namespace eval ::dt::ie { jit::proc a {n:int} int { expr {$n + 1} } }
+    namespace eval ::dt::ie { tjit::proc a {n:int} int { expr {$n + 1} } }
     ::dt::ie::a 1
     namespace delete ::dt::ie
-    list [dict exists $::jitc::tcl::registry ::dt::ie::a] [dict get $::jitc::tcl::modules ::dt::ie procs]
+    list [dict exists $::tjit::registry ::dt::ie::a] [dict get $::tjit::modules ::dt::ie procs]
 } -result {0 {}}
 
 # ---------------------------------------------------------------- opcode fallback
@@ -194,7 +194,7 @@ test fb-1.8 {clock seconds as an int} {
 } {}
 test fb-1.9 {-strict rejects opcodes without C code} {
     compileError fbs {s:string} { string trim $s } -strict
-} {{JITC TCL COMPILE} {jit::proc ::ce::fbs::fbs: "strtrim" (no C translation yet, runs ::tcl::string::trim) is not allowed with -strict
+} {{TJIT COMPILE} {tjit::proc ::ce::fbs::fbs: "strtrim" (no C translation yet, runs ::tcl::string::trim) is not allowed with -strict
     at line 1: string trim $s}}
 # ---------------------------------------------------------------- args
 test args-1.1 {args collects the remaining words as a list} {
@@ -207,24 +207,24 @@ test args-1.3 {args alone, iterated} {
     difftest va3 {args} - { set s 0; foreach x $args { incr s [string length $x] }; return $s } {{} {a} {a bb ccc}}
 } {}
 test args-1.4 {wrong # args message like Tcl's} -body {
-    namespace eval ::dt::va4 { jit::proc va4 {a {b 1} args} { return $a } }
+    namespace eval ::dt::va4 { tjit::proc va4 {a {b 1} args} { return $a } }
     ::dt::va4::va4
 } -returnCodes error -result {wrong # args: should be "::dt::va4::va4 a ?b? ?arg ...?"}
 test args-1.5 {direct calls pack the extra words into a list} -body {
     namespace eval ::dt::va5 {
-        jit::proc sum {args} int { set s 0; foreach x $args { set s [expr {$s + int($x)}] }; return $s }
-        jit::proc echo {args} { return $args }
-        jit::proc use {n:int d:double c:char} { list [sum] [sum $n] [sum 1 2 $n] [echo $d $c "a b"] }
+        tjit::proc sum {args} int { set s 0; foreach x $args { set s [expr {$s + int($x)}] }; return $s }
+        tjit::proc echo {args} { return $args }
+        tjit::proc use {n:int d:double c:char} { list [sum] [sum $n] [sum 1 2 $n] [echo $d $c "a b"] }
     }
-    list [::dt::va5::use 4 1.5 z] [lsort -unique [lmap c [dict get [jit::report ::dt::va5::use] calls] {dict get $c kind}]]
+    list [::dt::va5::use 4 1.5 z] [lsort -unique [lmap c [dict get [tjit::report ::dt::va5::use] calls] {dict get $c kind}]]
 } -result {{0 4 7 {1.5 z {a b}}} direct}
 test args-1.6 {too few words in a direct call to a variadic proc} -body {
     namespace eval ::ce::va6 {
-        jit::proc f {a b args} { return $a }
-        jit::proc g {} { f 1 }
+        tjit::proc f {a b args} { return $a }
+        tjit::proc g {} { f 1 }
     }
-    jit::compile ::ce::va6
-} -returnCodes error -result {jit::proc ::ce::va6::g: wrong # args in call to ::ce::va6::f (expected 2.., got 1)
+    tjit::compile ::ce::va6
+} -returnCodes error -result {tjit::proc ::ce::va6::g: wrong # args in call to ::ce::va6::f (expected 2.., got 1)
     at line 1: f 1}
 
 # ---------------------------------------------------------------- catch / try
@@ -244,9 +244,9 @@ test catch-1.2 {catch in loops, break and continue caught as codes 3 and 4, nest
     lappend r [difftest c7 {l:list} - { set r {}; foreach x $l { lappend r [catch { list [string toupper $x] [string repeat $x 3] [boom $x] } m] $m }; return $r } {{{a e}}}]
     string trim [join $r ""]
 } {}
-test catch-1.3 {errors of a direct call between jit::procs are caught} -body {
-    namespace eval ::dc { jit::proc inner {x} { if {$x eq "e"} { error "inner $x" }; return "in $x" } }
-    namespace eval ::dc { jit::proc outer {l:list} { set r {}; foreach x $l { lappend r [catch {inner $x} m] $m }; return $r } }
+test catch-1.3 {errors of a direct call between tjit::procs are caught} -body {
+    namespace eval ::dc { tjit::proc inner {x} { if {$x eq "e"} { error "inner $x" }; return "in $x" } }
+    namespace eval ::dc { tjit::proc outer {l:list} { set r {}; foreach x $l { lappend r [catch {inner $x} m] $m }; return $r } }
     ::dc::outer {a e b}
 } -result {0 {in a} 1 {inner e} 0 {in b}}
 test try-1.1 {try: on error, trap, on ok, on break, finally} {
@@ -267,11 +267,11 @@ test try-1.2 {return -options / -code with computed values; dict set on a local}
     string trim [join $r ""]
 } {}
 
-# ---------------------------------------------------------------- jit::tcl (escape hatch)
-test hatch-1.1 {jit::tcl runs a script interpreted, with the listed locals} {
+# ---------------------------------------------------------------- tjit::tcl (escape hatch)
+test hatch-1.1 {tjit::tcl runs a script interpreted, with the listed locals} {
     difftest h1 {s:string} - {
         set n [string length $s]
-        jit::tcl {s count} {
+        tjit::tcl {s count} {
             foreach c [split $s ""] { incr tmp($c) }
             set count [array size tmp]
         }
@@ -280,17 +280,17 @@ test hatch-1.1 {jit::tcl runs a script interpreted, with the listed locals} {
 } {}
 test hatch-1.2 {variables inferred from the script; written back} {
     set r {}
-    lappend r [difftest h2 {s:string} - { set x 5; set r [jit::tcl { subst {x=$x s=$s} }]; list $r } {{abc}}]
-    lappend r [difftest h3 {l:list} - { set total 0; foreach v $l { jit::tcl { set total [expr {$total + $v}] } }; return $total } {{{1 2 3.5}}}]
-    lappend r [difftest h4 {} - { jit::tcl { error "inside" } } {{}}]
+    lappend r [difftest h2 {s:string} - { set x 5; set r [tjit::tcl { subst {x=$x s=$s} }]; list $r } {{abc}}]
+    lappend r [difftest h3 {l:list} - { set total 0; foreach v $l { tjit::tcl { set total [expr {$total + $v}] } }; return $total } {{{1 2 3.5}}}]
+    lappend r [difftest h4 {} - { tjit::tcl { error "inside" } } {{}}]
     string trim [join $r ""]
 } {}
-test hatch-1.3 {return inside jit::tcl is refused at run time} -body {
-    namespace eval ::hx { jit::proc f {} { jit::tcl { return 1 } } }
+test hatch-1.3 {return inside tjit::tcl is refused at run time} -body {
+    namespace eval ::hx { tjit::proc f {} { tjit::tcl { return 1 } } }
     ::hx::f
-} -returnCodes error -result {return inside jit::tcl is not supported}
-test hatch-1.4 {outside a jit::proc it runs in the caller's frame} -body {
-    proc ::plainh {} { set a 1; jit::tcl {incr a}; return $a }
+} -returnCodes error -result {return inside tjit::tcl is not supported}
+test hatch-1.4 {outside a tjit::proc it runs in the caller's frame} -body {
+    proc ::plainh {} { set a 1; tjit::tcl {incr a}; return $a }
     ::plainh
 } -result 2
 
@@ -316,13 +316,13 @@ test misc-1.3 {rand/srand through Tcl; namespace which in the proc's namespace} 
     string trim [join $r ""]
 } {}
 test misc-1.4 {info level 0, info level, info level -1} -body {
-    namespace eval ::il { jit::proc me {a b:int args} { list [info level 0] [info level] [info level -1] } }
+    namespace eval ::il { tjit::proc me {a b:int args} { list [info level 0] [info level] [info level -1] } }
     proc ::il::caller {x} { ::il::me $x 2 p q }
     ::il::caller zz
 } -result {{::il::me zz 2 p q} 2 {::il::caller zz}}
 test misc-1.5 {variable with a computed namespace} -body {
     namespace eval ::ini::h1 { variable sections {a b} }
-    namespace eval ::ini { jit::proc sec {fh} { variable ::ini::${fh}::sections; return $sections } }
+    namespace eval ::ini { tjit::proc sec {fh} { variable ::ini::${fh}::sections; return $sections } }
     ::ini::sec h1
 } -result {a b}
 
@@ -348,7 +348,7 @@ test frame-1.1 {a command called out runs from a frame of the proc's namespace, 
     namespace eval ::fr {
         proc helper {} { uplevel 1 {set leaked 1}; namespace current }
         proc ::helper {} { return global }
-        jit::proc f {} { list [helper] [info exists leaked] }
+        tjit::proc f {} { list [helper] [info exists leaked] }
     }
     proc ::frcaller {} { list [::fr::f] [info exists leaked] }
     ::frcaller
@@ -363,14 +363,14 @@ test out-2.1 {values passed to commands are shared, as on Tcl's stack: literals 
 
 test inline-1.1 {-inline / -noinline: same results, and the C says how each proc is called} -body {
     namespace eval ::inl {
-        jit::proc sq {x:int} int { expr {$x * $x} } -inline
-        jit::proc cube {x:int} int { expr {$x * [sq $x]} } -noinline
-        jit::proc fact {n:int} int { if {$n < 2} { return 1 }; expr {$n * [fact [expr {$n - 1}]]} } -inline
-        jit::proc ev {n:int} int { if {$n == 0} { return 1 }; od [expr {$n - 1}] } -inline
-        jit::proc od {n:int} int { if {$n == 0} { return 0 }; ev [expr {$n - 1}] } -inline
-        jit::proc run {n:int} { list [sq $n] [cube $n] [fact $n] [ev $n] [od $n] }
+        tjit::proc sq {x:int} int { expr {$x * $x} } -inline
+        tjit::proc cube {x:int} int { expr {$x * [sq $x]} } -noinline
+        tjit::proc fact {n:int} int { if {$n < 2} { return 1 }; expr {$n * [fact [expr {$n - 1}]]} } -inline
+        tjit::proc ev {n:int} int { if {$n == 0} { return 1 }; od [expr {$n - 1}] } -inline
+        tjit::proc od {n:int} int { if {$n == 0} { return 0 }; ev [expr {$n - 1}] } -inline
+        tjit::proc run {n:int} { list [sq $n] [cube $n] [fact $n] [ev $n] [od $n] }
     }
-    set c [jit::dump c ::inl::run]
+    set c [tjit::dump c ::inl::run]
     list [::inl::run 5] [::inl::run 10] \
         [regexp {always_inline\)\) int JT0\(} $c] [regexp {JTp1\(} $c] [regexp {static inline int JT2\(} $c] \
         [regexp {static inline int JT3\(} $c] [regexp {static inline int JT4\(} $c]
@@ -400,23 +400,23 @@ test spec-1.1 {variants by argument types: same results as Tcl} -body {
     specRun ::spj
     foreach p [info procs ::spj::*] {
         set al [lmap a [info args $p] {set a}]
-        namespace eval ::spj [list jit::proc [namespace tail $p] $al [info body $p]]
+        namespace eval ::spj [list tjit::proc [namespace tail $p] $al [info body $p]]
     }
     list [::spj::run 10] [expr {[::spj::run 10] eq [::spi::run 10]}] [::spi::run 10]
 } -match glob -result {* 1 *}
 
 test spec-1.2 {the variants are in the C: run calls sq%int with a native int} -body {
-    set c [jit::dump c ::spj::run]
+    set c [tjit::dump c ::spj::run]
     list [regexp {/\* ::spj::sq%int \*/} $c] [regexp {/\* ::spj::grow%int \*/} $c] [regexp {/\* ::spj::half%double \*/} $c] \
-        [lsort -unique [lmap c [dict get [jit::report ::spj::run] calls] {dict get $c command}]]
+        [lsort -unique [lmap c [dict get [tjit::report ::spj::run] calls] {dict get $c command}]]
 } -result {1 1 1 {::spj::fib ::spj::grow ::spj::half ::spj::lit ::spj::sq ::spj::str}}
 
 test spec-1.3 {a variant that does not compile falls back to the procedure} -body {
     namespace eval ::spk {}
     # incr of a double variable is refused; of an untyped one, checked when run
-    jit::proc ::spk::bump {d} { incr d; return $d }
-    jit::proc ::spk::g {n:int} { list [catch {bump [expr {$n * 0.5}]} m] $m [bump $n] }
-    list [::spk::g 3] [regexp {spk::bump%double} [jit::dump c ::spk::g]] [regexp {spk::bump%int} [jit::dump c ::spk::g]]
+    tjit::proc ::spk::bump {d} { incr d; return $d }
+    tjit::proc ::spk::g {n:int} { list [catch {bump [expr {$n * 0.5}]} m] $m [bump $n] }
+    list [::spk::g 3] [regexp {spk::bump%double} [tjit::dump c ::spk::g]] [regexp {spk::bump%int} [tjit::dump c ::spk::g]]
 } -result {{1 {expected integer but got "1.5"} 4} 0 1}
 
 test rcode-1.1 {return -code/-level between direct calls: same codes, results and error codes as Tcl} -body {
@@ -436,23 +436,23 @@ test rcode-1.1 {return -code/-level between direct calls: same codes, results an
         proc caught {} { list [catch {return -code break} m] [catch {return -level 2 x} m o] [dict get $o -level] }
     }
     namespace eval ::rci $defs
-    namespace eval ::rcj [string map {"proc " "jit::proc "} $defs]
+    namespace eval ::rcj [string map {"proc " "tjit::proc "} $defs]
     set bad {}
     foreach c {{caller 2} {caller 5} usebrk usecust catcher userret useerr inloop caught cust brk {up2 7}} {
         set a [list [catch {::rci::[lindex $c 0] {*}[lrange $c 1 end]} m o] $m [dict getdef $o -errorcode -]]
         set b [list [catch {::rcj::[lindex $c 0] {*}[lrange $c 1 end]} m o] $m [dict getdef $o -errorcode -]]
         if {$a ne $b} { lappend bad $c $a $b }
     }
-    list $bad [dict get [lindex [dict get [jit::report ::rcj::caller] calls] 0] kind]
+    list $bad [dict get [lindex [dict get [tjit::report ::rcj::caller] calls] 0] kind]
 } -result {{} direct}
 
 test rcode-1.2 {a call that may return -code break inside a loop is refused} -body {
     namespace eval ::rck {
-        jit::proc brk {} { return -code break }
-        jit::proc lp {} { set n 0; foreach i {1 2 3} { incr n; brk }; return $n }
+        tjit::proc brk {} { return -code break }
+        tjit::proc lp {} { set n 0; foreach i {1 2 3} { incr n; brk }; return $n }
     }
     list [catch {::rck::lp} m] [lindex [split $m \n] 0]
-} -result {1 {jit::proc ::rck::lp: ::rck::brk may return -code break, inside a loop}}
+} -result {1 {tjit::proc ::rck::lp: ::rck::brk may return -code break, inside a loop}}
 
 test tail-1.1 {tailcall: same results as Tcl (itself as a loop, other procedures, other commands, {*})} -body {
     set defs {
@@ -468,7 +468,7 @@ test tail-1.1 {tailcall: same results as Tcl (itself as a loop, other procedures
         proc tup {} { set y 9; tailcall uplevel 1 {incr y 10} }
     }
     namespace eval ::tci $defs
-    namespace eval ::tcj [string map {"proc " "jit::proc "} $defs]
+    namespace eval ::tcj [string map {"proc " "tjit::proc "} $defs]
     # the caller of tup, whose frame uplevel 1 from it must not reach
     proc ::tci::wrap {} { set y 1; tup; return $y }
     proc ::tcj::wrap {} { set y 1; tup; return $y }
@@ -481,22 +481,22 @@ test tail-1.1 {tailcall: same results as Tcl (itself as a loop, other procedures
     set bad
 } -result {}
 
-testConstraint mirBackend [expr {[dict get $::jitc::tcl::config -backend] eq "mir"}]
-test tail-1.2 {a tailcall chain of any length, also under a direct call between jit::procs} -constraints mirBackend -body {
+testConstraint mirBackend [expr {[dict get $::tjit::config -backend] eq "mir"}]
+test tail-1.2 {a tailcall chain of any length, also under a direct call between tjit::procs} -constraints mirBackend -body {
     namespace eval ::tck {
-        jit::proc ev {n:int} int { if {$n == 0} { return 1 }; tailcall od [expr {$n-1}] }
-        jit::proc od {n:int} int { if {$n == 0} { return 0 }; tailcall ev [expr {$n-1}] }
-        jit::proc use {n:int} { set r [ev $n]; return [list $r [expr {$r + 1}]] }
-        jit::proc loop {n:int acc:int} int { if {$n == 0} { return $acc }; tailcall loop [expr {$n-1}] [expr {$acc+1}] }
+        tjit::proc ev {n:int} int { if {$n == 0} { return 1 }; tailcall od [expr {$n-1}] }
+        tjit::proc od {n:int} int { if {$n == 0} { return 0 }; tailcall ev [expr {$n-1}] }
+        tjit::proc use {n:int} { set r [ev $n]; return [list $r [expr {$r + 1}]] }
+        tjit::proc loop {n:int acc:int} int { if {$n == 0} { return $acc }; tailcall loop [expr {$n-1}] [expr {$acc+1}] }
     }
     list [::tck::ev 200000] [::tck::use 200001] [::tck::loop 1000000 0] \
-        [dict get [lindex [dict get [jit::report ::tck::use] calls] 0] kind]
+        [dict get [lindex [dict get [tjit::report ::tck::use] calls] 0] kind]
 } -result {1 {0 1} 1000000 direct}
 
 test tail-1.3 {tailcall inside catch is refused} -body {
-    namespace eval ::tcl3 { jit::proc f {} { catch { tailcall list a } } }
+    namespace eval ::tcl3 { tjit::proc f {} { catch { tailcall list a } } }
     list [catch {::tcl3::f} m] [lindex [split $m \n] 0]
-} -result {1 {jit::proc ::tcl3::f: tailcall inside catch/try is not supported}}
+} -result {1 {tjit::proc ::tcl3::f: tailcall inside catch/try is not supported}}
 
 test errinfo-1.1 {errorInfo as Tcl writes it: the command, its line, the procedure} -body {
     set defs {
@@ -523,7 +523,7 @@ test errinfo-1.1 {errorInfo as Tcl writes it: the command, its line, the procedu
     }
     namespace eval ::eii $defs
     proc ::eii::helper {x} { error "helper $x" }
-    namespace eval ::eij [string map {"proc " "jit::proc "} $defs]
+    namespace eval ::eij [string map {"proc " "tjit::proc "} $defs]
     proc ::eij::helper {x} { error "helper $x" }
     set bad {}
     foreach p {viaescape direct own caught} {

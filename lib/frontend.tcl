@@ -7,7 +7,7 @@
 #          incrScalar1Imm -> incrScalarImm, jumpTrue4 -> jumpTrue, ...)
 #   args : literal / local indexes as integers, jump targets as absolute pcs
 
-namespace eval ::jitc::tcl::frontend {
+namespace eval ::tjit::frontend {
     # Opcodes understood by the analyser (Tcl 9.0 and 9.1).  Anything else
     # is reported as outside the subset.  9.1 renamed the 4-byte forms
     # (push4 -> push), which the suffix normalisation already covers, and
@@ -37,16 +37,16 @@ namespace eval ::jitc::tcl::frontend {
     }
 }
 
-proc ::jitc::tcl::frontend::supported {} {
+proc ::tjit::frontend::supported {} {
     variable supported90
     if {[package vsatisfies [info tclversion] 9.0-9.2]} { return $supported90 }
-    return -code error -errorcode {JITC TCL UNSUPPORTED VERSION} \
-        "jitc::tcl: Tcl [info patchlevel] is not supported yet (bytecode front-end exists for 9.0)"
+    return -code error -errorcode {TJIT UNSUPPORTED VERSION} \
+        "tjit: Tcl [info patchlevel] is not supported yet (bytecode front-end exists for 9.0)"
 }
 
 # Load the bytecode of a body compiled as a lambda in namespace $ns (same
 # compilation as a proc body, without defining any helper command).
-proc ::jitc::tcl::frontend::load {arglist body ns} {
+proc ::tjit::frontend::load {arglist body ns} {
     supported
     # a switch Tcl does not compile (patterns with backslash escapes) is
     # rewritten as if/elseif, which it does (design.md §36)
@@ -97,7 +97,7 @@ proc ::jitc::tcl::frontend::load {arglist body ns} {
 
 # The literal words of the upvar commands Tcl left uncompiled that may be
 # local names
-proc ::jitc::tcl::frontend::UpvarNames {d} {
+proc ::tjit::frontend::UpvarNames {d} {
     set lits [dict get $d literals]
     set ins [dict get $d instructions]
     set out {}
@@ -124,7 +124,7 @@ proc ::jitc::tcl::frontend::UpvarNames {d} {
 # The body with one switch command that Tcl left uncompiled (it pushes the
 # word "switch" and invokes the command) written as if/elseif; "" if none
 # can be.
-proc ::jitc::tcl::frontend::RewriteSwitch {body d} {
+proc ::tjit::frontend::RewriteSwitch {body d} {
     set lits [dict get $d literals]
     set cands {}
     dict for {pc i} [dict get $d instructions] {
@@ -150,7 +150,7 @@ proc ::jitc::tcl::frontend::RewriteSwitch {body d} {
 # switch ?options? value {pattern body ...} as if/elseif: the value goes
 # into a local first unless it is a plain variable read; "" if the form
 # is not one handled (several words for the patterns, -matchvar...)
-proc ::jitc::tcl::frontend::SwitchToIf {script} {
+proc ::tjit::frontend::SwitchToIf {script} {
     if {![regexp {^switch(\s.*)$} $script -> rest]} return
     set mode exact; set nocase 0
     while {[regexp {^\s+(-\S*)(.*)$} $rest -> o r2]} {
@@ -217,7 +217,7 @@ proc ::jitc::tcl::frontend::SwitchToIf {script} {
 }
 
 # Source context of a pc: {line script} (line is 1-based within the body)
-proc ::jitc::tcl::frontend::where {bc pc {mode inner}} {
+proc ::tjit::frontend::where {bc pc {mode inner}} {
     # mode "enclosing": the command must start strictly before pc (used for
     # catch ranges, whose first pc is the first command of the caught script)
     set best ""; set bestLen inf
@@ -241,7 +241,7 @@ proc ::jitc::tcl::frontend::where {bc pc {mode inner}} {
 # to T becomes one synthetic instruction
 #     jtBoolOr MODE   value -> its boolean value, or else (not a boolean):
 #                     eq: value eq ""   ne: value ne ""   0 / 1: constant
-proc ::jitc::tcl::frontend::BoolPeephole {ins lits} {
+proc ::tjit::frontend::BoolPeephole {ins lits} {
     set n [llength $ins]
     set out {}
     for {set i 0} {$i < $n} {incr i 3} {

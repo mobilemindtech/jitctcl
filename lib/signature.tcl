@@ -1,9 +1,9 @@
-# signature.tcl -- parsing and normalisation of jit::proc signatures
+# signature.tcl -- parsing and normalisation of tjit::proc signatures
 #
 # Two equivalent syntaxes are accepted and normalised to the same dict:
 #
-#   Inline hints:   jit::proc name {s:string {n:int 0}} int {body} ?options?
-#   -types option:  jit::proc name {s {n 0}} {body} -types {s string n int -> int} ?options?
+#   Inline hints:   tjit::proc name {s:string {n:int 0}} int {body} ?options?
+#   -types option:  tjit::proc name {s {n 0}} {body} -types {s string n int -> int} ?options?
 #
 # Both may be mixed (e.g. inline hints + return type in -types), but a
 # parameter or the return type may only be given conflicting types once.
@@ -18,25 +18,25 @@
 #   procArgs standard Tcl argument list (hints stripped) for the interpreted
 #            fallback proc
 
-namespace eval ::jitc::tcl::sig {
+namespace eval ::tjit::sig {
     namespace export parse
     # value types accepted in signatures; "void" only as return type
     variable types {int double bool char string bytes list dict obj}
     variable retOnly {void}
 }
 
-proc ::jitc::tcl::sig::Fail {msg} {
-    return -code error -errorcode {JITC TCL SIGNATURE} $msg
+proc ::tjit::sig::Fail {msg} {
+    return -code error -errorcode {TJIT SIGNATURE} $msg
 }
 
-proc ::jitc::tcl::sig::CheckType {t what {allowVoid 0}} {
+proc ::tjit::sig::CheckType {t what {allowVoid 0}} {
     variable types; variable retOnly
     if {$t in $types || ($allowVoid && $t in $retOnly)} {return $t}
     Fail "unknown type \"$t\" for $what (expected one of: [join [expr {$allowVoid ? [concat $types $retOnly] : $types}] {, }])"
 }
 
 # Does literal value $v fit type $t?  (Used for default values.)
-proc ::jitc::tcl::sig::Fits {t v} {
+proc ::tjit::sig::Fits {t v} {
     switch -- $t {
         int    {string is wideinteger -strict $v}
         double {string is double -strict $v}
@@ -49,8 +49,8 @@ proc ::jitc::tcl::sig::Fits {t v} {
 }
 
 # parse name arglist ?rettype? body ?-option ...?
-proc ::jitc::tcl::sig::parse {name arglist args} {
-    if {[llength $args] == 0} { Fail "wrong # args: should be \"jit::proc name arglist ?rettype? body ?options?\"" }
+proc ::tjit::sig::parse {name arglist args} {
+    if {[llength $args] == 0} { Fail "wrong # args: should be \"tjit::proc name arglist ?rettype? body ?options?\"" }
 
     # rettype is present iff the word after it (the body) is not an option.
     # Options always start with "-", so this is unambiguous.

@@ -1,9 +1,9 @@
-# tcllib.tcl -- tcllib packages, interpreted vs compiled with jitc::tcl
+# tcllib.tcl -- tcllib packages, interpreted vs compiled with tjit
 #
 #   tclsh9.0 bench/tcllib.tcl ?TCLLIB_MODULES? ?case ...?
 #
 # For each case: load the package, time the workload interpreted, then turn
-# the package's procs into jit::procs (one module per namespace, so calls
+# the package's procs into tjit::procs (one module per namespace, so calls
 # inside the package are direct C calls; procs that do not compile stay
 # interpreted), time it again and check the result is identical.  No type
 # annotations: the package's code as it is.
@@ -13,7 +13,7 @@ set jitc [expr {[info exists env(JITC_PATH)] ? $env(JITC_PATH) : [file normalize
 set tcllib [expr {[llength $argv] ? [lindex $argv 0] : [file normalize [file join $here .. .. tcllib modules]]}]
 set only [lrange $argv 1 end]
 set auto_path [linsert $auto_path 0 $jitc [file join $here .. lib] $tcllib]
-package require jitc::tcl
+package require tjit
 
 # ---------------------------------------------------------------- jitize
 proc allProcs {ns} {
@@ -28,7 +28,7 @@ proc procDef {fq} {
     }
     list $al [info body $fq]
 }
-# Redefine the procs of ns as jit::procs in module $mod and compile it.
+# Redefine the procs of ns as tjit::procs in module $mod and compile it.
 # Returns {compiled total ms}, ms the time of the compilation that succeeded
 # (each refusal costs a recompilation of the module without that proc).
 # A proc the module cannot compile goes back to a proc.
@@ -41,12 +41,12 @@ proc jitize {ns} {
     while 1 {
         foreach fq $in {
             lassign [dict get $defs $fq] al body
-            namespace eval [namespace qualifiers $fq] [list jit::proc [namespace tail $fq] $al $body -module $mod]
+            namespace eval [namespace qualifiers $fq] [list tjit::proc [namespace tail $fq] $al $body -module $mod]
         }
         set t0 [clock microseconds]
-        if {![llength $in] || ![catch {jit::compile $mod} msg]} break
+        if {![llength $in] || ![catch {tjit::compile $mod} msg]} break
         # the first proc the compiler names goes back to Tcl; retry
-        if {![regexp {^jit::proc (\S+): } $msg -> bad] || $bad ni $in} {
+        if {![regexp {^tjit::proc (\S+): } $msg -> bad] || $bad ni $in} {
             # not attributable to one proc: give up on the module
             foreach fq $in { lassign [dict get $defs $fq] al body; proc $fq $al $body }
             return [list 0 [llength $procs] 0]
@@ -120,7 +120,7 @@ set refs {
     crc32 {zlib crc32 $data64}
 }
 
-puts "Tcl [info patchlevel], backend [jit::configure -backend], options [jit::configure -opt]"
+puts "Tcl [info patchlevel], backend [tjit::configure -backend], options [tjit::configure -opt]"
 puts [format "%-11s %10s %10s %8s %9s %10s  %s" case interp(ms) jit(ms) speedup compile procs result]
 foreach {name pkg nss runs work} $cases {
     if {[llength $only] && $name ni $only} continue

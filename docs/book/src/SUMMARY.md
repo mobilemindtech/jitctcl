@@ -3,9 +3,9 @@
 [Introduction](introduction.md)
 
 - [Getting started](getting-started.md)
-- [Writing jit::procs](writing.md)
+- [Writing tjit::procs](writing.md)
 - [What compiles](subset.md)
-- [Calling Tcl and the jit::tcl hatch](calls.md)
+- [Calling Tcl and the tjit::tcl hatch](calls.md)
 - [Errors and divergences from Tcl](errors.md)
 - [Performance](performance.md)
 - [Command reference](reference.md)

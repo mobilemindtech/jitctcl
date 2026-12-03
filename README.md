@@ -1,16 +1,16 @@
-# jitc-tcl
+# tjit
 
-[![tests](https://github.com/mobilemindtech/jitctcl/actions/workflows/tests.yml/badge.svg)](https://github.com/mobilemindtech/jitctcl/actions/workflows/tests.yml)
-[![book](https://github.com/mobilemindtech/jitctcl/actions/workflows/book.yml/badge.svg)](https://github.com/mobilemindtech/jitctcl/actions/workflows/book.yml)
+[![tests](https://github.com/mobilemindtech/tjit/actions/workflows/tests.yml/badge.svg)](https://github.com/mobilemindtech/tjit/actions/workflows/tests.yml)
+[![book](https://github.com/mobilemindtech/tjit/actions/workflows/book.yml/badge.svg)](https://github.com/mobilemindtech/tjit/actions/workflows/book.yml)
 
 Compile Tcl procedures to native code at run time. Write plain Tcl, declare
-the procedure with `jit::proc` instead of `proc`, and it runs as machine
+the procedure with `tjit::proc` instead of `proc`, and it runs as machine
 code, generated through C and [MIR](https://github.com/vnmakarov/mir).
 
 ```tcl
-package require jitc::tcl
+package require tjit
 
-jit::proc collatz {limit:int} {
+tjit::proc collatz {limit:int} {
     set best 0; set arg 0
     for {set n 1} {$n < $limit} {incr n} {
         set x $n; set steps 0
@@ -26,12 +26,12 @@ jit::proc collatz {limit:int} {
 collatz 100000   ;# compiled on the first call, then ~60x faster than interpreted
 ```
 
-**Every `jit::proc` is also a valid `proc`.** Type hints (`limit:int`) are
+**Every `tjit::proc` is also a valid `proc`.** Type hints (`limit:int`) are
 optional and are stripped when the code runs interpreted. Without a backend,
 or when compilation fails with `-onfail interp`, the same code runs in the
 interpreter and gives the same result.
 
-📖 **Documentation**: [the jitc-tcl book](docs/book/src/SUMMARY.md) (mdBook,
+📖 **Documentation**: [the tjit book](docs/book/src/SUMMARY.md) (mdBook,
 in `docs/book`), including
 [design, motivation, and rationale](docs/book/src/design.md).
 
@@ -57,10 +57,10 @@ makes code fast.
 The core language becomes native code: arithmetic and `expr`, control flow
 (`if`, `for`, `while`, `foreach`, `lmap`, `switch`, `try`, `catch`),
 strings, lists, dicts, local and namespace variables, arrays, `upvar`, and
-direct C calls between `jit::proc`s. Any other command is called through
+direct C calls between `tjit::proc`s. Any other command is called through
 the Tcl interpreter, with the same semantics. A few constructs that need the
 procedure's own Tcl frame (`yield`, `info frame`, ...) are
-refused with a clear message. The `jit::tcl` hatch runs such a fragment
+refused with a clear message. The `tjit::tcl` hatch runs such a fragment
 interpreted inside a compiled procedure.
 
 Integers are 64 bits: an operation that would need a bignum raises an error
@@ -68,19 +68,19 @@ instead of giving a wrong value. Masked, modular arithmetic, as used by
 hashes and ciphers, is exempt.
 
 ```tcl
-jit::dump types fib        ;# inferred types
-jit::dump c fib            ;# generated C
-jit::report fib            ;# where compiled code calls back into Tcl
-jit::configure -onfail interp
+tjit::dump types fib        ;# inferred types
+tjit::dump c fib            ;# generated C
+tjit::report fib            ;# where compiled code calls back into Tcl
+tjit::configure -onfail interp
 ```
 
 ## Installing
 
 Prebuilt packages for Linux (x86_64, aarch64), macOS (arm64, x86_64), and
 Windows (x86_64) are attached to each
-[release](https://github.com/mobilemindtech/jitctcl/releases): unpack one
+[release](https://github.com/mobilemindtech/tjit/releases): unpack one
 into a directory on your Tcl's `auto_path` (or add its parent to it) and
-`package require jitc::tcl`.
+`package require tjit`.
 
 ## Building
 
@@ -98,7 +98,7 @@ make install           # into the Tcl's auto_path; PKGDIR=... DESTDIR=... to cha
 `TCLSH=tclsh9.1` builds and installs for another Tcl. Or skip the install and
 put `lib/` on your `auto_path`. The
 [jitc](https://github.com/cyanogilvie/jitc) package can be used as an
-alternative backend (`jit::configure -backend jitc` or `JT_BACKEND=jitc`).
+alternative backend (`tjit::configure -backend jitc` or `JT_BACKEND=jitc`).
 
 ## Tests and benchmarks
 

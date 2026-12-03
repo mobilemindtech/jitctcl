@@ -49,17 +49,17 @@ jobs:
         run: |
           tclsh=$(ls "$TCL_PREFIX"/bin/tclsh9.* | head -1)
           export LD_LIBRARY_PATH="$TCL_PREFIX/lib" DYLD_LIBRARY_PATH="$TCL_PREFIX/lib"
-          version=$(sed -n 's/^package provide jitc::tcl //p' lib/jitctcl.tcl)
+          version=$(sed -n 's/^package provide tjit //p' lib/tjit.tcl)
           make TCLSH="$tclsh"
           "$tclsh" tools/smoke.tcl
-          make install TCLSH="$tclsh" DESTDIR="$RUNNER_TEMP/stage" PKGDIR=/jitc-tcl$version
-          cp LICENSE README.md "$RUNNER_TEMP/stage/jitc-tcl$version/"
-          tar -czf "jitc-tcl-$version-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP/stage" "jitc-tcl$version"
+          make install TCLSH="$tclsh" DESTDIR="$RUNNER_TEMP/stage" PKGDIR=/tjit$version
+          cp LICENSE README.md "$RUNNER_TEMP/stage/tjit$version/"
+          tar -czf "tjit-$version-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP/stage" "tjit$version"
 
       - uses: actions/upload-artifact@v5
         with:
           name: ${{ matrix.name }}
-          path: jitc-tcl-*.tar.gz
+          path: tjit-*.tar.gz
 
   windows:
     runs-on: windows-latest
@@ -98,17 +98,17 @@ jobs:
         run: |
           export PATH="/c/tcl/bin:$PATH"
           tclsh=$(ls /c/tcl/bin/tclsh9*.exe | head -1)
-          version=$(sed -n 's/^package provide jitc::tcl //p' lib/jitctcl.tcl)
+          version=$(sed -n 's/^package provide tjit //p' lib/tjit.tcl)
           make TCLSH="$tclsh"
           "$tclsh" tools/smoke.tcl
-          make install TCLSH="$tclsh" DESTDIR="$PWD/stage" PKGDIR=/jitc-tcl$version
-          cp LICENSE README.md "stage/jitc-tcl$version/"
-          (cd stage && zip -qr "../jitc-tcl-$version-windows-x86_64.zip" "jitc-tcl$version")
+          make install TCLSH="$tclsh" DESTDIR="$PWD/stage" PKGDIR=/tjit$version
+          cp LICENSE README.md "stage/tjit$version/"
+          (cd stage && zip -qr "../tjit-$version-windows-x86_64.zip" "tjit$version")
 
       - uses: actions/upload-artifact@v5
         with:
           name: windows-x86_64
-          path: jitc-tcl-*.zip
+          path: tjit-*.zip
 
   publish:
     needs: [unix, windows]
@@ -132,5 +132,5 @@ jobs:
           version="${tag#v}"
           # the section of NEWS.md for this version
           awk -v v="$version" '$0 ~ "^## " {p = ($2 == v)} p' NEWS.md > notes.md
-          git archive --format=tar.gz --prefix="jitc-tcl-$version/" -o "dist/jitc-tcl-$version-src.tar.gz" HEAD
-          gh release create "$tag" dist/* --title "jitc::tcl $version" --notes-file notes.md
+          git archive --format=tar.gz --prefix="tjit-$version/" -o "dist/tjit-$version-src.tar.gz" HEAD
+          gh release create "$tag" dist/* --title "tjit $version" --notes-file notes.md

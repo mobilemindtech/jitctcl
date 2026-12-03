@@ -1,6 +1,6 @@
-/* jtmir.c -- the MIR backend of jitc::tcl
+/* jtmir.c -- the MIR backend of tjit
  *
- * Compiles the C that jitc::tcl generates, in process, with the C compiler
+ * Compiles the C that tjit generates, in process, with the C compiler
  * (c2mir) and the code generator of MIR (https://github.com/vnmakarov/mir,
  * MIT), and binds the entry points as Tcl commands.
  *
@@ -9,7 +9,7 @@
  *   jtmir::release handle
  *   jtmir::dump code                 MIR of code (after the jump peephole)
  *   jtmir::info                      {units N peepholes N}
- *   jtmir::memtime script ?count?    time plus allocations (jit::memtime)
+ *   jtmir::memtime script ?count?    time plus allocations (tjit::memtime)
  *   jtmir::perfmap ?bool?            write /tmp/perf-PID.map (Linux perf)
  *
  * A unit is one MIR context: the compiled module and its machine code. It

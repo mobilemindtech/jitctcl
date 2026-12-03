@@ -1,9 +1,9 @@
 # Design: motivation, how it works, and why
 
-This chapter explains why jitc-tcl exists, how it turns a Tcl procedure into
+This chapter explains why tjit exists, how it turns a Tcl procedure into
 machine code, and the reasoning behind the main decisions. The detailed
 design notes, written in Portuguese while the project was being built, are
-in [`docs/design.md`](https://github.com/mobilemindtech/jitctcl/blob/main/docs/design.md).
+in [`docs/design.md`](https://github.com/mobilemindtech/tjit/blob/master/docs/design.md).
 
 ## Motivation
 
@@ -19,7 +19,7 @@ through an SSA form to LLVM, with good results. It depended on LLVM through
 Tcl bindings, and it stopped at Tcl 8.6 and LLVM 3.9: a huge dependency
 that changes faster than a small team can follow.
 
-jitc-tcl aims at something smaller:
+tjit aims at something smaller:
 
 - **The source stays Tcl.** The fast version and the readable version are
   the same code, and the interpreter is always available to check it.
@@ -54,8 +54,8 @@ generate code for that type.
 ## The pipeline
 
 ```
-jit::proc ──► signature parser ──► registers a stub command
-                                       │  first call (or jit::compile)
+tjit::proc ──► signature parser ──► registers a stub command
+                                       │  first call (or tjit::compile)
                                        ▼
           Tcl compiles the body to bytecode (as for any proc)
                                        │
@@ -118,7 +118,7 @@ gotos for control flow.
 
 *Why C rather than a lower-level IR:*
 
-- **You can read it**: `jit::dump c` shows exactly what will run, and a bug
+- **You can read it**: `tjit::dump c` shows exactly what will run, and a bug
   in the generator shows up as wrong C, not as a crash in opaque code.
 - **You can check it**: the test suite compiles every generated module with
   `gcc -Wall` (`JT_LINT=1`), which catches type mistakes the JIT compiler
@@ -197,7 +197,7 @@ instead of copying it, just as the interpreter does.
 
 ### Two entry points per procedure
 
-Each `jit::proc` produces a **typed C function**, which other compiled
+Each `tjit::proc` produces a **typed C function**, which other compiled
 procedures in the module call directly with native arguments, and a
 **Tcl command** that checks and converts arguments and calls the typed
 function. Calls from Tcl use the command; calls inside a module use C.
@@ -222,7 +222,7 @@ frame, so frames are created only where they are needed:
   typically glue code.
 - **Constructs that need the frame to persist** (`yield`,
   `info frame`, `trace`/`vwait` on locals) are refused
-  with a clear message. The `jit::tcl` hatch covers the rest.
+  with a clear message. The `tjit::tcl` hatch covers the rest.
 
 This design favors the fast path: native code pays nothing for features it
 doesn't use.
@@ -243,7 +243,7 @@ the whole unit.
 
 Correctness under redefinition comes from command traces rather than
 per-call guards. Every installed command has a `rename`/`delete` trace.
-Redefining a `jit::proc`, or replacing it with a `proc`, invalidates its
+Redefining a `tjit::proc`, or replacing it with a `proc`, invalidates its
 module and the modules compiled against its signature, and they are
 recompiled at the next call. A running call finishes with the old code.
 There is no check on the fast path.
@@ -294,5 +294,5 @@ as Tcl, or it fails loudly.**
   commands and procedures), and an MSVC build on Windows (MinGW-w64 works).
   The README lists them as future work.
 - **A transparent JIT** that compiles ordinary `proc`s without being asked
-  would need hooks in the Tcl core. It is out of scope; jitc-tcl deliberately
+  would need hooks in the Tcl core. It is out of scope; tjit deliberately
   works as a package.

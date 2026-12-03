@@ -2,7 +2,7 @@
 
 > Concluído: o protótipo virou o backend `native/jtmir.c` (docs/design.md §19).
 
-Pergunta: o jitc-tcl precisa do jitc (Cyan Ogilvie: libslimcc + forks do
+Pergunta: o tjit precisa do jitc (Cyan Ogilvie: libslimcc + forks do
 slimcc e do MIR), ou dá para ter um backend próprio direto sobre o MIR
 oficial (`vnmakarov/mir`, MIT), que já traz um compilador C (c2mir)?
 
@@ -15,7 +15,7 @@ Feito em 2026-12-01.
   unidade (um `MIR_context`) vive enquanto houver o handle ou algum comando
   ligado a ela. O último libera o código. Símbolos externos são resolvidos
   com `dlsym` no processo. Os erros do c2mir e do MIR viram erros Tcl.
-- `jit::configure -backend jitc|c2mir` (ou `$JT_BACKEND`). A extensão é
+- `tjit::configure -backend jitc|c2mir` (ou `$JT_BACKEND`). A extensão é
   carregada de `$JT_C2MIR`.
 
 Para reproduzir:

@@ -3,7 +3,7 @@
 name: tests
 on:
   push:
-    branches: [main]
+    branches: [master]
     paths-ignore: ['docs/**', '**.md']
   pull_request:
   workflow_dispatch:

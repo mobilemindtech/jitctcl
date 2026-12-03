@@ -1,13 +1,13 @@
 # Introduction
 
-**jitc-tcl** compiles Tcl procedures to native machine code at run time. You
-write ordinary Tcl and declare the procedure with `jit::proc` instead of
+**tjit** compiles Tcl procedures to native machine code at run time. You
+write ordinary Tcl and declare the procedure with `tjit::proc` instead of
 `proc`:
 
 ```tcl
-package require jitc::tcl
+package require tjit
 
-jit::proc collatz {limit:int} {
+tjit::proc collatz {limit:int} {
     set best 0; set arg 0
     for {set n 1} {$n < $limit} {incr n} {
         set x $n; set steps 0
@@ -29,10 +29,10 @@ the native code.
 
 ## The central rule
 
-**Every `jit::proc` is also a valid Tcl `proc`.** Type hints such as
+**Every `tjit::proc` is also a valid Tcl `proc`.** Type hints such as
 `limit:int` are optional, and they are stripped when the code runs
-interpreted. Without a backend, or with `jit::configure -enable 0`, a
-`jit::proc` is just a `proc`. If the compiler can't handle a procedure, it
+interpreted. Without a backend, or with `tjit::configure -enable 0`, a
+`tjit::proc` is just a `proc`. If the compiler can't handle a procedure, it
 either reports an error or, with `-onfail interp`, falls back to the
 interpreter. Both versions give the same result, and the test suite checks
 this for every case by running each one both ways.
@@ -40,7 +40,7 @@ this for every case by running each one both ways.
 ## What you get
 
 - **Numeric code**: 25–100x faster than the interpreter. Integers, doubles,
-  and booleans live in machine registers, and calls between `jit::proc`s are
+  and booleans live in machine registers, and calls between `tjit::proc`s are
   direct C calls.
 - **String and list scanning**: 9–41x faster on a JSON tokenizer written in
   plain Tcl. Strings are indexed as Unicode arrays, and the hot loop never
@@ -56,11 +56,11 @@ fast or slow.
 ## What it is not
 
 - It is not a transparent JIT for all Tcl. Only code declared with
-  `jit::proc` is compiled.
+  `tjit::proc` is compiled.
 - It doesn't change the Tcl core. It is a regular package that needs a C
   compiler only to build its backend.
 - A few constructs are refused, such as coroutines, `vwait`, and
-  `info frame`. The `jit::tcl` hatch runs such a fragment interpreted
+  `info frame`. The `tjit::tcl` hatch runs such a fragment interpreted
   inside a compiled procedure.
 
 ## Requirements

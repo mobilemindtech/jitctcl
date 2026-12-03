@@ -1,9 +1,25 @@
-# jitc::tcl release notes
+# tjit release notes
 
-## 0.1 — first release
+## 0.2 — renamed to tjit
 
-jitc::tcl compiles a typed subset of Tcl 9 procedures to native code through
-C and [MIR](https://github.com/vnmakarov/mir). `jit::proc` is a drop-in
+The package was `jitc::tcl` (repository `jitctcl`) in 0.1. Only the names
+changed:
+
+| 0.1 | 0.2 |
+|---|---|
+| `package require jitc::tcl` | `package require tjit` |
+| `jit::proc`, `jit::compile`, `jit::report`, `jit::dump`, `jit::configure`, `jit::cache`, `jit::memtime`, `jit::tcl` | `tjit::proc`, `tjit::compile`, ... |
+| errorCodes `{JITC TCL ...}` | `{TJIT ...}` |
+| installed directory `jitc-tcl0.1` | `tjit0.2` |
+| cache directory `~/.cache/jitc-tcl` | `~/.cache/tjit` |
+| https://github.com/mobilemindtech/jitctcl | https://github.com/mobilemindtech/tjit |
+
+The `jitc` backend (the third-party package) keeps its name.
+
+## 0.1 — first release (as jitc::tcl)
+
+tjit compiles a typed subset of Tcl 9 procedures to native code through
+C and [MIR](https://github.com/vnmakarov/mir). `tjit::proc` is a drop-in
 `proc`; type annotations on parameters (`n:int`, `s:string`, ...) are
 optional.
 
@@ -21,11 +37,11 @@ optional.
   `eval`/`subst`, `{*}`; any other command is called through Tcl.
 - **Calls**: direct C calls inside a module, inlining, and specialized
   variants of untyped procedures for typed callers.
-- **Tools**: `jit::report`, `jit::dump`, a compile cache on disk,
-  `jit::memtime` (time and allocations), `errorInfo` as Tcl writes it, and
+- **Tools**: `tjit::report`, `tjit::dump`, a compile cache on disk,
+  `tjit::memtime` (time and allocations), `errorInfo` as Tcl writes it, and
   a perf map for Linux `perf` (`-perfmap`).
 - **Platforms**: Linux (x86_64, aarch64), macOS (arm64, x86_64), Windows
   (x86_64, MinGW-w64); Tcl 9.0 and 9.1, one binary for any of them.
 
 Packages below: unpack into a directory on `auto_path`. Documentation:
-https://mobilemindtech.github.io/jitctcl/
+https://mobilemindtech.github.io/tjit/

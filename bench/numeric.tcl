@@ -1,10 +1,10 @@
-# numeric.tcl -- phase 1 benchmark: jit::proc vs the same body interpreted
+# numeric.tcl -- phase 1 benchmark: tjit::proc vs the same body interpreted
 #   tclsh9.0 bench/numeric.tcl ?-opt -O2?
 set here [file dirname [file normalize [info script]]]
 set jitc [expr {[info exists env(JITC_PATH)] ? $env(JITC_PATH) : [file normalize [file join $here .. .. jitc build09]]}]
 set auto_path [linsert $auto_path 0 $jitc [file join $here .. lib]]
-package require jitc::tcl
-if {[llength $argv]} { jit::configure {*}$argv }
+package require tjit
+if {[llength $argv]} { tjit::configure {*}$argv }
 
 set defs {
     sumsq {n:int} {
@@ -69,15 +69,15 @@ set calls {
 namespace eval ::jb {}
 namespace eval ::ib {}
 foreach {name arglist body} $defs {
-    namespace eval ::jb [list jit::proc $name $arglist $body]
-    set sig [::jitc::tcl::sig::parse $name $arglist $body]
+    namespace eval ::jb [list tjit::proc $name $arglist $body]
+    set sig [::tjit::sig::parse $name $arglist $body]
     proc ::ib::$name [dict get $sig procArgs] $body
 }
 set t0 [clock microseconds]
-jit::compile ::jb
+tjit::compile ::jb
 set ct [expr {([clock microseconds] - $t0) / 1000.0}]
 
-puts "Tcl [info patchlevel], backend [jit::configure -backend], options [jit::configure -opt]"
+puts "Tcl [info patchlevel], backend [tjit::configure -backend], options [tjit::configure -opt]"
 puts [format "module compile (5 procs, analysis + codegen + MIR): %.1f ms\n" $ct]
 puts [format "%-8s %12s %12s %8s  %s" bench interp(us) jit(us) speedup result]
 foreach {name args} $calls {

@@ -1,4 +1,4 @@
-# Calling Tcl and the jit::tcl hatch
+# Calling Tcl and the tjit::tcl hatch
 
 ## Calls out to Tcl
 
@@ -6,13 +6,13 @@ When compiled code meets a command it doesn't translate, it calls the Tcl
 command:
 
 ```tcl
-jit::proc words {text} {
+tjit::proc words {text} {
     set n 0
     foreach w [split $text] { if {$w ne ""} { incr n } }
     puts "found $n words"
     return $n
 }
-jit::report words
+tjit::report words
 ;# module :: return int
 ;# calls {{line 3 kind tcl command split} {line 4 kind tcl command puts}}
 ;# escapes 2
@@ -20,15 +20,15 @@ jit::report words
 
 Each entry of `calls` is a place where the compiled code leaves native code:
 
-- `kind direct`: a call to a `jit::proc` in the same module, a plain C call.
-- `kind module`: a call to a `jit::proc` in another module, through its Tcl
+- `kind direct`: a call to a `tjit::proc` in the same module, a plain C call.
+- `kind module`: a call to a `tjit::proc` in another module, through its Tcl
   command.
 - `kind tcl`: a call to a Tcl command.
 
 A call out costs about as much as the same call in the interpreter. One
 call before or after a loop doesn't matter. A call in the middle of the hot
 loop limits the speedup to what the rest of the loop gains. Use
-`jit::report` to find these calls, and `-strict` to make sure a procedure
+`tjit::report` to find these calls, and `-strict` to make sure a procedure
 has none.
 
 Commands are resolved the way Tcl resolves them, in the procedure's
@@ -73,7 +73,7 @@ result is the procedure's result.
   speed and in constant stack:
 
   ```tcl
-  jit::proc count {n:int acc:int} int {
+  tjit::proc count {n:int acc:int} int {
       if {$n == 0} { return $acc }
       tailcall count [expr {$n - 1}] [expr {$acc + 1}]
   }
@@ -87,20 +87,20 @@ result is the procedure's result.
   is bounded by Tcl's nesting limit (about 1000).
 - `tailcall` inside `catch` or `try` is refused.
 
-## The jit::tcl hatch
+## The tjit::tcl hatch
 
 ```
-jit::tcl ?varNames? script
+tjit::tcl ?varNames? script
 ```
 
-`jit::tcl` runs a fragment **interpreted** in the middle of a compiled
+`tjit::tcl` runs a fragment **interpreted** in the middle of a compiled
 procedure. Use it for the few things the compiler refuses, without moving
 the code to a separate proc:
 
 ```tcl
-jit::proc histogram {s} {
+tjit::proc histogram {s} {
     set n [string length $s]          ;# compiled
-    jit::tcl {s count} {              ;# interpreted
+    tjit::tcl {s count} {              ;# interpreted
         foreach c [split $s ""] { incr tmp($c) }
         set count [array size tmp]
     }
@@ -116,8 +116,8 @@ histogram hello   ;# 5 4
 - The result is the script's result, and errors propagate with the script's
   message and `errorCode`.
 - `return`, `break`, and `continue` inside the script are errors
-  (`JITC TCL ESCAPECODE`): they would only affect a throwaway frame.
+  (`TJIT ESCAPECODE`): they would only affect a throwaway frame.
 - With a computed script, `varNames` is required.
-- Outside a `jit::proc`, or when the code runs interpreted, `jit::tcl` just
+- Outside a `tjit::proc`, or when the code runs interpreted, `tjit::tcl` just
   runs the script in the caller's frame. The code means the same thing
   either way.

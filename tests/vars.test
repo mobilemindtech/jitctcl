@@ -2,7 +2,7 @@
 # upvar, arrays, qualified names; differential against Tcl
 source [file join [file dirname [file normalize [info script]]] common.tcl]
 
-# Run the same body as jit::proc (namespace ::vj) and as proc (::vp), each
+# Run the same body as tjit::proc (namespace ::vj) and as proc (::vp), each
 # with fresh state from setup; in the body and in the calls (scripts), %NS is
 # the namespace and %K is j or p.  Returns "" when both agree.
 proc both {setup arglist body calls} {
@@ -13,7 +13,7 @@ proc both {setup arglist body calls} {
         namespace eval $ns $setup
         set b [string map [list %NS $ns %K $kind] $body]
         if {$kind eq "j"} {
-            namespace eval $ns [list jit::proc f $arglist $b]
+            namespace eval $ns [list tjit::proc f $arglist $b]
         } else {
             namespace eval $ns [list proc f [lmap a $arglist {regsub {:\w+} $a ""}] $b]
         }
@@ -123,7 +123,7 @@ test var-1.12 {reading a missing qualified variable} {
 test var-2.1 {unicode cache stays valid when Tcl code shimmers a shared value} -body {
     namespace eval ::uc {
         variable data "héllo wörld"
-        jit::proc scan {} {
+        tjit::proc scan {} {
             variable data
             set s $data
             set r {}
@@ -136,22 +136,22 @@ test var-2.1 {unicode cache stays valid when Tcl code shimmers a shared value} -
     }
     ::uc::scan
 } -result "héllo wörld"
-test var-2.2 {a proc that upvars into its caller cannot be called from a jit::proc} -body {
+test var-2.2 {a proc that upvars into its caller cannot be called from a tjit::proc} -body {
     namespace eval ::fr {
-        jit::proc setv {name val} { upvar 1 $name v; set v $val }
-        jit::proc user {} { setv x 1; return 1 }
+        tjit::proc setv {name val} { upvar 1 $name v; set v $val }
+        tjit::proc user {} { setv x 1; return 1 }
     }
-    jit::compile ::fr
-} -returnCodes error -result {jit::proc ::fr::user: ::fr::setv uses upvar into its caller's frame, and a jit::proc has no Tcl frame to give it (its variables live in C); call it from Tcl code, or pass and return values
+    tjit::compile ::fr
+} -returnCodes error -result {tjit::proc ::fr::user: ::fr::setv uses upvar into its caller's frame, and a tjit::proc has no Tcl frame to give it (its variables live in C); call it from Tcl code, or pass and return values
     at line 1: setv x 1}
 test var-2.3 {... but works from Tcl} -body {
-    namespace eval ::fr { jit::proc user {} { return 1 } }
+    namespace eval ::fr { tjit::proc user {} { return 1 } }
     proc ::tfr {} { ::fr::setv y 42; return $y }
     ::tfr
 } -result 42
 test var-2.4 {a local cannot become a link} {
     compileError l2 {} { set x 1; variable x; return $x }
-} {{JITC TCL COMPILE} {jit::proc ::ce::l2::l2: variable "x" is used as a local variable before being linked (variable/global/upvar)
+} {{TJIT COMPILE} {tjit::proc ::ce::l2::l2: variable "x" is used as a local variable before being linked (variable/global/upvar)
     at line 1: variable x}}
 test var-2.5 {computed variable names: the Tcl command, every local mirrored} {
     set r {}
@@ -165,7 +165,7 @@ test var-2.5 {computed variable names: the Tcl command, every local mirrored} {
 } {}
 test var-2.6 {upvar levels other than 1 and #0 are refused} {
     compileError l4 {n} { upvar 2 $n v; return $v }
-} {{JITC TCL COMPILE} {jit::proc ::ce::l4::l4: upvar level 2: a jit::proc supports levels 1 and #0 only
+} {{TJIT COMPILE} {tjit::proc ::ce::l4::l4: upvar level 2: a tjit::proc supports levels 1 and #0 only
     at line 1: upvar 2 $n v}}
 
 test var-2.7 {namespace current and namespace origin} {
@@ -241,7 +241,7 @@ test larray-1.2 {passed by name to a proc; missing element error} {
 } {}
 test larray-1.3 {one array per call (recursion), none left behind} -body {
     set r [difftest a4 {n:int} - { set a(k) $n; if {$n > 0} { return [list $a(k) [::dt::a4::a4 [expr {$n - 1}]] $a(k)] }; return $a(k) } {{3}}]
-    list $r [llength [info vars ::jitc::tcl::la::*]]
+    list $r [llength [info vars ::tjit::la::*]]
 } -result {{} 0}
 test larray-1.4 {an array linked by upvar is not local} {
     difftest a5 {n} - { upvar 1 $n arr; set arr(x) 1; array size arr } {{zz}}
@@ -251,21 +251,21 @@ test uplevel-1.1 {uplevel runs in the caller's frame} {
 } {}
 test upvar0-1.1 {variable $token; upvar 0 $token state (qualified name)} -body {
     namespace eval ::tk { variable seq 0 }
-    namespace eval ::tk { jit::proc new {} { variable seq; set token ::tk::[incr seq]; variable $token; upvar 0 $token state; set state(a) 1; incr state(b) 5; return [lsort -stride 2 [array get state]] } }
+    namespace eval ::tk { tjit::proc new {} { variable seq; set token ::tk::[incr seq]; variable $token; upvar 0 $token state; set state(a) 1; incr state(b) 5; return [lsort -stride 2 [array get state]] } }
     ::tk::new
 } -result {a 1 b 5}
 
 test mirror-1.1 {a local named args mirrored into an escape (eval with several words)} -body {
     proc ::mrcv {args} { return "got: $args" }
-    jit::proc ::mr1 {args} { return [eval [list mrcv -impl [namespace origin mrcv]] $args] }
-    jit::proc ::mr2 {x} { set args [list $x 2]; eval {set args [linsert $args 0 a]}; return $args }
+    tjit::proc ::mr1 {args} { return [eval [list mrcv -impl [namespace origin mrcv]] $args] }
+    tjit::proc ::mr2 {x} { set args [list $x 2]; eval {set args [linsert $args 0 a]}; return $args }
     list [::mr1 "hello world" x] [::mr2 1]
 } -result {{got: -impl ::mrcv {hello world} x} {a 1 2}}
 
 test mirror-1.2 {locals passed by name: changed in place by the callee, kept after an error} -body {
     proc ::mvadd {dn k v} { upvar 1 $dn d; dict set d $k $v }
     proc ::mvbad {ln} { upvar 1 $ln l; lappend l x; error boom }
-    jit::proc ::mv1 {n} {
+    tjit::proc ::mv1 {n} {
         set d {}
         for {set i 0} {$i < $n} {incr i} { ::mvadd d k$i $i }
         set l {a}
@@ -275,7 +275,7 @@ test mirror-1.2 {locals passed by name: changed in place by the callee, kept aft
     ::mv1 5
 } -result {10 3 {a x} 1 boom}
 test mirror-1.3 {subst -nocommands -novariables, regexp -start with match variables} -body {
-    jit::proc ::mv2 {s} {
+    tjit::proc ::mv2 {s} {
         set t [subst -nocommands -novariables $s]
         set r [regexp -indices -start 1 -- {(b)} "abab" -> m]
         list $t $r $m
@@ -284,7 +284,7 @@ test mirror-1.3 {subst -nocommands -novariables, regexp -start with match variab
 } -result {{a	b $x [y]} 1 {1 1}}
 
 test mirror-1.4 {a local both read as an operand and written by name (regsub $s ... s)} -body {
-    jit::proc ::mv3 {s} {
+    tjit::proc ::mv3 {s} {
         regsub -- {b} $s X s
         regsub -all -- {(^a|c$)} $s - s
         binary scan $s a1 s
@@ -319,20 +319,20 @@ test vform-1.2 {value forms: variable both operand and output, in a loop; errors
 
 test vform-1.3 {not the value form: a namespace's own regexp, linked and array variables} -body {
     namespace eval ::vf3 { proc regexp {args} { return own } }
-    jit::proc ::vf3::f {s} { regexp {(a)} $s -> m; return [info exists m] }
+    tjit::proc ::vf3::f {s} { regexp {(a)} $s -> m; return [info exists m] }
     namespace eval ::vf4 {}
-    jit::proc ::vf4::g {s} {
+    tjit::proc ::vf4::g {s} {
         global vfg; variable arr
         regexp {(a)(b)} $s -> vfg arr(x)
         list $vfg $arr(x)
     }
-    list [::vf3::f a] [::vf4::g ab] [jit::dump c ::vf4::g]
+    list [::vf3::f a] [::vf4::g ab] [tjit::dump c ::vf4::g]
 } -match glob -result {0 {a b} *jt_call_ns*}
 
 test vptr-1.1 {links through the variable held: traces, unset and set again, relinked in a loop} -body {
     namespace eval ::vp { variable n 0; variable log {}; variable a 1; variable b 2 }
     trace add variable ::vp::n read {apply {args { lappend ::vp::log r }}}
-    jit::proc ::vp::f {} {
+    tjit::proc ::vp::f {} {
         variable n; variable log
         set x $n; set y $n
         unset n                     ;# also removes the trace, as in Tcl
@@ -341,7 +341,7 @@ test vptr-1.1 {links through the variable held: traces, unset and set again, rel
         list $x $y $z $n [llength $log]
     }
     proc ::vp::setn {} { set ::vp::n 7 }
-    jit::proc ::vp::g {} {
+    tjit::proc ::vp::g {} {
         set r {}
         foreach nm {a b a} {
             upvar #0 ::vp::$nm v
@@ -354,7 +354,7 @@ test vptr-1.1 {links through the variable held: traces, unset and set again, rel
 } -cleanup { namespace delete ::vp } -result {{0 0 0 7 2} {1x 2x 1xx} 1xx 2x}
 
 test vptr-1.2 {a variable linked on some paths only} -body {
-    jit::proc ::vp2 {mode name} {
+    tjit::proc ::vp2 {mode name} {
         if {$mode} { upvar 1 $name iv }
         set r [info exists iv]
         if {$mode} { set iv [string toupper $iv]; lappend r $iv }
@@ -366,7 +366,7 @@ test vptr-1.2 {a variable linked on some paths only} -body {
 } -result {{{1 ABC} ABC} {0 abc} 1 {can't read "iv": no such variable}}
 
 test vptr-1.4 {eval mirrors every local: a link not linked on this path is left out} -body {
-    jit::proc ::vp4 {names} {
+    tjit::proc ::vp4 {names} {
         foreach n $names { upvar 1 $n A; set A 1 }
         eval [list set r [info exists A]]
         return $r
@@ -376,12 +376,12 @@ test vptr-1.4 {eval mirrors every local: a link not linked on this path is left 
 } -result {0 1 1}
 
 test vptr-1.3 {written where it is not linked: an error} -body {
-    jit::proc ::vp3 {mode} {
+    tjit::proc ::vp3 {mode} {
         if {$mode} { global vp3g }
         set vp3g 1
     }
     list [::vp3 1] [catch {::vp3 0} m] $m $::errorCode
-} -match glob -result {1 1 {can't set "vp3g": the variable is linked*} {JITC TCL UNLINKED}}
+} -match glob -result {1 1 {can't set "vp3g": the variable is linked*} {TJIT UNLINKED}}
 
 test dict-2.1 {dict for, dict map, dict incr/lappend/append on locals} -body {
     difftest dd1 {d} - {
@@ -424,7 +424,7 @@ test dict-2.3 {dict incr on an unset local creates it; on a shared value it copi
 test upvar-9.1 {upvar $name v, v only passed by name to a command: the command sees the linked variable} -body {
     proc ::upn_add {name v} { upvar $name x; dict set x k$v $v }
     namespace eval ::upn {
-        jit::proc mid {name} { upvar $name y; ::upn_add y 1; ::upn_add y 2 }
+        tjit::proc mid {name} { upvar $name y; ::upn_add y 1; ::upn_add y 2 }
     }
     proc ::upn_top {} { set r {}; ::upn::mid r; return $r }
     ::upn_top

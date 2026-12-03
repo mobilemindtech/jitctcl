@@ -1,10 +1,10 @@
-# Writing jit::procs
+# Writing tjit::procs
 
 ```
-jit::proc name arglist ?rettype? body ?options?
+tjit::proc name arglist ?rettype? body ?options?
 ```
 
-`jit::proc` takes the same arguments as `proc`, plus optional type hints
+`tjit::proc` takes the same arguments as `proc`, plus optional type hints
 and options. The options come **after** the body.
 
 ## Type hints
@@ -16,7 +16,7 @@ in the usual `{name:type default}` form. The return type goes between the
 argument list and the body:
 
 ```tcl
-jit::proc count_digits {s:string {from:int 0}} int {
+tjit::proc count_digits {s:string {from:int 0}} int {
     set n 0
     set len [string length $s]
     for {set i $from} {$i < $len} {incr i} {
@@ -29,7 +29,7 @@ jit::proc count_digits {s:string {from:int 0}} int {
 **The `-types` option** keeps the argument list as standard Tcl:
 
 ```tcl
-jit::proc count_digits {s {from 0}} {
+tjit::proc count_digits {s {from 0}} {
     ...
 } -types {s string from int -> int}
 ```
@@ -74,15 +74,15 @@ Pay conversion costs at the boundary, not inside the loop.
 ## Type inference
 
 Local variables have no hints. Their types are inferred from literals,
-operations, parameter types, and the return types of other `jit::proc`s:
+operations, parameter types, and the return types of other `tjit::proc`s:
 
 ```tcl
-jit::proc mean {xs} {
+tjit::proc mean {xs} {
     set s 0.0
     foreach x $xs { set s [expr {$s + $x}] }
     expr {$s / [llength $xs]}
 }
-jit::dump types mean   ;# return double variables {xs obj s double x obj}
+tjit::dump types mean   ;# return double variables {xs obj s double x obj}
 ```
 
 When the compiler cannot pin a value down, for example `$a + $b` with
@@ -91,7 +91,7 @@ double, decided at run time with Tcl's rules, and non-numeric strings fail
 with Tcl's messages:
 
 ```tcl
-jit::proc add {a b} { expr {$a + $b} }
+tjit::proc add {a b} { expr {$a + $b} }
 add 1 2.5     ;# 3.5
 add 1 x       ;# cannot use non-numeric string "x" as right operand of "+"
 ```
@@ -101,11 +101,11 @@ code, give the parameters a type.
 
 ## Modules
 
-`jit::proc`s are compiled in **modules**. By default, the module is the
+`tjit::proc`s are compiled in **modules**. By default, the module is the
 procedure's namespace. A module is compiled as a single unit of C the first
 time any of its procedures is called. Inside a module:
 
-- calls between `jit::proc`s are direct C calls, with unboxed arguments and
+- calls between `tjit::proc`s are direct C calls, with unboxed arguments and
   return values;
 - the backend sees the whole module, so it can optimize across procedures,
   and it inlines calls to small procedures by itself.
@@ -138,8 +138,8 @@ parameters without a type, the compiler also compiles a **variant** of
 the callee with those parameters typed, and the call goes to it:
 
 ```tcl
-jit::proc sq {x} { expr {$x * $x} }      ;# no hints
-jit::proc sum {n:int} int {
+tjit::proc sq {x} { expr {$x * $x} }      ;# no hints
+tjit::proc sum {n:int} int {
     set s 0
     for {set i 0} {$i < $n} {incr i} { incr s [sq $i] }   ;# calls sq with an int x
     return $s
@@ -156,10 +156,10 @@ the same as declaring `x:int`.
   typed variable cannot do what the untyped one could, such as `incr` of a
   `double`) is dropped, and its callers call the procedure itself.
 - Calls from Tcl and from other modules use the procedure as declared.
-- `jit::report` lists a call of a variant under the procedure's name;
-  `jit::dump c` shows the variants as `name%int`, `name%double,obj`...
+- `tjit::report` lists a call of a variant under the procedure's name;
+  `tjit::dump c` shows the variants as `name%int`, `name%double,obj`...
 
-Redefining, renaming, or deleting a `jit::proc` invalidates its module,
+Redefining, renaming, or deleting a `tjit::proc` invalidates its module,
 which is recompiled on the next call. Calls from other modules go through
 the Tcl command, so they always see the current definition.
 
@@ -185,12 +185,12 @@ translate. See [Calling Tcl](calls.md).
 ## Global configuration
 
 ```tcl
-jit::configure                    ;# -enable 1 -onfail error -opt -O2 -backend mir
-jit::configure -onfail interp     ;# a module that fails to compile runs interpreted (with a warning)
-jit::configure -enable 0          ;# jit::proc defines plain procs from now on
-jit::configure -opt -O1           ;# backend optimization level
-jit::configure -backend jitc      ;# use the jitc package instead of libjtmir
-jit::configure -cache ""          ;# no compile cache on disk
+tjit::configure                    ;# -enable 1 -onfail error -opt -O2 -backend mir
+tjit::configure -onfail interp     ;# a module that fails to compile runs interpreted (with a warning)
+tjit::configure -enable 0          ;# tjit::proc defines plain procs from now on
+tjit::configure -opt -O1           ;# backend optimization level
+tjit::configure -backend jitc      ;# use the jitc package instead of libjtmir
+tjit::configure -cache ""          ;# no compile cache on disk
 ```
 
 The environment variable `JT_BACKEND=mir|jitc` picks the backend at load
@@ -207,13 +207,13 @@ so the C compiler doesn't run either. For tcllib's statistics package (164
 procedures), compiling takes 3.8 s the first time and 0.9 s from the cache.
 
 - The directory is `-cache` (default: `$JT_CACHE`, else
-  `$XDG_CACHE_HOME/jitc-tcl`, else `~/.cache/jitc-tcl`). An empty value
+  `$XDG_CACHE_HOME/tjit`, else `~/.cache/tjit`). An empty value
   keeps the cache in memory only.
 - An entry is used only when everything that went into it is the same: the
   procedures' bytecode and signatures, the Tcl version, the backend and its
-  options, the version of jitc-tcl itself, and what the compiler saw outside
-  the module (which names were `jit::proc`s, with which signatures, or plain
+  options, the version of tjit itself, and what the compiler saw outside
+  the module (which names were `tjit::proc`s, with which signatures, or plain
   commands). Otherwise the module is compiled again and the entry replaced.
-- `jit::cache info` reports the directory and the hits and misses;
-  `jit::cache clear` deletes the entries. Deleting the directory is safe.
+- `tjit::cache info` reports the directory and the hits and misses;
+  `tjit::cache clear` deletes the entries. Deleting the directory is safe.
 - Only load cache files you trust: an entry contains code that will run.

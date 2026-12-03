@@ -3,7 +3,7 @@
 name: book
 on:
   push:
-    branches: [main]
+    branches: [master]
     paths: ['docs/book/**', '.github/workflows/book.yml']
   workflow_dispatch:
 permissions:

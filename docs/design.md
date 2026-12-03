@@ -1,7 +1,7 @@
-# jitc-tcl — Design
+# tjit — Design
 
 > Status: fases 1 e 2 implementadas (2026-12-01); ver §14 e §15. Nome do pacote
-> provisório: `jitc::tcl`. Comando principal: `jit::proc`.
+> provisório: `tjit`. Comando principal: `tjit::proc`.
 
 ## 1. Objetivo
 
@@ -11,16 +11,16 @@ linguagem, seja traduzido para C e compilado em memória pelo
 caminhos quentes, como parsers, tokenizadores, laços numéricos e
 validadores, rodem perto da velocidade de C sem que o programador escreva C.
 
-O princípio central: **todo `jit::proc` é também uma `proc` Tcl válida**.
+O princípio central: **todo `tjit::proc` é também uma `proc` Tcl válida**.
 Se o jitc não estiver disponível, ou se a compilação falhar num modo
 permissivo, o mesmo código roda interpretado e dá o mesmo resultado.
 
 ### Não-objetivos
 
 - Não é um JIT transparente para qualquer Tcl. Só o código marcado com
-  `jit::proc` é compilado.
+  `tjit::proc` é compilado.
 - Não substitui o interpretador nem exige mudanças no core do Tcl.
-- Não suporta `upvar`/`uplevel` *para dentro* de um `jit::proc`, nem `yield`
+- Não suporta `upvar`/`uplevel` *para dentro* de um `tjit::proc`, nem `yield`
   de dentro de código compilado (ver §8).
 
 ### Por que especializar tipos (resultado do estudo)
@@ -45,7 +45,7 @@ por `lib/signature.tcl`. O custo de suportar as duas é um único parser de
 ### 2.1 Dicas na assinatura
 
 ```tcl
-jit::proc count_digits {s:string {from:int 0}} int {
+tjit::proc count_digits {s:string {from:int 0}} int {
     set n 0
     set len [string length $s]
     for {set i $from} {$i < $len} {incr i} {
@@ -58,14 +58,14 @@ jit::proc count_digits {s:string {from:int 0}} int {
 ### 2.2 Opção `-types` (lista de argumentos 100% Tcl padrão)
 
 ```tcl
-jit::proc count_digits {s {from 0}} {
+tjit::proc count_digits {s {from 0}} {
     ...
 } -types {s string from int -> int}
 ```
 
 ### 2.3 Regras
 
-- Forma geral: `jit::proc name arglist ?rettype? body ?options?`.
+- Forma geral: `tjit::proc name arglist ?rettype? body ?options?`.
 - O `rettype` está presente se e somente se a palavra depois dele (o corpo)
   não começa com `-`. Como as opções sempre começam com `-`, não há
   ambiguidade.
@@ -111,7 +111,7 @@ jit::proc count_digits {s {from 0}} {
   tipo único, a variável vira `obj`. Não há dica de tipo para locais na v1;
   isso fica como questão em aberto (§12).
 - **Inteiros**: 64 bits. Em caso de overflow, **erro**
-  (`JITC TCL OVERFLOW`), sem promoção a bignum. Isso diverge
+  (`TJIT OVERFLOW`), sem promoção a bignum. Isso diverge
   conscientemente do Tcl e fica documentado.
 - **Strings**: no Tcl 9, `string index` é O(1) sobre a representação
   Unicode. Convertendo uma vez na entrada, `string index $s $i` vira
@@ -131,14 +131,14 @@ jit::proc count_digits {s {from 0}} {
 - `set`, `incr`, `append` e `lappend` em variáveis locais escalares;
 - `expr` com operadores aritméticos, de comparação, lógicos e bit a bit, e
   as funções matemáticas comuns;
-- `if`, `while`, `for`, `foreach` (sobre `list` e, via `jit::chars`, sobre
+- `if`, `while`, `for`, `foreach` (sobre `list` e, via `tjit::chars`, sobre
   `string`), `switch` com padrões literais (`-exact`), `break`, `continue`,
   `return`, `error`, `throw` e `try` simples;
 - `string index|range|length|first|last|equal|compare|is <classe>|map`
   (com mapa constante), `string cat`;
 - `list`, `lindex`, `llength`, `lrange`, `lappend`, `lset` em locais;
   `dict get|set|exists` (boxed);
-- chamadas a outros `jit::proc` (direta, §6.1) e a comandos Tcl quaisquer
+- chamadas a outros `tjit::proc` (direta, §6.1) e a comandos Tcl quaisquer
   (saída, §6.2).
 
 **Fora (erro de compilação com mensagem clara)**
@@ -152,9 +152,9 @@ jit::proc count_digits {s {from 0}} {
 ## 5. Arquitetura e pipeline
 
 ```
-jit::proc ──► signature::parse ──► cria proc interpretada (fallback, sempre)
+tjit::proc ──► signature::parse ──► cria proc interpretada (fallback, sempre)
                      │
-                     ▼ (na 1ª chamada, ou em jit::compile)
+                     ▼ (na 1ª chamada, ou em tjit::compile)
          getbytecode da proc de fallback
                      │
                      ▼
@@ -181,14 +181,14 @@ Por isso a tradução opcode → IR fica isolada (`lib/frontend/tcl90.tcl`,
 `tcl91.tcl`, …). Se ficar frágil demais, um parser de fonte próprio pode
 substituí-la sem mexer no resto.
 
-**Compilação preguiçosa.** `jit::proc` cria a proc interpretada na hora e
+**Compilação preguiçosa.** `tjit::proc` cria a proc interpretada na hora e
 registra um stub. A primeira chamada compila o **módulo inteiro** e troca o
-stub pela porta compilada. `jit::compile ?módulo?` força a compilação
+stub pela porta compilada. `tjit::compile ?módulo?` força a compilação
 antecipada.
 
 ### 5.1 Módulos
 
-- Um módulo é o conjunto de `jit::proc` que vira **uma cdef**. O padrão é o
+- Um módulo é o conjunto de `tjit::proc` que vira **uma cdef**. O padrão é o
   namespace; `-module` muda isso.
 - Motivo: o MIR só faz inline dentro da mesma cdef, e chamadas entre cdefs
   diferentes (`use`/`symbols`) nunca recebem inline (README do jitc).
@@ -198,10 +198,10 @@ antecipada.
 
 ### 5.2 Duas portas por função
 
-Cada `jit::proc foo` gera:
+Cada `tjit::proc foo` gera:
 
 1. **Porta tipada (C)**: `static RT_ret foo__t(RT_ctx *ctx, int64_t a, RT_str s)`,
-   usada por outros `jit::proc` do módulo, sem `Tcl_Obj` e sem lookup.
+   usada por outros `tjit::proc` do módulo, sem `Tcl_Obj` e sem lookup.
 2. **Porta Tcl**: um `Tcl_ObjCmdProc` que confere `objc`, aplica padrões,
    converte os argumentos conforme os tipos, chama a porta tipada e converte
    o retorno. É o que o Tcl comum chama.
@@ -211,20 +211,20 @@ e o `-errorcode` montados no `interp` via `ctx`.
 
 ## 6. Interação com outras procs
 
-### 6.1 `jit::proc` → `jit::proc`: chamada direta
+### 6.1 `tjit::proc` → `tjit::proc`: chamada direta
 
 - Dentro do mesmo módulo, é uma chamada C para a porta tipada.
 - De módulos diferentes, passa por `jitc` `use`/`symbols`, ainda direta,
   mas sem inline.
 - **Vinculação na compilação e invalidação por evento**: o pacote coloca
-  `trace add command {rename delete}` em cada `jit::proc` e intercepta a
-  redefinição via `jit::proc`/`proc`. Qualquer mudança invalida os
+  `trace add command {rename delete}` em cada `tjit::proc` e intercepta a
+  redefinição via `tjit::proc`/`proc`. Qualquer mudança invalida os
   módulos dependentes, que são recompilados na próxima chamada. Não há
   guarda por chamada.
 - Diferença observável em relação ao Tcl: uma execução já em andamento
   termina com a versão antiga.
 
-### 6.2 `jit::proc` → comando Tcl comum: saída
+### 6.2 `tjit::proc` → comando Tcl comum: saída
 
 - Via `Tcl_EvalObjv`. Os argumentos são encaixotados (`Tcl_Obj`) e o
   resultado é convertido para o tipo esperado pelo contexto (ou fica `obj`).
@@ -233,22 +233,22 @@ e o `-errorcode` montados no `interp` via `ctx`.
 - `-strict` transforma saídas em erro de compilação, e o compilador emite
   um aviso listando cada saída (com linha) mesmo sem `-strict`.
 - Limitações:
-  - o comando chamado **não enxerga** as variáveis do `jit::proc`, então
+  - o comando chamado **não enxerga** as variáveis do `tjit::proc`, então
     `upvar 1`/`uplevel 1` lá dentro apontam para o frame de quem chamou o
-    `jit::proc`. Isso fica documentado. Futuramente, um `CallFrame` mínimo
+    `tjit::proc`. Isso fica documentado. Futuramente, um `CallFrame` mínimo
     pode ser empilhado quando houver saídas;
   - `yield` dentro do comando chamado falha com "cannot yield: C stack
     busy".
 - Comandos internos mapeados (`string`, `list`, `dict`… do §4) **não** são
   saídas, porque viram C direto.
 
-### 6.3 Tcl comum → `jit::proc`
+### 6.3 Tcl comum → `tjit::proc`
 
 É um comando como outro qualquer, pela porta Tcl (§5.2).
 
 ### 6.4 Futuro: promoção automática
 
-Quando um `jit::proc` chama uma `proc` comum cujo corpo cabe no subconjunto,
+Quando um `tjit::proc` chama uma `proc` comum cujo corpo cabe no subconjunto,
 o compilador pode compilá-la também, com tipos inferidos no ponto de
 chamada e a mesma invalidação. Isso fica atrás de uma opção (`-promote`),
 porque muda o comportamento de procs que não foram marcadas.
@@ -285,12 +285,12 @@ porque muda o comportamento de procs que não foram marcadas.
   Tcl.
 - **`#line`**: o C gerado traz `#line N "proc:nome"`. Com `jitc -g -O2`, o
   gdb mostra a linha **Tcl**.
-- **`jit::dump c|ir|mir nome`** mostra cada estágio (o MIR vem via
+- **`tjit::dump c|ir|mir nome`** mostra cada estágio (o MIR vem via
   `jitc::dump mir`).
-- **Teste diferencial**: o modo `jit::configure -verify 1` roda as duas
+- **Teste diferencial**: o modo `tjit::configure -verify 1` roda as duas
   versões, compilada e interpretada, e compara resultado e erro. É o
   principal mecanismo contra divergência semântica.
-- **Relatório de compilação**: `jit::report nome` lista os tipos inferidos,
+- **Relatório de compilação**: `tjit::report nome` lista os tipos inferidos,
   as saídas para o Tcl e as decisões de inline.
 
 ## 9. Runtime em C
@@ -312,13 +312,13 @@ inline):
 
 ## 10. Empacotamento
 
-- Pacote `jitc::tcl`, escrito em Tcl, mais o backend nativo `libjtmir`
+- Pacote `tjit`, escrito em Tcl, mais o backend nativo `libjtmir`
   (`native/`, §19). O jitc (`>= 0.9`) é um backend opcional, usado só pela
   API pública dele (`symbols`, `bind`, `dump`).
 - Estrutura:
   ```
-  jitc-tcl/
-    lib/        signature.tcl, frontend/, ir/, types/, codegen/, runtime.h, jitctcl.tcl
+  tjit/
+    lib/        signature.tcl, frontend/, ir/, types/, codegen/, runtime.h, tjit.tcl
     tests/      *.test (tcltest), incluindo testes diferenciais
     bench/      comparações com interpretado, rl_json, jitclib::json_check
     docs/       design.md, estudo.md
@@ -331,7 +331,7 @@ inline):
 |---|---|
 | divergência semântica em casos de borda (Unicode, formatação de double, overflow) | teste diferencial (§8), documentar as divergências deliberadas |
 | opcodes mudam entre versões do Tcl | front-end isolado por versão, testes por versão |
-| o usuário cai em saídas para o Tcl e não ganha nada | avisos de compilação, `-strict`, `jit::report` |
+| o usuário cai em saídas para o Tcl e não ganha nada | avisos de compilação, `-strict`, `tjit::report` |
 | tempo de compilação (5–30 ms por cdef, medido) em procs pouco usadas | compilação preguiçosa e por módulo; o cache do jitc evita repetir |
 | jitc só suporta Linux x86_64/aarch64 | fallback interpretado automático em outras plataformas |
 
@@ -345,9 +345,9 @@ inline):
    tokenizador JSON em Tcl puro, medido contra o interpretado e contra
    `jitclib::json_check` (re2c em C). `bytes` e `dict` ficaram para depois.
 3. **Módulos e chamadas** ✅ (§16, §17 variáveis do Tcl): saídas para o Tcl, chamadas entre
-   módulos, invalidação por trace, `-strict`, `jit::report`. Inline nível
+   módulos, invalidação por trace, `-strict`, `tjit::report`. Inline nível
    A e chamadas diretas em C entre módulos ficaram para depois.
-4. **Ferramentas**: `#line`/`-g`, `jit::dump`, `jit::report`, modo
+4. **Ferramentas**: `#line`/`-g`, `tjit::dump`, `tjit::report`, modo
    `-verify`.
 5. **Avançado**: `list`/`dict` com elementos tipados, inline nível B (o nível A está no §28),
    promoção automática, `CallFrame` mínimo para saídas.
@@ -356,13 +356,13 @@ inline):
    e a documentação vira um livro no estilo mdBook, publicado no GitHub
    Pages, com exemplos executáveis para cada recurso:
    instalação, assinaturas e tipos, o que compila em C × o que sai para o
-   Tcl (com `jit::report`), módulos e invalidação (inclusive a
-   consequência de trocar um `jit::proc` por `proc`, §16), diferenças em
+   Tcl (com `tjit::report`), módulos e invalidação (inclusive a
+   consequência de trocar um `tjit::proc` por `proc`, §16), diferenças em
    relação ao Tcl, mensagens de erro e como corrigi-las, e benchmarks.
 
 ## 13. Questões em aberto
 
-- Dicas de tipo para **variáveis locais** (`jit::type i int`?) ou só
+- Dicas de tipo para **variáveis locais** (`tjit::type i int`?) ou só
   inferência?
 - Tipos parametrizados (`list<int>`, `dict<string,int>`) valem a
   complexidade?
@@ -377,7 +377,7 @@ inline):
 
 | arquivo | papel |
 |---|---|
-| `lib/jitctcl.tcl` | pacote: `jit::proc`, `jit::compile`, `jit::dump c\|types`, `jit::configure`; registro de módulos, stubs de compilação preguiçosa |
+| `lib/tjit.tcl` | pacote: `tjit::proc`, `tjit::compile`, `tjit::dump c\|types`, `tjit::configure`; registro de módulos, stubs de compilação preguiçosa |
 | `lib/signature.tcl` | as duas sintaxes de dicas (§2) |
 | `lib/frontend.tcl` | `getbytecode lambda` (compila no namespace certo, sem procs auxiliares), normalização de opcodes, mapa pc → linha/comando |
 | `lib/analyze.tcl` | interpretação abstrata do bytecode: tipos das variáveis, da pilha e dos retornos; ponto fixo no módulo para inferir retornos de procs recursivas e mutuamente recursivas; verificação do subconjunto com mensagens com linha |
@@ -397,7 +397,7 @@ inline):
   funções `double int entier wide round bool abs min max sqrt exp log log10
   sin cos tan asin acos atan sinh cosh tanh floor ceil pow atan2 fmod hypot`.
 - `if`/`elseif`/`else`, `while`, `for`, `break`, `continue`, `return`.
-- Chamadas a `jit::proc` do mesmo módulo (C direto, com limite de
+- Chamadas a `tjit::proc` do mesmo módulo (C direto, com limite de
   profundidade).
 
 ### Resultados (`bench/numeric.tcl`, Ryzen 7 3700U, Tcl 9.0.2, jitc 0.9 -O2)
@@ -418,19 +418,19 @@ Compilar o módulo com as 5 procs (análise em Tcl + codegen + MIR) leva
 - **Parâmetro sem tipo é erro** na fase 1. O tipo `obj` chega com as
   saídas para o Tcl (fase 3).
 - **Retorno sem tipo é inferido**, e não tratado como `obj`.
-- **Overflow de 64 bits é erro** `JITC TCL OVERFLOW`. Os testes
+- **Overflow de 64 bits é erro** `TJIT OVERFLOW`. Os testes
   diferenciais aceitam exatamente essa divergência: o jit dá esse erro
   quando o Tcl produziria um bignum.
 - **Parâmetros tipados são normalizados na entrada**: `x:double` chamado
   com `3` vale `3.0`, e `return $x` devolve `3.0`. O Tcl devolveria `3`.
 - **Variável possivelmente não definida é erro de compilação**. O Tcl só
   falharia em tempo de execução.
-- **Limite de recursão** entre `jit::proc`s: 10000. O padrão do Tcl é
+- **Limite de recursão** entre `tjit::proc`s: 10000. O padrão do Tcl é
   1000, então o jit aceita mais.
 
 ### Limitações conhecidas (para as próximas fases)
 
-- ~~`rename`/`proc` por cima de um `jit::proc` não invalidam os
+- ~~`rename`/`proc` por cima de um `tjit::proc` não invalidam os
   dependentes~~: resolvido na fase 3 (traces de comando, §16).
 - Laços compilados não checam `interp cancel`/limits: um laço infinito não
   pode ser interrompido. Planejado: checagem barata em back-edges (fase 4).
@@ -512,11 +512,11 @@ Compilar o módulo com as 5 procs (análise em Tcl + codegen + MIR) leva
 
 ### Resultados (`bench/json.tcl`, documento JSON de 1 MB, Ryzen 7 3700U)
 
-| | interpretado | jit::proc | ganho |
+| | interpretado | tjit::proc | ganho |
 |---|---|---|---|
 | tokenizar (304 mil tokens numa lista) | 538 ms | 62 ms | 8,6× |
 | contar tokens (só varredura) | 455 ms | 11 ms | 41× |
-| `jitclib::json_check` (re2c em C, referência) | — | 2,5 ms | jit::proc 4,5× mais lento que C escrito à mão |
+| `jitclib::json_check` (re2c em C, referência) | — | 2,5 ms | tjit::proc 4,5× mais lento que C escrito à mão |
 
 O perfil do `tokenize` compilado mostra que o custo está na alocação de
 `Tcl_Obj` e no crescimento da lista (alocador do Tcl, dados por thread).
@@ -555,24 +555,24 @@ compilação:
 | tipo       | quando                                   | como                                   |
 |------------|------------------------------------------|----------------------------------------|
 | `mathfunc` | `tcl::mathfunc::NOME`                     | C inline                               |
-| `call`     | `jit::proc` do mesmo módulo               | chamada C à porta tipada               |
-| `xcall`    | `jit::proc` de outro módulo               | pelo comando Tcl, resultado convertido para o tipo declarado do alvo |
+| `call`     | `tjit::proc` do mesmo módulo               | chamada C à porta tipada               |
+| `xcall`    | `tjit::proc` de outro módulo               | pelo comando Tcl, resultado convertido para o tipo declarado do alvo |
 | `escape`   | qualquer outro comando, ou nome calculado | `Tcl_EvalObjv`, resultado `obj`        |
 
 - **Saída** (`jt_escape`): o vetor é `{::apply {args {{*}$args} NS} cmd
   arg…}`. O comando resolve como resolveria dentro do namespace do
-  `jit::proc`, e roda abaixo de um quadro de proc descartável: `upvar 1`
+  `tjit::proc`, e roda abaixo de um quadro de proc descartável: `upvar 1`
   e `uplevel 1` no chamado caem nesse quadro, nunca no de quem chamou o
-  `jit::proc`. O lambda é um literal do módulo, então o bytecode dele é
+  `tjit::proc`. O lambda é um literal do módulo, então o bytecode dele é
   compilado uma vez só.
 - Argumentos numéricos e chars são encaixotados (`Tcl_Obj` temporário). Os
   objetos são passados emprestados, sem cópia.
 - O resultado de uma saída é `obj`. Para usá-lo como número é preciso
   converter (`int()`/`double()`), como qualquer string. Exceção: `xcall`
-  já converte para o tipo de retorno declarado do `jit::proc` chamado.
+  já converte para o tipo de retorno declarado do `tjit::proc` chamado.
 - `break`/`continue` vindos do comando chamado viram erro (o `apply`
   produz `invoked "break" outside of a loop`). Outros códigos não-OK viram
-  erro `JITC TCL RETURNCODE`.
+  erro `TJIT RETURNCODE`.
 - **Parâmetros sem tipo** são aceitos e valem `string`.
 - **`args`** (último parâmetro, sempre `list`): a porta Tcl monta a lista
   com as palavras restantes (`Tcl_NewListObj` sobre `objv`), e a mensagem
@@ -583,7 +583,7 @@ compilação:
 
 ### Comandos que precisam do quadro de quem chama
 
-Um `jit::proc` não tem quadro Tcl: as variáveis vivem em C. Por isso são
+Um `tjit::proc` não tem quadro Tcl: as variáveis vivem em C. Por isso são
 rejeitados na compilação, com mensagem que sugere a forma de valor:
 `set/unset/incr/append/lappend/lassign/lset/upvar/uplevel/global/variable/
 eval/catch/try/…` chamados como saída, `dict` com variável (`dict set`,
@@ -605,13 +605,13 @@ direto, sem o `apply`):
 
 | opcode | comando |
 |---|---|
-| `strmap` | `string map [list A B] S` (helper `::jitc::tcl::rt::strmap`) |
+| `strmap` | `string map [list A B] S` (helper `::tjit::rt::strmap`) |
 | `strtrim`, `strtrimLeft`, `strtrimRight` | `::tcl::string::trim…` |
 | `strreplace` | `::tcl::string::replace` |
 | `concatStk N` | `::concat` |
-| `listConcat` (`list {*}$l x`) | `::jitc::tcl::rt::listConcat` |
+| `listConcat` (`list {*}$l x`) | `::tjit::rt::listConcat` |
 | `lindexMulti N` | `::lindex` |
-| `lsetList`, `lsetFlat N` | `::jitc::tcl::rt::lset` (o resultado vai para a variável pelo `storeScalar` seguinte) |
+| `lsetList`, `lsetFlat N` | `::tjit::rt::lset` (o resultado vai para a variável pelo `storeScalar` seguinte) |
 | `dictGet N`, `dictExists N` | `::tcl::dict::get`, `::tcl::dict::exists` (este devolve `int`) |
 | `lreplace4 N 1` / `lreplace4 N 2` | `::lreplace` / `::linsert` |
 | `clockRead N` | `::tcl::clock::clicks/milliseconds/microseconds/seconds` (`int`) |
@@ -638,11 +638,11 @@ Continuam recusados, com mensagem, os opcodes que mexem em variáveis ou
 no quadro: `dict set/incr/append/lappend`, `dict for/map`, `info exists`,
 `lmap`, `{*}` em chamadas, `catch`/`try`, arrays, `upvar`/`variable`.
 
-### `-strict` e `jit::report`
+### `-strict` e `tjit::report`
 
 - `-strict` transforma em erro de compilação toda saída, chamada
   `xcall` e chamada de comando calculado.
-- `jit::report NOME` compila o módulo (se preciso) e devolve
+- `tjit::report NOME` compila o módulo (se preciso) e devolve
   `module M return T calls {{line L kind direct|module|tcl command C} …}
   escapes N`.
 
@@ -651,17 +651,17 @@ no quadro: `dict set/incr/append/lappend`, `dict for/map`, `info exists`,
 - Todo comando instalado (stub ou compilado) recebe `trace add command
   {rename delete}`. As trocas feitas pelo próprio pacote rodam com um
   contador `internal` levantado, e os traces as ignoram.
-- `proc`/`rename`/`namespace delete` por cima de um `jit::proc` o tiram do
+- `proc`/`rename`/`namespace delete` por cima de um `tjit::proc` o tiram do
   controle do jit: sai do registro e do módulo, e o resto do módulo é
   invalidado (recompila na próxima chamada, agora tratando o nome como
   saída).
-- Um `jit::proc` **compilado** renomeado continua funcionando com o nome
+- Um `tjit::proc` **compilado** renomeado continua funcionando com o nome
   novo, congelado. Um **stub** renomeado vira a `proc` Tcl equivalente
   (corpo original), porque compilar exigiria o registro que ele perdeu.
 - Módulos que chamam um proc via `xcall` foram compilados contra a
   assinatura dele. Redefinir ou remover esse proc invalida esses módulos
   também.
-- Consequência: se um `jit::proc` usado como número (`[g $n] + 1`) é
+- Consequência: se um `tjit::proc` usado como número (`[g $n] + 1`) é
   trocado por uma `proc` comum, o chamador deixa de compilar com a
   mensagem de string usada como número. Com `-onfail interp`, roda
   interpretado.
@@ -672,14 +672,14 @@ no quadro: `dict set/incr/append/lappend`, `dict for/map`, `info exists`,
   por chamada C direta via `jitc` `use`/`symbols`.
 - `errorInfo` de um erro numa saída mostra o quadro do `apply`
   (`lambda term "args {{*}$args} NS"`), e não ganha as linhas do
-  `jit::proc` (fase 4).
+  `tjit::proc` (fase 4).
 - `yield` dentro do comando chamado falha ("cannot yield: C stack busy").
 - O aviso de compilação listando as saídas não foi implementado; o
-  `jit::report` cumpre esse papel sob demanda.
+  `tjit::report` cumpre esse papel sob demanda.
 
 ## 17. Variáveis que vivem no Tcl
 
-As variáveis de um `jit::proc` vivem em C. As de namespace, globais e as
+As variáveis de um `tjit::proc` vivem em C. As de namespace, globais e as
 de quem chamou continuam no Tcl, e são acessadas pela API de variáveis.
 
 ### Ligação
@@ -691,7 +691,7 @@ numa **ligação** (`localT` `link`). A variável C guarda o **nome**:
 |---|---|---|
 | `variable x`, `global x`, `namespace upvar ns x y` (literais) | absoluto, calculado na compilação (`::ns::x`) | em qualquer quadro |
 | `upvar #0 $tok state` | absoluto, calculado na execução (`::` + nome, se relativo) | em qualquer quadro |
-| `upvar 1 $name v`, `upvar $name v` | o nome dado | no **quadro corrente**, que é o de quem chamou, porque um `jit::proc` não empilha quadro |
+| `upvar 1 $name v`, `upvar $name v` | o nome dado | no **quadro corrente**, que é o de quem chamou, porque um `tjit::proc` não empilha quadro |
 | `namespace upvar $ns …` (calculado) | `jt_tv_ns` na execução | em qualquer quadro |
 
 - `upvar` com nível 2 ou mais, `#N` com N > 0, ou nível calculado: erro
@@ -732,8 +732,8 @@ da pilha. Em C:
 
 ### Chamadas e quadros
 
-- Um `jit::proc` cujo corpo usa `upvar` relativo (nível 1 ou sem nível)
-  **não pode ser chamado de outro `jit::proc`**, nem direto nem entre
+- Um `tjit::proc` cujo corpo usa `upvar` relativo (nível 1 ou sem nível)
+  **não pode ser chamado de outro `tjit::proc`**, nem direto nem entre
   módulos. Quem chama não tem quadro Tcl para oferecer. É erro de
   compilação no chamador. Chamado do Tcl, funciona.
 - Variáveis ligadas são lidas a cada acesso: uma saída para o Tcl que
@@ -888,8 +888,8 @@ fixado num commit.
   literais estáticas, §15).
 - **Erros de compilação** (bugs do gerador, em princípio) vêm com a linha
   do C e um `^` na coluna. Símbolos não resolvidos dão `JTMIR LINK`.
-- `jit::dump mir NOME` mostra o MIR do módulo nos dois backends.
-- `jit::configure -backend mir|jitc` escolhe o backend (`$JT_BACKEND`
+- `tjit::dump mir NOME` mostra o MIR do módulo nos dois backends.
+- `tjit::configure -backend mir|jitc` escolhe o backend (`$JT_BACKEND`
   também). A ordem padrão é mir, depois jitc.
 
 ### Build
@@ -940,7 +940,7 @@ local (ou `NOME` / `NOME(...)` de uma variável ligada), a chamada passa por
 um lambda que:
 
 1. faz `upvar` das ligações (`#0` para nomes absolutos; `1`, o quadro de
-   quem chamou o `jit::proc`, para os outros);
+   quem chamou o `tjit::proc`, para os outros);
 2. cria as locais no seu quadro, com os valores atuais (as não definidas
    ficam não definidas);
 3. chama o comando;
@@ -995,7 +995,7 @@ por comandos que escrevem variáveis caíram de 216 para 42.
   instrução está. O tratador põe o código em `_jtcode`, libera os valores
   próprios da pilha acima da profundidade em que a faixa começou e segue
   para o alvo do catch. Isso vale também para erros de chamadas diretas
-  entre `jit::proc`, saídas para o Tcl e helpers.
+  entre `tjit::proc`, saídas para o Tcl e helpers.
 - `pushResult`, `pushReturnCode`, `pushReturnOpts` (`Tcl_GetReturnOptions`
   com `_jtcode`), e `endCatch` limpa o resultado, como no Tcl.
 - `break`/`continue` dentro de um catch viram os códigos 3 e 4. `return
@@ -1040,16 +1040,16 @@ string e o número é encaixotado na aresta.
 2370 → **2575 procs compilando (71,3%)**. As recusas por `catch`/`try` (189)
 sumiram.
 
-## 22. Escotilha: jit::tcl
+## 22. Escotilha: tjit::tcl
 
-`jit::tcl ?nomes? script` roda `script` interpretado, no meio de um
-`jit::proc`, para o que o compilador recusa (`uplevel`, `subst`, `eval`,
+`tjit::tcl ?nomes? script` roda `script` interpretado, no meio de um
+`tjit::proc`, para o que o compilador recusa (`uplevel`, `subst`, `eval`,
 arrays locais…) sem ter de mover o trecho para uma `proc` à parte.
 
 ```tcl
-jit::proc f {s} {
+tjit::proc f {s} {
     set n [string length $s]          ;# compilado
-    jit::tcl {s count} {              ;# interpretado
+    tjit::tcl {s count} {              ;# interpretado
         foreach c [split $s ""] { incr tmp($c) }
         set count [array size tmp]
     }
@@ -1064,13 +1064,13 @@ jit::proc f {s} {
   (`uplevel 1`), e os valores finais voltam para as variáveis em C (as
   apagadas ficam não definidas). Variáveis ligadas (`variable`, `upvar`)
   com esses nomes são ligadas no quadro.
-- O resultado de `jit::tcl` é o do script; erros propagam com a mensagem e
+- O resultado de `tjit::tcl` é o do script; erros propagam com a mensagem e
   o `errorCode` do script. `return`, `break` e `continue` dentro do script
-  são erro (`JITC TCL ESCAPECODE`): afetariam só o quadro descartável.
+  são erro (`TJIT ESCAPECODE`): afetariam só o quadro descartável.
 - Com um script calculado, a lista de nomes é obrigatória.
-- Fora de um `jit::proc`, `jit::tcl` só roda o script no quadro de quem a
+- Fora de um `tjit::proc`, `tjit::tcl` só roda o script no quadro de quem a
   chamou. O mesmo código vale como Tcl comum.
-- `jit::report` lista o `jit::tcl` entre as saídas, e `-strict` o recusa,
+- `tjit::report` lista o `tjit::tcl` entre as saídas, e `-strict` o recusa,
   como qualquer saída.
 
 ## 23. Arrays locais, uplevel, variable $nome, upvar 0
@@ -1079,7 +1079,7 @@ jit::proc f {s} {
 
 Um local usado com operações de array (`set a($k) …`, `incr cnt($c)`,
 `array set a …`) vira um **array privado do Tcl**, com um nome único por
-chamada (`::jitc::tcl::la::<n>_<nome>`). Ele é criado na entrada (só o nome:
+chamada (`::tjit::la::<n>_<nome>`). Ele é criado na entrada (só o nome:
 a variável nasce no primeiro uso) e apagado em todas as saídas, normais ou de
 erro. Com isso:
 
@@ -1102,21 +1102,21 @@ por chamada.
 ### uplevel
 
 `uplevel ?nível? script` é uma saída para o Tcl. O lambda da saída ocupa o
-lugar que seria o quadro do `jit::proc`, então qualquer nível relativo cai
+lugar que seria o quadro do `tjit::proc`, então qualquer nível relativo cai
 onde cairia no Tcl (`uplevel 1` → quem chamou). Um proc que usa `uplevel`
 relativo, como um que usa `upvar` relativo, não pode ser chamado
-diretamente de outro `jit::proc` (§17).
+diretamente de outro `tjit::proc` (§17).
 
 ### variable $nome e upvar 0
 
 - `variable $nome` (nome calculado; os literais já eram compilados) é uma
   saída para o Tcl no namespace do proc: cria a variável de namespace. A
-  local de mesmo nome (a cauda) não existe no `jit::proc`; uma leitura dela
+  local de mesmo nome (a cauda) não existe no `tjit::proc`; uma leitura dela
   por nome literal dá erro em tempo de execução.
 - `upvar 0 $nome v` com nome qualificado (o padrão `variable $token; upvar 0
   $token state` do md5/sha1) equivale a `upvar #0`. Com nome não qualificado
   (uma local do próprio proc), dá erro em tempo de execução
-  (`JITC TCL UPVAR0`).
+  (`TJIT UPVAR0`).
 
 ### Efeito no tcllib
 
@@ -1178,7 +1178,7 @@ recusas por variáveis caíram de 357 para 22.
 `switch` com padrões escapados (o Tcl não o compila, e as cláusulas são
 scripts no quadro do proc), `return -level 2` e outros códigos (exigem
 quadros reais), `vwait` e `trace` em variáveis, `dict append/lappend/incr`
-em variáveis. Para esses casos, há a escotilha `jit::tcl` (§22).
+em variáveis. Para esses casos, há a escotilha `tjit::tcl` (§22).
 
 ### Efeito no tcllib
 
@@ -1187,7 +1187,7 @@ em variáveis. Para esses casos, há a escotilha `jit::tcl` (§22).
 ## 26. Benchmark com o tcllib: o que ele mostrou
 
 `bench/tcllib.tcl` roda pacotes do tcllib interpretados e depois com todos
-os procs do pacote como `jit::proc` (um módulo por namespace, sem tipos; um
+os procs do pacote como `tjit::proc` (um módulo por namespace, sem tipos; um
 proc que o módulo não compila volta a ser proc) e confere que o resultado é
 idêntico. A primeira rodada achou erros, lentidões e um limite.
 
@@ -1216,7 +1216,7 @@ idêntico. A primeira rodada achou erros, lentidões e um limite.
   Tcl. Uma chamada simples ficou mais barata que no interpretador (0,22
   contra 0,25 µs); `regsub` com variável de saída passou de 3,5 para 1,4 µs
   (interpretado: 0,9). Se os stubs internos não existirem, o mesmo trabalho
-  é feito por um comando C (`::jitc::tcl::rt::here`) dentro de um `apply`.
+  é feito por um comando C (`::tjit::rt::here`) dentro de um `apply`.
 - **Valores passados por nome são movidos para o quadro**: a variável do
   quadro fica com a única referência, e o comando pode alterar o valor no
   lugar (`dict set`/`lappend` através de `upvar`), como no Tcl, em vez de
@@ -1261,7 +1261,7 @@ erro de overflow documentado (nunca um resultado errado).
 
 ### Também
 
-- Cada erro que sai de um `jit::proc` acrescenta `(jit::proc "nome")` ao
+- Cada erro que sai de um `tjit::proc` acrescenta `(tjit::proc "nome")` ao
   `errorInfo`, uma linha por proc compilado na pilha.
 - Os patches locais no gerador do MIR deixaram de ser necessários com o
   `-big`, e o build volta a usar o MIR sem alterações.
@@ -1392,7 +1392,7 @@ análise e o C.
 ### Dependências
 
 O resultado também depende do que a resolução de comandos viu fora do
-módulo: se um nome era `jit::proc` (com que assinatura e módulo) ou um
+módulo: se um nome era `tjit::proc` (com que assinatura e módulo) ou um
 comando. O `resolve` registra cada nome consultado com o seu estado
 (`DepState`), e um acerto confere todos de novo; se algum mudou, o módulo
 é recompilado e a entrada substituída. É a única consulta ao ambiente que
@@ -1400,13 +1400,13 @@ a análise faz.
 
 ### Disco
 
-- Diretório: `-cache` (`$JT_CACHE`, senão `$XDG_CACHE_HOME/jitc-tcl`,
-  senão `~/.cache/jitc-tcl`); vazio guarda só em memória.
+- Diretório: `-cache` (`$JT_CACHE`, senão `$XDG_CACHE_HOME/tjit`,
+  senão `~/.cache/tjit`); vazio guarda só em memória.
 - Arquivo: a lista `{chave entrada}` em UTF-8, comprimida com zlib, escrita
   num temporário e renomeada (leitores nunca veem meio arquivo).
 - Arquivo ilegível, chave diferente ou MIR que não carrega: recompila e
   regrava.
-- `jit::cache info|clear`. As suítes rodam sem cache em disco, salvo com
+- `tjit::cache info|clear`. As suítes rodam sem cache em disco, salvo com
   `JT_CACHE`; `cache.test` testa o cache em processos separados.
 
 ### Efeito
@@ -1474,9 +1474,9 @@ variable/global/upvar links it").
 
 Agora o acesso compila com uma checagem em tempo de execução (`unlinked`
 na análise; `if (!v<i>)` no `LinkC`). Sem link, a variável é uma local
-não definida, porque um jit::proc não guarda cópia local de uma variável
+não definida, porque um tjit::proc não guarda cópia local de uma variável
 ligada: leitura dá o erro do Tcl ("can't read"), `info exists` dá 0,
-`unset -nocomplain` não faz nada. Escrita é erro (`JITC TCL UNLINKED`),
+`unset -nocomplain` não faz nada. Escrita é erro (`TJIT UNLINKED`),
 a única divergência, e só no caminho que o Tcl trataria como local
 comum. Nas chamadas com espelhamento (`eval $script` espelha todos os
 locais), um link não ligado fica de fora em tempo de execução (`_nk`
@@ -1521,7 +1521,7 @@ leem tabelas de namespace no laço.
 
 ### Achado de passagem
 
-`namespace delete` de um namespace com dois `jit::proc`s do mesmo módulo
+`namespace delete` de um namespace com dois `tjit::proc`s do mesmo módulo
 derrubava o tclsh: o trace de remoção do primeiro invalida o módulo, e o
 `Install` recriava o stub do segundo dentro do namespace que estava
 morrendo. Durante a destruição `namespace exists` já dá 0; o `Install`
@@ -1551,13 +1551,13 @@ de 3 milhões de chamadas a `sq {x}`: 203 ms, contra 9,7 ms com `x:int`.
   é o do proc com outra assinatura, `idx` novo e `variant` = nome; o
   `fq` continua o do proc (mensagens, `errorInfo`).
 - Uma variante que não compila (por exemplo `incr` numa variável `double`,
-  que sem tipo seria checado em tempo de execução) levanta `JITC TCL
+  que sem tipo seria checado em tempo de execução) levanta `TJIT
   VARIANT` (`Variant` em volta do `once`, `MErr` nas checagens finais);
   `module` a marca como ruim e refaz a análise, com as chamadas indo ao
   proc. No máximo 4 variantes por proc.
 - Codegen: as variantes entram em `procs` (de `info vP`) e geram só a
   função C tipada, sem a porta Tcl (`entry`). `-inline`/`-noinline` valem
-  para elas (a assinatura é copiada). `jit::report` mostra a chamada com o
+  para elas (a assinatura é copiada). `tjit::report` mostra a chamada com o
   nome do proc.
 
 ### Efeito
@@ -1652,7 +1652,7 @@ compilador.
 ## 35. return -code / -level
 
 `return -code C -level L` (com C e L literais) e os códigos que ele produz
-passam a atravessar as chamadas diretas entre jit::procs como no Tcl.
+passam a atravessar as chamadas diretas entre tjit::procs como no Tcl.
 
 ### Semântica que se imita
 
@@ -1778,7 +1778,7 @@ A chamada direta (C) a uma proc que pode terminar em tailcall trata
 `JT_TAILPEND` rodando o trampolim ali e convertendo o resultado do interp
 para o tipo de retorno do alvo.
 
-Como nenhum jit::proc tem frame, rodar o comando "no frame de quem
+Como nenhum tjit::proc tem frame, rodar o comando "no frame de quem
 chamou" é só não empilhar nada: `tailcall uplevel 1 ...` e `tailcall set
 x 1` se comportam como no Tcl, e as locais não são espelhadas (já não
 existem no Tcl nesse ponto).
@@ -1792,10 +1792,10 @@ existem no Tcl nesse ponto).
 - `jitc` (C23) reserva `defer`: o parâmetro de `jt_tailcall` não pode ter
   esse nome.
 
-## 38. jit::memtime
+## 38. tjit::memtime
 
 `time` com alocações, em `native/jtmir.c` (`jtmir::memtime`, com
-`interp alias` para `jit::memtime`: sem frame próprio, o script roda no
+`interp alias` para `tjit::memtime`: sem frame próprio, o script roda no
 frame de quem chama, como no `time`).
 
 - Alocador de threads do Tcl: `Tcl_GetMemoryInfo` dá, por cache de thread
@@ -1812,7 +1812,7 @@ frame de quem chama, como no `time`).
 
 ## 39. errorInfo como o do Tcl
 
-Antes, um erro saindo de um jit::proc só acrescentava `(jit::proc
+Antes, um erro saindo de um tjit::proc só acrescentava `(tjit::proc
 "nome")`; os escapes acrescentavam as palavras já avaliadas (`invoked from
 within "inner 1"`, do `Tcl_EvalObjv`). Agora o errorInfo é o do bytecode:
 
@@ -1842,7 +1842,7 @@ flag ligado (`return -code error -errorinfo ...`).
 
 ## 40. perf map
 
-`jit::configure -perfmap 1` (ou `JT_PERFMAP=1`) abre `/tmp/perf-PID.map`
+`tjit::configure -perfmap 1` (ou `JT_PERFMAP=1`) abre `/tmp/perf-PID.map`
 (`jtmir::perfmap`), e o `GenSized` do jtmir escreve uma linha por função
 gerada: início, tamanho e nome. O tamanho é quanto o ponteiro livre do
 code holder do MIR andou (`_MIR_get_new_code_addr(ctx, 0)` depois do
@@ -1863,19 +1863,19 @@ macOS arm64 (`macos-latest`) e x86_64 (`macos-15-intel`) e Windows x86_64
   guarda só `major.minor` da versão, para o arquivo versionado não mudar a
   cada patch. O gerador ignora avisos no stderr (o `cc1` do MinGW avisa).
 - `jtmir.c`: `open_memstream` não existe no Windows (`MemOpen`/`MemClose`
-  com `tmpfile`); sem perf map nem `dlsym` lá (`jit::memtime` só dá o
+  com `tmpfile`); sem perf map nem `dlsym` lá (`tjit::memtime` só dá o
   tempo). Link sem `-ldl -lpthread` no MinGW.
 - O thunk de geração preguiçosa do MIR (`_MIR_get_wrapper`) dá instrução
   ilegal no Windows: lá as funções são geradas na compilação do módulo
   (`lazy = 0`).
 - `tools/smoke.tcl`: o backend por estágios (C puro, chamada ao Tcl,
-  geração preguiçosa, helper do runtime, jit::proc), cada um impresso
+  geração preguiçosa, helper do runtime, tjit::proc), cada um impresso
   antes de rodar — numa plataforma nova, o estágio onde cai.
 
 ## 42. Instalação e release
 
 - `Makefile` no topo: `make` (backend), `make test`, `make install`,
-  `make uninstall`, `make dist`. O destino padrão é `jitc-tcl<versão>`
+  `make uninstall`, `make dist`. O destino padrão é `tjit<versão>`
   na primeira entrada do `auto_path` do Tcl escolhido (`TCLSH`) que fica
   sob o `libdir` dele (`tools/pkgdir.tcl`): é um pacote binário, e o
   `package require` acha pacotes num subdiretório de uma entrada do
@@ -1887,7 +1887,7 @@ macOS arm64 (`macos-latest`) e x86_64 (`macos-15-intel`) e Windows x86_64
 - `release.yml`: num tag `vX.Y`, o pacote é compilado com o Tcl 9.0.4 (só
   cabeçalhos e stubs: o binário serve a qualquer Tcl 9) nas cinco
   plataformas, passa pelo `tools/smoke.tcl`, e vira um `.tar.gz` (zip no
-  Windows) com o diretório `jitc-tcl<versão>`, pronto para ir num
+  Windows) com o diretório `tjit<versão>`, pronto para ir num
   diretório do `auto_path`. O release leva esses pacotes, o código-fonte
   e a seção da versão do `NEWS.md`.
 

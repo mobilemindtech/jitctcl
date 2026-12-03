@@ -9,7 +9,7 @@ benchmarks are in `bench/` and can be rerun.
 
 Small kernels with typed parameters:
 
-| benchmark | interpreted | jit::proc | speedup |
+| benchmark | interpreted | tjit::proc | speedup |
 |---|---:|---:|---:|
 | `sumsq 1000000` (sum of squares) | 136.9 ms | 1.77 ms | **77x** |
 | `fib 25` (recursive calls) | 79.5 ms | 1.24 ms | **64x** |
@@ -25,7 +25,7 @@ takes 51 ms.
 A character-by-character scanner over a 1 MB JSON document. The string
 parameter is typed `string`; nothing else is annotated.
 
-| task | interpreted | jit::proc | speedup |
+| task | interpreted | tjit::proc | speedup |
 |---|---:|---:|---:|
 | build the list of tokens (304301 tokens) | 559 ms | 62.7 ms | **8.9x** |
 | scan only (count tokens) | 499 ms | 12.1 ms | **41x** |
@@ -36,12 +36,12 @@ within 4.9x of a hand-written re2c validator in C.
 
 ## Unmodified tcllib packages (`bench/tcllib.tcl`)
 
-Each package's procedures were redefined as `jit::proc`s **without any
+Each package's procedures were redefined as `tjit::proc`s **without any
 type annotation**, with one module per namespace. Procedures that did not
 compile were left interpreted. The workload was timed and the result
 compared with the interpreted run; all results are identical.
 
-| package | interpreted | jit::proc | speedup | compile time | procs compiled |
+| package | interpreted | tjit::proc | speedup | compile time | procs compiled |
 |---|---:|---:|---:|---:|---:|
 | sha256 | 236 ms | 44 ms | **5.4x** | 0.39 s | 33/35 |
 | aes | 291 ms | 74 ms | **3.9x** | 0.41 s | 30/31 |
@@ -79,7 +79,7 @@ How to read this table:
 
 ## Profiling
 
-With `jit::configure -perfmap 1` (or `JT_PERFMAP=1` in the environment),
+With `tjit::configure -perfmap 1` (or `JT_PERFMAP=1` in the environment),
 each function the backend generates is listed in `/tmp/perf-PID.map`,
 the file Linux `perf` reads for JIT code. Profiles then name compiled
 procedures, their specialized variants, and their Tcl entry points:
@@ -97,12 +97,12 @@ when done; perf does not.
 
 ## Making code fast
 
-`jit::memtime` (see the [reference](reference.md#jitmemtime)) reports the
+`tjit::memtime` (see the [reference](reference.md#jitmemtime)) reports the
 allocations of a script along with its time. Allocation counts often
 explain a speedup or the lack of one: a compiled loop that builds strings
 still allocates each one.
 
-1. **Keep the hot loop native.** Run `jit::report` and move calls to Tcl
+1. **Keep the hot loop native.** Run `tjit::report` and move calls to Tcl
    commands out of the inner loop. `-strict` enforces this.
 2. **Type the parameters of hot procedures.** `int`, `double`, and `string`
    let the compiler keep values unboxed from the start. Untyped numbers

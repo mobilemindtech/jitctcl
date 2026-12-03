@@ -1,8 +1,8 @@
-# survey.tcl -- how much of a tcllib package compiles as jit::proc
+# survey.tcl -- how much of a tcllib package compiles as tjit::proc
 #
 #   tclsh9.0 survey.tcl TCLLIB_MODULES_DIR package ?package ...?
 #
-# For every proc the packages define, defines an untyped copy as jit::proc
+# For every proc the packages define, defines an untyped copy as tjit::proc
 # (own module, same namespace so command resolution is unchanged), compiles
 # it and prints one Tcl list per proc:
 #   {package fq status detail escapes}
@@ -17,7 +17,7 @@ set pkgs [lrange $argv 1 end]
 set jitc [expr {[info exists ::env(JITC_PATH)] ? $::env(JITC_PATH)
                 : [file normalize [file join $here .. .. .. jitc build09]]}]
 set auto_path [linsert $auto_path 0 $jitc [file join $here .. .. lib] $tcllib]
-package require jitc::tcl
+package require tjit
 
 proc allProcs {{ns ::}} {
     set r [lmap p [info procs ${ns}::*] { string trimleft $p : }]
@@ -48,20 +48,20 @@ foreach pkg $pkgs {
         set mod ::survey::m[incr seq]
         set status ok; set detail ""; set esc {}
         if {[catch {
-            namespace eval $ns [list jit::proc $name $arglist [info body $fq] -module $mod]
-            jit::compile $mod
+            namespace eval $ns [list tjit::proc $name $arglist [info body $fq] -module $mod]
+            tjit::compile $mod
         } msg opts]} {
             set code [dict get $opts -errorcode]
             set first [lindex [split $msg \n] 0]
-            regsub {^jit::proc \S+: } $first {} first
+            regsub {^tjit::proc \S+: } $first {} first
             switch -glob -- $code {
-                {JITC TCL COMPILE} { set status refused }
+                {TJIT COMPILE} { set status refused }
                 {JITC COMPILE*}    { set status cerror; set first [string range $msg 0 300] }
                 default            { set status crash-guard }
             }
             set detail $first
         } else {
-            foreach c [dict get [jit::report $name] calls] {
+            foreach c [dict get [tjit::report $name] calls] {
                 if {[dict get $c kind] eq "tcl"} { lappend esc [dict get $c command] }
             }
         }

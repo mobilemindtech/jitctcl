@@ -2,15 +2,15 @@
 
 ## Installing a release
 
-Each [release](https://github.com/mobilemindtech/jitctcl/releases) has a
+Each [release](https://github.com/mobilemindtech/tjit/releases) has a
 prebuilt package per platform: Linux (x86_64, aarch64), macOS (arm64,
 x86_64), and Windows (x86_64). Unpack it into a directory on your Tcl's
 `auto_path`, such as `/usr/local/lib/tcl9.0`, or add the directory you
 unpacked it in:
 
 ```tcl
-lappend auto_path /path/to/dir      ;# the directory holding jitc-tcl0.1/
-package require jitc::tcl
+lappend auto_path /path/to/dir      ;# the directory holding tjit0.1/
+package require tjit
 ```
 
 One package works with any Tcl 9.0.x or 9.1.x.
@@ -22,8 +22,8 @@ The default backend, `libjtmir`, is a small C library built on
 Makefile fetches MIR at a pinned commit and builds it:
 
 ```sh
-git clone https://github.com/mobilemindtech/jitctcl.git
-cd jitctcl/native
+git clone https://github.com/mobilemindtech/tjit.git
+cd tjit/native
 make            # produces ../lib/libjtmir.so (.dylib, .dll)
 ```
 
@@ -47,26 +47,26 @@ Or use the checkout directly: the package itself is plain Tcl in `lib/`. Put
 that directory on your `auto_path`:
 
 ```tcl
-lappend auto_path /path/to/jitctcl/lib
-package require jitc::tcl
+lappend auto_path /path/to/tjit/lib
+package require tjit
 ```
 
 If `libjtmir.so` is missing and the optional
 [jitc](https://github.com/cyanogilvie/jitc) package is not installed either,
-the package still loads, and `jit::proc` defines ordinary procs.
+the package still loads, and `tjit::proc` defines ordinary procs.
 
-## Your first jit::proc
+## Your first tjit::proc
 
 ```tcl
-package require jitc::tcl
+package require tjit
 
-jit::proc fib {n:int} {
+tjit::proc fib {n:int} {
     if {$n < 2} { return $n }
     expr {[fib [expr {$n-1}]] + [fib [expr {$n-2}]]}
 }
 
 puts [fib 25]                  ;# 75025: compiles the module, then runs natively
-puts [jit::dump types fib]     ;# return int variables {n int}
+puts [tjit::dump types fib]     ;# return int variables {n int}
 ```
 
 `n:int` tells the compiler that `n` is an integer. The compiler infers the
@@ -84,13 +84,13 @@ fib abc   ;# expected integer but got "abc"
 ## Looking inside
 
 ```tcl
-jit::dump types fib     ;# inferred types of the return value and locals
-jit::dump c fib         ;# the C generated for fib's module
-jit::dump mir fib       ;# the MIR code of the module
-jit::report fib         ;# calls the compiled code makes, with line numbers
+tjit::dump types fib     ;# inferred types of the return value and locals
+tjit::dump c fib         ;# the C generated for fib's module
+tjit::dump mir fib       ;# the MIR code of the module
+tjit::report fib         ;# calls the compiled code makes, with line numbers
 ```
 
-`jit::report` is the main tool for performance work. It lists every place
+`tjit::report` is the main tool for performance work. It lists every place
 where compiled code calls back into the Tcl interpreter. See
 [Calling Tcl](calls.md).
 

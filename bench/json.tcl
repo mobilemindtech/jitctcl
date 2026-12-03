@@ -1,10 +1,10 @@
-# json.tcl -- phase 2 benchmark: a JSON tokenizer in pure Tcl, interpreted vs jit::proc,
+# json.tcl -- phase 2 benchmark: a JSON tokenizer in pure Tcl, interpreted vs tjit::proc,
 # with jitclib::json_check (re2c-generated C, compiled by jitc) as the "hand written C" reference.
 #   tclsh9.0 bench/json.tcl ?sizeKB?
 set here [file dirname [file normalize [info script]]]
 set jitcdir [expr {[info exists env(JITC_PATH)] ? $env(JITC_PATH) : [file normalize [file join $here .. .. jitc build09]]}]
 set auto_path [linsert $auto_path 0 $jitcdir [file join $here .. lib]]
-package require jitc::tcl
+package require tjit
 set sizeKB [expr {[llength $argv] ? [lindex $argv 0] : 1024}]
 
 # ---- the code under test: plain Tcl
@@ -58,8 +58,8 @@ set count [string map {
 
 namespace eval ::jb {}
 namespace eval ::ib {}
-namespace eval ::jb [list jit::proc tokenize {s:string} list $tokenize]
-namespace eval ::jb [list jit::proc count {s:string} int $count]
+namespace eval ::jb [list tjit::proc tokenize {s:string} list $tokenize]
+namespace eval ::jb [list tjit::proc count {s:string} int $count]
 proc ::ib::tokenize {s} $tokenize
 proc ::ib::count {s} $count
 
@@ -81,9 +81,9 @@ proc mkdoc {kb} {
 set doc [mkdoc $sizeKB]
 set kb [expr {[string length $doc] / 1024.0}]
 
-set t0 [clock microseconds]; jit::compile ::jb; set ct [expr {([clock microseconds] - $t0) / 1000.0}]
+set t0 [clock microseconds]; tjit::compile ::jb; set ct [expr {([clock microseconds] - $t0) / 1000.0}]
 
-puts "Tcl [info patchlevel], backend [jit::configure -backend], doc [format %.0f $kb] KB ([string length $doc] chars)"
+puts "Tcl [info patchlevel], backend [tjit::configure -backend], doc [format %.0f $kb] KB ([string length $doc] chars)"
 puts [format "jit module compile: %.1f ms\n" $ct]
 
 proc bench {label script} {
@@ -96,12 +96,12 @@ proc bench {label script} {
 set ri [::ib::tokenize $doc]; set rj [::jb::tokenize $doc]
 puts "tokenize -> list of tokens ([llength $rj] tokens, results [expr {$ri eq $rj ? "identical" : "DIFFER"}])"
 set a [bench "interpreted" {::ib::tokenize $doc}]
-set b [bench "jit::proc" {::jb::tokenize $doc}]
+set b [bench "tjit::proc" {::jb::tokenize $doc}]
 puts [format "  speedup: %.1fx\n" [expr {double($a) / $b}]]
 
 puts "count tokens (scan only, [::jb::count $doc] tokens, [expr {[::ib::count $doc] == [::jb::count $doc] ? "identical" : "DIFFER"}])"
 set a [bench "interpreted" {::ib::count $doc}]
-set b [bench "jit::proc" {::jb::count $doc}]
+set b [bench "tjit::proc" {::jb::count $doc}]
 puts [format "  speedup: %.1fx" [expr {double($a) / $b}]]
 
 tcl::tm::path add [file join $jitcdir .. tm]
@@ -109,6 +109,6 @@ if {![catch {package require jitclib::json}]} {
     set ::jc [list {*}$::jitclib::json_check options -O2]
     if {![catch {jitc::capply $::jc check $doc} r]} {
         set c [bench "jitclib::json_check (re2c C)" {jitc::capply $::jc check $doc}]
-        puts [format "  jit::proc count vs hand-written C validator: %.2fx the time" [expr {double($b) / $c}]]
+        puts [format "  tjit::proc count vs hand-written C validator: %.2fx the time" [expr {double($b) / $c}]]
     } else { puts "  (jitclib::json_check failed: $r)" }
 } else { puts "  (jitclib::json not available)" }
