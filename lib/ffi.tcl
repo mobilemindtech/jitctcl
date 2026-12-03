@@ -22,6 +22,9 @@
 #   dispose (pointer) the pointer is unregistered after the call
 #   nullok  (pointer.TAG) NULL is accepted
 #   byval   (struct.NAME) the struct is passed by value
+#   retlen  (bytes[LEN]:out) the buffer comes back cut to the function's
+#           result (an integer: bytes written, as recv/read return; a
+#           negative result gives an empty buffer)
 # The last parameter may be "...": a variadic function; the extra arguments
 # are pairs TYPE VALUE.
 #
@@ -119,13 +122,14 @@ proc ::tjit::ffi::Params {params what {callback 0}} {
         }
         set d [Type $pt "parameter $pn of $what"]
         set dir in
-        dict set d dispose 0; dict set d nullok 0; dict set d byval 0
+        dict set d dispose 0; dict set d nullok 0; dict set d byval 0; dict set d retlen 0
         foreach a $anns {
             switch -- $a {
                 out - inout { set dir $a }
                 byval { dict set d byval 1 }
                 dispose { dict set d dispose 1 }
                 nullok { dict set d nullok 1 }
+                retlen { dict set d retlen 1 }
                 default { Fail PARAM "unknown annotation \"$a\" of parameter $pn of $what" }
             }
         }
@@ -141,6 +145,7 @@ proc ::tjit::ffi::Params {params what {callback 0}} {
         if {$k eq "callback" && $callback} { Fail TYPE "callbacks cannot take callbacks ($pn of $what)" }
         if {$k eq "struct" && $callback} { Fail TYPE "callbacks cannot take structs ($pn of $what)" }
         if {[dict get $d byval] && ($k ne "struct" || $dir ne "in")} { Fail PARAM "byval is for struct inputs ($pn of $what)" }
+        if {[dict get $d retlen] && ($k ne "buf" || $callback)} { Fail PARAM "retlen is for output buffers, bytes\[LEN\]:out ($pn of $what)" }
         dict set d name $pn
         dict set d dir $dir
         dict set d out [expr {$dir ne "in"}]
@@ -165,6 +170,15 @@ proc ::tjit::ffi::Params {params what {callback 0}} {
         set p
     }]
     list $ps $variadic
+}
+
+# tjit::chanfd CHAN ?read|write?: the OS handle (file descriptor) of a Tcl
+# channel, for C functions such as sendfile, splice or recv
+proc ::tjit::chanfd {chan args} {
+    if {[info commands ::jtmir::chanfd] eq ""} {
+        return -code error -errorcode {TJIT FFI BACKEND} "tjit::chanfd needs libjtmir (the mir backend)"
+    }
+    tailcall ::jtmir::chanfd $chan {*}$args
 }
 
 proc ::tjit::clib {name paths} {
@@ -195,6 +209,9 @@ proc ::tjit::cfunc {lib names params {ret void}} {
     set rd [::tjit::ffi::Type $ret "the result of $cname"]
     if {[dict get $rd kind] in {bytes buf array callback}} {
         return -code error -errorcode {TJIT FFI TYPE} "the result of $cname cannot be [dict get $rd kind]"
+    }
+    if {[dict get $rd kind] ne "int" && [lsearch -exact [lmap p $ps {dict get $p retlen}] 1] >= 0} {
+        return -code error -errorcode {TJIT FFI PARAM} "retlen needs an integer result ($cname)"
     }
     set addr [::jtmir::dlsym [dict get $libs $lib] $cname]
     set id [incr seq]

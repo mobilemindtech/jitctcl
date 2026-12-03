@@ -45,7 +45,7 @@ this for every case by running each one both ways.
 - **String and list scanning**: 9–41x faster on a JSON tokenizer written in
   plain Tcl. Strings are indexed as Unicode arrays, and the hot loop never
   goes back to the interpreter.
-- **Unmodified library code**: 97% of tcllib's procedures (3525 of 3611)
+- **Unmodified library code**: 98% of tcllib's procedures (3534 of 3611)
   compile without type annotations. Real packages such as sha256, aes, and
   blowfish run 2.4–3.5x faster. Glue code that mostly calls other Tcl
   commands runs at about the interpreter's speed.

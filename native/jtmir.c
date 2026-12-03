@@ -681,6 +681,49 @@ static int DlopenCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv
     return TCL_OK;
 }
 
+/* ::jtmir::chanfd chan ?read|write?: the OS handle (a file descriptor; a
+ * SOCKET or HANDLE on Windows) of a Tcl channel, for C functions that work
+ * on it directly (sendfile, splice, recv...).  Output Tcl buffered is
+ * flushed first; input Tcl already read ahead would be skipped, so it is an
+ * error */
+static int ChanFdCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    static const char *const dirs[] = {"read", "write", NULL};
+    Tcl_Channel ch;
+    ClientData h = NULL;
+    int mode, dir = -1;
+    (void)cd;
+    if (objc != 2 && objc != 3) { Tcl_WrongNumArgs(interp, 1, objv, "channel ?read|write?"); return TCL_ERROR; }
+    ch = Tcl_GetChannel(interp, Tcl_GetString(objv[1]), &mode);
+    if (!ch) return TCL_ERROR;
+    if (objc == 3 && Tcl_GetIndexFromObj(interp, objv[2], dirs, "direction", 0, &dir) != TCL_OK) return TCL_ERROR;
+    if (dir < 0) dir = (mode & TCL_READABLE) ? 0 : 1;
+    if (!(mode & (dir == 0 ? TCL_READABLE : TCL_WRITABLE))) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("channel \"%s\" wasn't opened for %s",
+                                               Tcl_GetString(objv[1]), dir == 0 ? "reading" : "writing"));
+        Tcl_SetErrorCode(interp, "TJIT", "FFI", "CHANNEL", (char *)NULL);
+        return TCL_ERROR;
+    }
+    if ((mode & TCL_WRITABLE) && Tcl_OutputBuffered(ch) > 0 && Tcl_Flush(ch) != TCL_OK) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("error flushing \"%s\": %s",
+                                               Tcl_GetString(objv[1]), Tcl_PosixError(interp)));
+        return TCL_ERROR;
+    }
+    if ((mode & TCL_READABLE) && Tcl_InputBuffered(ch) > 0) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("channel \"%s\" has %d bytes Tcl already read ahead: "
+                                               "read them through Tcl first", Tcl_GetString(objv[1]),
+                                               (int)Tcl_InputBuffered(ch)));
+        Tcl_SetErrorCode(interp, "TJIT", "FFI", "BUFFERED", (char *)NULL);
+        return TCL_ERROR;
+    }
+    if (Tcl_GetChannelHandle(ch, dir == 0 ? TCL_READABLE : TCL_WRITABLE, &h) != TCL_OK) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("channel \"%s\" has no OS handle", Tcl_GetString(objv[1])));
+        Tcl_SetErrorCode(interp, "TJIT", "FFI", "CHANNEL", (char *)NULL);
+        return TCL_ERROR;
+    }
+    Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)(intptr_t)h));
+    return TCL_OK;
+}
+
 static int DlsymCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     Tcl_WideInt h;
     void *a;
@@ -893,6 +936,7 @@ DLLEXPORT int Jtmir_Init(Tcl_Interp *interp) {
     Tcl_CreateObjCommand(interp, "::jtmir::perfmap", PerfMapCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::dlopen", DlopenCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::dlsym", DlsymCmd, NULL, NULL);
+    Tcl_CreateObjCommand(interp, "::jtmir::chanfd", ChanFdCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::addr", AddrCmd, d, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::cmdsym", CmdSymCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::interp", InterpCmd, NULL, NULL);

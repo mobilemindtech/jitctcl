@@ -700,13 +700,40 @@ static void *jt_tv_ref(Tcl_Interp *interp, Tcl_Obj *name) {
 }
 JT_FN void jt_tv_unref(void *p) {
     JtVar *v = p;
-    if (!v || p == JT_BYNAME || !(v->flags & JT_VAR_IN_HASHTABLE)) return;
+    if (!v || p == JT_BYNAME || JT_ISCREF(p) || !(v->flags & JT_VAR_IN_HASHTABLE)) return;
     ((JtVarInHash *)v)->refCount--;
     JT_CLEANUPVAR(v, NULL);
+}
+/* set, append, lappend (flags) on a caller's slot: the new value (borrowed) */
+static Tcl_Obj *jt_cref_set(Tcl_Interp *interp, Tcl_Obj **slot, Tcl_Obj *v, int flags) {
+    Tcl_Obj *o = *slot;
+    if (!(flags & TCL_APPEND_VALUE) || !o) {
+        if (flags & TCL_LIST_ELEMENT) v = Tcl_NewListObj(1, &v);
+        Tcl_IncrRefCount(v);
+        if (o) Tcl_DecrRefCount(o);
+        *slot = v;
+        return v;
+    }
+    if (Tcl_IsShared(o)) {
+        Tcl_Obj *c = Tcl_DuplicateObj(o);
+        Tcl_IncrRefCount(c); Tcl_DecrRefCount(o); *slot = o = c;
+    }
+    if (flags & TCL_LIST_ELEMENT) {
+        if (Tcl_ListObjAppendElement(interp, o, v) != TCL_OK) return NULL;
+    } else {
+        Tcl_AppendObjToObj(o, v);
+    }
+    return o;
 }
 /* get through the held variable: a new reference, or NULL with an error */
 JT_FN Tcl_Obj *jt_tv_pget(Tcl_Interp *interp, void **vp, Tcl_Obj *name, const char *local) {
     Tcl_Obj *r;
+    if (JT_ISCREF(*vp)) {
+        r = *JT_CREF_SLOT(*vp);
+        if (!r) { jt_err_novar(interp, local, 0); return NULL; }
+        Tcl_IncrRefCount(r);
+        return r;
+    }
     if (!*vp) *vp = jt_tv_ref(interp, name);
     if (*vp == JT_BYNAME) return jt_tv_get(interp, name, NULL, local);
     r = JT_PTRGETVAR(interp, *vp, NULL, name, NULL, TCL_LEAVE_ERR_MSG);
@@ -717,6 +744,7 @@ JT_FN Tcl_Obj *jt_tv_pget(Tcl_Interp *interp, void **vp, Tcl_Obj *name, const ch
 /* set, append, lappend (flags) through the held variable: as jt_tv_set */
 JT_FN Tcl_Obj *jt_tv_pset(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_Obj *v, int flags, const char *local) {
     Tcl_Obj *r;
+    if (JT_ISCREF(*vp)) return jt_cref_set(interp, JT_CREF_SLOT(*vp), v, flags);
     if (!*vp) *vp = jt_tv_ref(interp, name);
     if (*vp == JT_BYNAME) return jt_tv_set(interp, name, NULL, v, flags, local);
     r = JT_PTRSETVAR(interp, *vp, NULL, name, NULL, v, flags | TCL_LEAVE_ERR_MSG);
@@ -1043,9 +1071,10 @@ JT_FN Tcl_Obj *jt_lindex(Tcl_Interp *interp, Tcl_Obj *l, Tcl_Obj *i) {
 }
 
 /* return -options $opts $value: 0 go on with *res (-level 0 -code ok), 2
- * return *res from the proc (-level 1 -code ok), 1 error (-code error, or
- * a code a tjit::proc cannot propagate).  *res: a new reference */
-JT_FN int jt_return_stk(Tcl_Interp *interp, Tcl_Obj *opts, Tcl_Obj *value, Tcl_Obj **res) {
+ * return *res from the proc (-level 1 -code ok), 3/4 break/continue
+ * (-level 0, inside a loop or catch: loop), 1 error (-code error, or a code
+ * a tjit::proc cannot propagate).  *res: a new reference */
+JT_FN int jt_return_stk(Tcl_Interp *interp, Tcl_Obj *opts, Tcl_Obj *value, Tcl_Obj **res, int loop) {
     Tcl_Obj *k, *v;
     int code = TCL_OK, level = 1, n;
     k = Tcl_NewStringObj("-code", -1); Tcl_IncrRefCount(k);
@@ -1065,6 +1094,11 @@ JT_FN int jt_return_stk(Tcl_Interp *interp, Tcl_Obj *opts, Tcl_Obj *value, Tcl_O
         *res = value;
         Tcl_IncrRefCount(value);
         return level == 0 ? 0 : 2;
+    }
+    if (loop && level == 0 && (code == TCL_BREAK || code == TCL_CONTINUE)) {
+        *res = value;
+        Tcl_IncrRefCount(value);
+        return code;
     }
     n = code;
     Tcl_SetObjResult(interp, Tcl_ObjPrintf(
@@ -1457,30 +1491,43 @@ JT_FN Tcl_Obj *jt_ffi_arr_out(const void *a, Tcl_WideInt n, int code) {
     return l;
 }
 
-/* an output byte buffer of n bytes, initialized from init (inout) */
-JT_FN unsigned char *jt_ffi_buf(Tcl_Interp *interp, Tcl_WideInt n, Tcl_Obj *init) {
+/* an output byte buffer of n bytes: a byte array object (a new reference)
+ * the C function writes into, *bp its bytes -- handed to the variable
+ * without a copy (jt_ffi_buftake).  Initialized from init (inout); zeroed
+ * when no length cuts it (zero), so that no stale bytes come back */
+JT_FN Tcl_Obj *jt_ffi_bufnew(Tcl_Interp *interp, Tcl_WideInt n, Tcl_Obj *init, int zero, unsigned char **bp) {
+    Tcl_Obj *o;
     unsigned char *b;
+    Tcl_Size m = 0;
     if (n < 0) {
         Tcl_SetObjResult(interp, Tcl_ObjPrintf("negative buffer size %lld", (long long)n));
         Tcl_SetErrorCode(interp, "TJIT", "FFI", "LENGTH", (char *)NULL);
         return NULL;
     }
-    b = Tcl_Alloc((size_t)(n > 0 ? n : 1));
-    memset(b, 0, (size_t)(n > 0 ? n : 1));
+    o = Tcl_NewByteArrayObj(NULL, (Tcl_Size)n);
+    Tcl_IncrRefCount(o);
+    b = Tcl_GetBytesFromObj(NULL, o, NULL);
     if (init) {
-        Tcl_Size m;
         const unsigned char *src = Tcl_GetBytesFromObj(interp, init, &m);
-        if (!src) { Tcl_Free(b); return NULL; }
-        memcpy(b, src, (size_t)(m < n ? m : n));
+        if (!src) { Tcl_DecrRefCount(o); return NULL; }
+        if (m > n) m = (Tcl_Size)n;
+        memcpy(b, src, (size_t)m);
     }
-    return b;
+    if (zero && n > m) memset(b + m, 0, (size_t)(n - m));
+    *bp = b;
+    return o;
 }
-
-JT_FN Tcl_Obj *jt_ffi_bufobj(const unsigned char *b, Tcl_WideInt len, Tcl_WideInt cap) {
+/* the buffer cut to len bytes (0..cap): the object itself, no copy -- or,
+ * when most of it would sit unused (more than half and over 4 KB), a copy
+ * of the len bytes, so a small result doesn't hold a large allocation */
+JT_FN Tcl_Obj *jt_ffi_buftake(Tcl_Obj *o, Tcl_WideInt len, Tcl_WideInt cap) {
     if (len < 0) len = 0;
     if (len > cap) len = cap;
-    return Tcl_NewByteArrayObj(b, (Tcl_Size)len);
+    if (cap - len > 4096 && len < cap / 2) return Tcl_NewByteArrayObj(Tcl_GetBytesFromObj(NULL, o, NULL), (Tcl_Size)len);
+    Tcl_SetByteArrayLength(o, (Tcl_Size)len);
+    return o;
 }
+JT_FN void jt_ffi_bufdrop(Tcl_Obj *o) { if (o) Tcl_DecrRefCount(o); }
 
 /* structs: layouts computed by tjit::cstruct, registered by name */
 /* a bit field: width > 0, its bits at shift in the unit of type code at
@@ -1900,4 +1947,799 @@ JT_FN int jt_regexp(Tcl_Interp *interp, Tcl_Obj *pat, Tcl_Obj *s, int cflags, Tc
     if (m < 0) return TCL_ERROR;
     *res = m;
     return TCL_OK;
+}
+
+/* binary scan, as Tcl 9's BinaryScanCmd (tclBinary.c), the values returned
+ * instead of set into variables: a compiled procedure's locals live in C.
+ * The format is parsed at each call (`@${pos}Su` is computed). */
+static Tcl_WideUInt jt_bs_uint(const unsigned char *b, int size, int little) {
+    Tcl_WideUInt u = 0;
+    int i;
+    if (little) { for (i = size - 1; i >= 0; i--) u = (u << 8) | b[i]; }
+    else { for (i = 0; i < size; i++) u = (u << 8) | b[i]; }
+    return u;
+}
+static Tcl_Obj *jt_bs_number(const unsigned char *b, char cmd, int uns) {
+    static const unsigned short one = 1;
+    int host_little = *(const unsigned char *)&one == 1;
+    int size, little;
+    Tcl_WideUInt u;
+    switch (cmd) {
+    case 'c': size = 1; little = 0; break;
+    case 's': size = 2; little = 1; break;
+    case 'S': size = 2; little = 0; break;
+    case 't': size = 2; little = host_little; break;
+    case 'i': size = 4; little = 1; break;
+    case 'I': size = 4; little = 0; break;
+    case 'n': size = 4; little = host_little; break;
+    case 'w': size = 8; little = 1; break;
+    case 'W': size = 8; little = 0; break;
+    case 'm': size = 8; little = host_little; break;
+    case 'f': case 'r': case 'R': {
+        float f; unsigned char t[4];
+        int lit = cmd == 'r' ? 1 : cmd == 'R' ? 0 : host_little;
+        u = jt_bs_uint(b, 4, lit);
+        /* the value's bytes in host order */
+        for (size = 0; size < 4; size++) t[host_little ? size : 3 - size] = (unsigned char)(u >> (8 * size));
+        memcpy(&f, t, 4);
+        return Tcl_NewDoubleObj((double)f);
+    }
+    default: {   /* d q Q */
+        double d; unsigned char t[8];
+        int lit = cmd == 'q' ? 1 : cmd == 'Q' ? 0 : host_little;
+        u = jt_bs_uint(b, 8, lit);
+        for (size = 0; size < 8; size++) t[host_little ? size : 7 - size] = (unsigned char)(u >> (8 * size));
+        memcpy(&d, t, 8);
+        return Tcl_NewDoubleObj(d);
+    }
+    }
+    u = jt_bs_uint(b, size, little);
+    if (size == 8) {
+        if (uns && u > (Tcl_WideUInt)JT_WMAX) {
+            /* a bignum in Tcl: the same string */
+            return Tcl_ObjPrintf("%llu", (unsigned long long)u);
+        }
+        return Tcl_NewWideIntObj((Tcl_WideInt)u);
+    }
+    if (!uns && (u >> (8 * size - 1)) & 1) u |= ~(Tcl_WideUInt)0 << (8 * size);
+    return Tcl_NewWideIntObj((Tcl_WideInt)u);
+}
+JT_FN int jt_binscan(Tcl_Interp *interp, Tcl_Obj *data, Tcl_Obj *fmt, Tcl_Size nvars, Tcl_Obj **out, Tcl_WideInt *n) {
+    Tcl_Size length = 0, offset = 0, arg = 0, count, size, i;
+    const unsigned char *buffer;
+    const char *format, *str;
+    *n = 0;
+    buffer = Tcl_GetBytesFromObj(interp, data, &length);
+    if (!buffer) return TCL_ERROR;
+    format = Tcl_GetString(fmt);
+    while (1) {
+        char cmd;
+        int uns = 0;
+        Tcl_Obj *v;
+        str = format;          /* Tcl's error names the blanks before a field */
+        while (*format == ' ') format++;
+        if (!*format) break;
+        cmd = *format++;
+        if (*format == 'u') { format++; uns = 1; }
+        if (*format == '*') { format++; count = -1; }               /* BINARY_ALL */
+        else if (*format >= '0' && *format <= '9') {
+            unsigned long long c = 0;
+            int big = 0;
+            while (*format >= '0' && *format <= '9') {
+                if (c > ((unsigned long long)JT_WMAX - 9) / 10) big = 1;
+                else c = c * 10 + (unsigned long long)(*format - '0');
+                format++;
+            }
+            count = big || c > (unsigned long long)(((Tcl_WideUInt)1 << (8 * sizeof(Tcl_Size) - 1)) - 1)
+                ? (Tcl_Size)(((Tcl_WideUInt)1 << (8 * sizeof(Tcl_Size) - 1)) - 1) : (Tcl_Size)c;
+        } else count = -2;                                            /* BINARY_NOCOUNT */
+        switch (cmd) {
+        case 'a': case 'A': case 'C': {
+            const unsigned char *src;
+            if (arg >= nvars) goto badIndex;
+            if (count == -1) count = length - offset;
+            else {
+                if (count == -2) count = 1;
+                if (count > length - offset) goto done;
+            }
+            src = buffer + offset;
+            size = count;
+            if (cmd == 'C') {
+                for (i = 0; i < size; i++) if (src[i] == 0) { size = i; break; }
+            } else if (cmd == 'A') {
+                while (size > 0 && (src[size - 1] == 0 || src[size - 1] == ' ')) size--;
+            }
+            v = Tcl_NewByteArrayObj(src, size);
+            offset += count;
+            break;
+        }
+        case 'b': case 'B': case 'h': case 'H': {
+            static const char hex[] = "0123456789abcdef";
+            const unsigned char *src;
+            char *dest;
+            int bits = cmd == 'b' || cmd == 'B', per = bits ? 8 : 2, value = 0;
+            if (arg >= nvars) goto badIndex;
+            if (count == -1) count = (length - offset) * per;
+            else {
+                if (count == -2) count = 1;
+                if (count > (length - offset) * per) goto done;
+            }
+            src = buffer + offset;
+            v = Tcl_NewObj();
+            Tcl_SetObjLength(v, count);
+            dest = Tcl_GetString(v);
+            for (i = 0; i < count; i++) {
+                switch (cmd) {
+                case 'b': if (i % 8) value >>= 1; else value = *src++; *dest++ = (value & 1) ? '1' : '0'; break;
+                case 'B': if (i % 8) value <<= 1; else value = *src++; *dest++ = (value & 0x80) ? '1' : '0'; break;
+                case 'h': if (i % 2) value >>= 4; else value = *src++; *dest++ = hex[value & 0xF]; break;
+                default:  if (i % 2) value <<= 4; else value = *src++; *dest++ = hex[(value >> 4) & 0xF]; break;
+                }
+            }
+            offset += (count + per - 1) / per;
+            break;
+        }
+        case 'c': size = 1; goto scanNumber;
+        case 't': case 's': case 'S': size = 2; goto scanNumber;
+        case 'n': case 'i': case 'I': case 'r': case 'R': case 'f': size = 4; goto scanNumber;
+        case 'm': case 'w': case 'W': case 'q': case 'Q': case 'd': size = 8;
+        scanNumber:
+            if (arg >= nvars) goto badIndex;
+            if (count == -2) {
+                if (length < size + offset) goto done;
+                v = jt_bs_number(buffer + offset, cmd, uns);
+                offset += size;
+            } else {
+                if (count == -1) count = (length - offset) / size;
+                if (length - offset < count * size) goto done;
+                v = Tcl_NewListObj(0, NULL);
+                for (i = 0; i < count; i++) {
+                    Tcl_ListObjAppendElement(NULL, v, jt_bs_number(buffer + offset, cmd, uns));
+                    offset += size;
+                }
+            }
+            break;
+        case 'x':
+            if (count == -2) count = 1;
+            if (count == -1 || count > length - offset) offset = length; else offset += count;
+            continue;
+        case 'X':
+            if (count == -2) count = 1;
+            if (count == -1 || count > offset) offset = 0; else offset -= count;
+            continue;
+        case '@':
+            if (count == -2) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("missing count for \"@\" field specifier", -1));
+                return TCL_ERROR;
+            }
+            if (count == -1 || count > length) offset = length; else offset = count;
+            continue;
+        default: {
+            /* the whole (UTF-8) character */
+            int len = 1;
+            unsigned char c0 = (unsigned char)*str;
+            if (c0 >= 0xF0) len = 4; else if (c0 >= 0xE0) len = 3; else if (c0 >= 0xC0) len = 2;
+            for (i = 1; i < len; i++) if (!str[i]) { len = (int)i; break; }
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad field specifier \"%.*s\"", len, str));
+            return TCL_ERROR;
+        }
+        }
+        Tcl_IncrRefCount(v);
+        out[arg++] = v;
+        *n = arg;
+    }
+  done:
+    return TCL_OK;
+  badIndex:
+    Tcl_SetObjResult(interp, Tcl_NewStringObj("not enough arguments for all format specifiers", -1));
+    return TCL_ERROR;
+}
+
+JT_FN void jt_dyn_set(Tcl_Obj **dyn, Tcl_Obj *name, Tcl_Obj *v) {
+    if (!*dyn) { *dyn = Tcl_NewObj(); Tcl_IncrRefCount(*dyn); }
+    else if (Tcl_IsShared(*dyn)) {
+        Tcl_Obj *c = Tcl_DuplicateObj(*dyn);
+        Tcl_IncrRefCount(c); Tcl_DecrRefCount(*dyn); *dyn = c;
+    }
+    Tcl_DictObjPut(NULL, *dyn, name, v);
+}
+
+JT_FN Tcl_Obj *jt_bs_str(const unsigned char *src, Tcl_Size n, int cmd) {
+    Tcl_Size i;
+    if (cmd == 'C') {
+        for (i = 0; i < n; i++) if (src[i] == 0) { n = i; break; }
+    } else if (cmd == 'A') {
+        while (n > 0 && (src[n - 1] == 0 || src[n - 1] == ' ')) n--;
+    }
+    return Tcl_NewByteArrayObj(src, n);
+}
+JT_FN double jt_bs_dbl(Tcl_WideUInt u, int size) {
+    if (size == 4) {
+        unsigned int w = (unsigned int)u;
+        float f;
+        memcpy(&f, &w, 4);
+        return (double)f;
+    } else {
+        double d;
+        memcpy(&d, &u, 8);
+        return d;
+    }
+}
+JT_FN void jt_err_bscount(Tcl_Interp *interp) {
+    Tcl_SetObjResult(interp, Tcl_NewStringObj("missing count for \"@\" field specifier", -1));
+}
+
+JT_FN int jt_tv_pincr(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_WideInt amt, Tcl_WideInt *out, const char *local) {
+    Tcl_Obj **slot, *o;
+    Tcl_WideInt w = 0, r;
+    if (!JT_ISCREF(*vp)) return jt_tv_incr(interp, name, NULL, amt, out, local);
+    slot = JT_CREF_SLOT(*vp);
+    if (*slot && Tcl_GetWideIntFromObj(interp, *slot, &w) != TCL_OK) return TCL_ERROR;
+    r = (Tcl_WideInt)((Tcl_WideUInt)w + (Tcl_WideUInt)amt);
+    if (((w ^ r) & (amt ^ r)) < 0) return jt_err_overflow(interp);
+    *out = r;
+    if (*slot && !Tcl_IsShared(*slot)) { Tcl_SetWideIntObj(*slot, r); return TCL_OK; }
+    o = Tcl_NewWideIntObj(r);
+    Tcl_IncrRefCount(o);
+    if (*slot) Tcl_DecrRefCount(*slot);
+    *slot = o;
+    *out = r;
+    return TCL_OK;
+}
+JT_FN Tcl_WideInt jt_tv_pexists(Tcl_Interp *interp, void **vp, Tcl_Obj *name) {
+    if (JT_ISCREF(*vp)) return *JT_CREF_SLOT(*vp) != NULL;
+    return jt_tv_exists(interp, name, NULL);
+}
+JT_FN int jt_tv_punset(Tcl_Interp *interp, void **vp, Tcl_Obj *name, int report, const char *local) {
+    Tcl_Obj **slot;
+    if (!JT_ISCREF(*vp)) return jt_tv_unset(interp, name, NULL, report, local);
+    slot = JT_CREF_SLOT(*vp);
+    if (!*slot) return report ? jt_err_novar(interp, local, 1) : TCL_OK;
+    Tcl_DecrRefCount(*slot);
+    *slot = NULL;
+    return TCL_OK;
+}
+JT_FN Tcl_Obj *jt_tv_plappendlist(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_Obj *list, const char *local) {
+    Tcl_Obj **slot, **e, *r = NULL;
+    Tcl_Size n, i;
+    if (!JT_ISCREF(*vp)) return jt_tv_lappendlist(interp, name, NULL, list, local);
+    slot = JT_CREF_SLOT(*vp);
+    if (Tcl_ListObjGetElements(interp, list, &n, &e) != TCL_OK) return NULL;
+    if (n == 0) {
+        if (!*slot) { *slot = Tcl_NewObj(); Tcl_IncrRefCount(*slot); }
+        else if (Tcl_ListObjLength(interp, *slot, &i) != TCL_OK) return NULL;
+        return *slot;
+    }
+    for (i = 0; i < n; i++) {
+        r = jt_cref_set(interp, slot, e[i], TCL_APPEND_VALUE | TCL_LIST_ELEMENT);
+        if (!r) return NULL;
+    }
+    return r;
+}
+/* dict with (§50).  The sub-dict at path (a list) in d: borrowed, or NULL
+ * with Tcl's error for a missing key or a value that is not a dict */
+JT_FN Tcl_Obj *jt_dict_path(Tcl_Interp *interp, Tcl_Obj *d, Tcl_Obj *path) {
+    Tcl_Size n, i;
+    Tcl_Obj **pv, *x;
+    if (Tcl_ListObjGetElements(interp, path, &n, &pv) != TCL_OK) return NULL;
+    for (i = 0; i < n; i++) {
+        if (Tcl_DictObjGet(interp, d, pv[i], &x) != TCL_OK) return NULL;
+        if (!x) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("key \"%s\" not known in dictionary", Tcl_GetString(pv[i])));
+            Tcl_SetErrorCode(interp, "TCL", "LOOKUP", "DICT", Tcl_GetString(pv[i]), (char *)NULL);
+            return NULL;
+        }
+        d = x;
+    }
+    return d;
+}
+JT_FN int jt_err_isarray(Tcl_Interp *interp, const char *name) {
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("can't set \"%s\": variable is array", name));
+    Tcl_SetErrorCode(interp, "TCL", "WRITE", "VARNAME", (char *)NULL);
+    return TCL_ERROR;
+}
+/* index of the name k in names[0..n-1], or -1 */
+JT_FN int jt_name_index(Tcl_Obj *k, const char *const *names, int n) {
+    Tcl_Size len;
+    const char *s = Tcl_GetStringFromObj(k, &len);
+    int i;
+    for (i = 0; i < n; i++) {
+        if (names[i][0] == s[0] && strlen(names[i]) == (size_t)len && memcmp(names[i], s, len) == 0) return i;
+    }
+    return -1;
+}
+/* a key that is no local of the proc: a qualified name is set as is; else
+ * kept in *dyn when the proc names variables at run time (dyn != NULL) --
+ * otherwise nothing can see it */
+JT_FN int jt_dw_other(Tcl_Interp *interp, Tcl_Obj **dyn, Tcl_Obj *k, Tcl_Obj *x) {
+    const char *s = Tcl_GetString(k);
+    if (s[0] == ':' && s[1] == ':') return Tcl_ObjSetVar2(interp, k, NULL, x, TCL_LEAVE_ERR_MSG) ? TCL_OK : TCL_ERROR;
+    if (dyn) jt_dyn_set(dyn, k, x);
+    return TCL_OK;
+}
+/* the dict to put the variables back into: the dict in *dp (made
+ * unshared), or a copy of the sub-dict at path (a new reference).  NULL:
+ * nothing to do (*rc TCL_OK: a missing key on the path) or an error */
+JT_FN Tcl_Obj *jt_dw_begin(Tcl_Interp *interp, Tcl_Obj **dp, Tcl_Obj *path, int *rc) {
+    Tcl_Size n, i, sz;
+    Tcl_Obj **pv, *d, *x;
+    *rc = TCL_ERROR;
+    if (Tcl_DictObjSize(interp, *dp, &sz) != TCL_OK) return NULL;
+    if (Tcl_ListObjGetElements(interp, path, &n, &pv) != TCL_OK) return NULL;
+    d = jt_dict_own(dp);
+    if (n == 0) { *rc = TCL_OK; return d; }
+    for (i = 0; i < n; i++) {
+        if (Tcl_DictObjGet(interp, d, pv[i], &x) != TCL_OK) return NULL;
+        if (!x) { *rc = TCL_OK; return NULL; }
+        d = x;
+    }
+    if (Tcl_DictObjSize(interp, d, &sz) != TCL_OK) return NULL;
+    *rc = TCL_OK;
+    d = Tcl_DuplicateObj(d);
+    Tcl_IncrRefCount(d);
+    return d;
+}
+/* a variable's value (NULL: unset, the key goes) into the dict */
+JT_FN void jt_dw_put(Tcl_Obj *leaf, Tcl_Obj *k, Tcl_Obj *x) {
+    if (!x) Tcl_DictObjRemove(NULL, leaf, k);
+    else Tcl_DictObjPut(NULL, leaf, k, x == leaf ? Tcl_DuplicateObj(x) : x);
+}
+/* the copied sub-dict put back at path (none: nothing to do) */
+JT_FN int jt_dw_end(Tcl_Interp *interp, Tcl_Obj *d, Tcl_Obj *path, Tcl_Obj *leaf) {
+    Tcl_Size n;
+    Tcl_Obj **pv;
+    int rc;
+    Tcl_ListObjGetElements(NULL, path, &n, &pv);
+    if (n == 0) return TCL_OK;
+    rc = Tcl_DictObjPutKeyList(interp, d, n, pv, leaf);
+    Tcl_DecrRefCount(leaf);
+    return rc;
+}
+/* the value of a key of the _jtdyn variables, or NULL */
+JT_FN Tcl_Obj *jt_dyn_get(Tcl_Obj *dyn, Tcl_Obj *k) {
+    Tcl_Obj *x = NULL;
+    if (dyn) Tcl_DictObjGet(NULL, dyn, k, &x);
+    return x;
+}
+/* the variables a mirrored call to Tcl left when it failed (codegen
+ * Escape): {{set? value ...} dyn}, a new reference, or NULL.  The error
+ * stays as it is */
+JT_FN Tcl_Obj *jt_mirror_out(Tcl_Interp *interp) {
+    Tcl_InterpState st = Tcl_SaveInterpState(interp, TCL_ERROR);
+    Tcl_Obj *o = Tcl_GetVar2Ex(interp, "::tjit::rt::mirrorOut", NULL, 0);
+    if (o) { Tcl_IncrRefCount(o); Tcl_UnsetVar2(interp, "::tjit::rt::mirrorOut", NULL, 0); }
+    Tcl_RestoreInterpState(interp, st);
+    return o;
+}
+/* dict set/unset/incr/lappend/append (JT_DICT_*) on the value held in *vp
+ * (a reference, or NULL: no value yet), as the compiled dict opcodes do:
+ * changed in place when unshared; a failed dict unset of an unset variable
+ * leaves it unset */
+JT_FN int jt_dict_opv(Tcl_Interp *interp, Tcl_Obj **vp, int op, Tcl_Size nk, Tcl_Obj *const *keys, Tcl_Obj *val, Tcl_WideInt amt) {
+    Tcl_Obj *d;
+    switch (op) {
+    case JT_DICT_SET:
+        d = jt_dict_own(vp);
+        return Tcl_DictObjPutKeyList(interp, d, nk, keys, val);
+    case JT_DICT_UNSET:
+        if (!*vp) {
+            d = Tcl_NewDictObj();
+            Tcl_IncrRefCount(d);
+            if (Tcl_DictObjRemoveKeyList(interp, d, nk, keys) != TCL_OK) { Tcl_DecrRefCount(d); return TCL_ERROR; }
+            *vp = d;
+            return TCL_OK;
+        }
+        d = jt_dict_own(vp);
+        return Tcl_DictObjRemoveKeyList(interp, d, nk, keys);
+    case JT_DICT_INCR: return jt_dict_incr(interp, vp, keys[0], amt);
+    case JT_DICT_LAPPEND: return jt_dict_lappend(interp, vp, keys[0], val);
+    default: return jt_dict_append(interp, vp, keys[0], val);
+    }
+}
+/* the same on a linked variable (or a caller's slot passed by name): the
+ * new value (a new reference), or NULL with an error.  The variable's own
+ * reference is the one changed in place when unshared, as in Tcl */
+JT_FN Tcl_Obj *jt_tv_pdict(Tcl_Interp *interp, void **vp, Tcl_Obj *name, int op, Tcl_Size nk, Tcl_Obj *const *keys, Tcl_Obj *val, Tcl_WideInt amt, const char *local) {
+    Tcl_Obj *cur, *t, *r;
+    int bumped = 0;
+    if (JT_ISCREF(*vp)) {
+        Tcl_Obj **slot = JT_CREF_SLOT(*vp);
+        if (jt_dict_opv(interp, slot, op, nk, keys, val, amt) != TCL_OK) return NULL;
+        Tcl_IncrRefCount(*slot);
+        return *slot;
+    }
+    if (!*vp) *vp = jt_tv_ref(interp, name);
+    cur = *vp == JT_BYNAME ? Tcl_ObjGetVar2(interp, name, NULL, 0)
+                           : JT_PTRGETVAR(interp, *vp, NULL, name, NULL, 0);
+    t = cur;
+    /* shared: jt_dict_own copies it and lets go of a reference -- ours */
+    if (t && Tcl_IsShared(t)) { Tcl_IncrRefCount(t); bumped = 1; }
+    if (jt_dict_opv(interp, &t, op, nk, keys, val, amt) != TCL_OK) {
+        if (t != cur) Tcl_DecrRefCount(t);
+        else if (bumped) Tcl_DecrRefCount(cur);
+        return NULL;
+    }
+    r = *vp == JT_BYNAME ? jt_tv_set(interp, name, NULL, t, 0, local)
+                         : JT_PTRSETVAR(interp, *vp, NULL, name, NULL, t, TCL_LEAVE_ERR_MSG);
+    if (!r && *vp != JT_BYNAME) jt_tv_fixerr(interp, name, local);
+    if (r) Tcl_IncrRefCount(r);
+    if (t != cur) Tcl_DecrRefCount(t);
+    return r;
+}
+/* the value of a linked variable, or NULL when it is unset (no error): a
+ * new reference */
+JT_FN Tcl_Obj *jt_tv_pget0(Tcl_Interp *interp, void **vp, Tcl_Obj *name) {
+    Tcl_Obj *r;
+    if (JT_ISCREF(*vp)) r = *JT_CREF_SLOT(*vp);
+    else {
+        if (!*vp) *vp = jt_tv_ref(interp, name);
+        r = *vp == JT_BYNAME ? Tcl_ObjGetVar2(interp, name, NULL, 0)
+                             : JT_PTRGETVAR(interp, *vp, NULL, name, NULL, 0);
+    }
+    if (r) Tcl_IncrRefCount(r);
+    return r;
+}
+/* dict update: the values of keys (a list) in d, into out[] (borrowed, NULL
+ * for a missing key) */
+JT_FN int jt_dict_upd_get(Tcl_Interp *interp, Tcl_Obj *d, Tcl_Obj *keys, Tcl_Size n, Tcl_Obj **out) {
+    Tcl_Size kn, i;
+    Tcl_Obj **kv;
+    if (Tcl_ListObjGetElements(interp, keys, &kn, &kv) != TCL_OK) return TCL_ERROR;
+    for (i = 0; i < n && i < kn; i++) {
+        if (Tcl_DictObjGet(interp, d, kv[i], &out[i]) != TCL_OK) return TCL_ERROR;
+    }
+    return TCL_OK;
+}
+/* dict update, at the end: the values vals[] (NULL: unset, the key is
+ * removed) put back into the dict *dp under keys; *dp is a reference, made
+ * unshared first */
+JT_FN int jt_dict_upd_put(Tcl_Interp *interp, Tcl_Obj **dp, Tcl_Obj *keys, Tcl_Size n, Tcl_Obj *const *vals) {
+    Tcl_Size kn, i, sz;
+    Tcl_Obj **kv, *d;
+    if (Tcl_DictObjSize(interp, *dp, &sz) != TCL_OK) return TCL_ERROR;
+    if (Tcl_ListObjGetElements(interp, keys, &kn, &kv) != TCL_OK) return TCL_ERROR;
+    d = jt_dict_own(dp);
+    for (i = 0; i < n && i < kn; i++) {
+        if (!vals[i]) Tcl_DictObjRemove(NULL, d, kv[i]);
+        else Tcl_DictObjPut(NULL, d, kv[i], vals[i] == d ? Tcl_DuplicateObj(vals[i]) : vals[i]);
+    }
+    return TCL_OK;
+}
+JT_FN int jt_err_crefarr(Tcl_Interp *interp, const char *local) {
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("\"%s\" is a variable of the calling compiled procedure, passed by "
+        "name: a scalar there, not an array", local));
+    Tcl_SetErrorCode(interp, "TJIT", "REFARRAY", (char *)NULL);
+    return TCL_ERROR;
+}
+JT_FN Tcl_Obj *jt_cref_spill(Tcl_Interp *interp, void *vp) {
+    Tcl_Obj *n = Tcl_ObjPrintf("::tjit::la::%lu_ref", ++jt_larray_seq), *o = *JT_CREF_SLOT(vp);
+    Tcl_IncrRefCount(n);
+    if (o) Tcl_ObjSetVar2(interp, n, NULL, o, 0);
+    return n;
+}
+JT_FN void jt_cref_unspill(Tcl_Interp *interp, void *vp, Tcl_Obj *name) {
+    Tcl_Obj **slot = JT_CREF_SLOT(vp), *o = Tcl_ObjGetVar2(interp, name, NULL, 0);
+    if (o) Tcl_IncrRefCount(o);
+    if (*slot) Tcl_DecrRefCount(*slot);
+    *slot = o;
+    Tcl_UnsetVar2(interp, Tcl_GetString(name), NULL, 0);
+    Tcl_DecrRefCount(name);
+}
+
+JT_FN int jt_bs_count(Tcl_Interp *interp, Tcl_Obj *o, Tcl_WideInt *out) {
+    Tcl_Size n, i;
+    const char *s = Tcl_GetStringFromObj(o, &n);
+    Tcl_WideUInt c = 0;
+    if (n == 0 || s[0] < '0' || s[0] > '9') {
+        if (n > 0 && (s[0] == '*' || s[0] == 'u')) goto odd;
+        jt_err_bscount(interp);
+        return TCL_ERROR;
+    }
+    for (i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') goto odd;
+        if (c <= (Tcl_WideUInt)JT_WMAX / 10) c = c * 10 + (Tcl_WideUInt)(s[i] - '0');
+        if (c > (Tcl_WideUInt)JT_WMAX) c = (Tcl_WideUInt)JT_WMAX;
+    }
+    *out = (Tcl_WideInt)c;
+    return TCL_OK;
+  odd:
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("binary scan: the position after @ is \"%s\", not a decimal "
+        "number (Tcl would read the rest as more of the format; tjit refuses it)", s));
+    Tcl_SetErrorCode(interp, "TJIT", "BINARYPOS", (char *)NULL);
+    return TCL_ERROR;
+}
+
+/* ---------------------------------------------------------------- native local arrays */
+static Tcl_Obj *jt_na_scratch(Tcl_Interp *interp, int exists) {
+    /* ::tjit::la::E: an empty array; ::tjit::la::N: no variable */
+    Tcl_Obj *n = Tcl_NewStringObj(exists ? "::tjit::la::E" : "::tjit::la::N", -1);
+    if (exists) {
+        Tcl_Obj *k = Tcl_NewStringObj("x", 1);
+        Tcl_IncrRefCount(n); Tcl_IncrRefCount(k);
+        Tcl_UnsetVar2(interp, "::tjit::la::E", NULL, 0);
+        Tcl_ObjSetVar2(interp, n, k, k, 0);
+        Tcl_UnsetVar2(interp, "::tjit::la::E", "x", 0);
+        Tcl_DecrRefCount(k);
+        n->refCount--;
+    }
+    return n;
+}
+/* the error Tcl gives for op (0 read, 1 unset) on element key (NULL: the
+ * variable itself) of an existing array, or of no variable, naming local */
+static void jt_na_err(Tcl_Interp *interp, int op, int exists, Tcl_Obj *key, const char *local) {
+    Tcl_Obj *n = jt_na_scratch(interp, exists);
+    Tcl_IncrRefCount(n);
+    if (op == 0) Tcl_ObjGetVar2(interp, n, key, TCL_LEAVE_ERR_MSG);
+    else Tcl_UnsetVar2(interp, Tcl_GetString(n), key ? Tcl_GetString(key) : NULL, TCL_LEAVE_ERR_MSG);
+    jt_tv_fixerr(interp, n, local);
+    Tcl_DecrRefCount(n);
+}
+/* an integer key as a string object on the C stack, for lookups only */
+typedef struct { Tcl_Obj o; char buf[24]; } JtIKey;
+static Tcl_Obj *jt_na_ikey(JtIKey *k, Tcl_WideInt w) {
+    char t[24];
+    int n = 0, i;
+    Tcl_WideUInt u = w < 0 ? (Tcl_WideUInt)0 - (Tcl_WideUInt)w : (Tcl_WideUInt)w;
+    do { t[n++] = (char)('0' + u % 10); u /= 10; } while (u);
+    if (w < 0) t[n++] = '-';
+    for (i = 0; i < n; i++) k->buf[i] = t[n - 1 - i];
+    k->buf[n] = 0;
+    memset(&k->o, 0, sizeof(k->o));
+    k->o.refCount = 2;          /* never freed: it lives on the stack */
+    k->o.bytes = k->buf;
+    k->o.length = n;
+    return &k->o;
+}
+/* the entry of key (stack: a JtIKey, copied into a real object to create
+ * it), created with a NULL value if create; NULL if absent */
+static Tcl_HashEntry *jt_na_entry(void **a, Tcl_Obj *key, int stack, int create) {
+    Tcl_HashTable *t = *a;
+    Tcl_HashEntry *h;
+    int isNew;
+    if (!t) {
+        if (!create) return NULL;
+        t = (Tcl_HashTable *)Tcl_Alloc(sizeof(Tcl_HashTable));
+        Tcl_InitObjHashTable(t);
+        *a = t;
+    }
+    h = Tcl_FindHashEntry(t, (char *)key);
+    if (h || !create) return h;
+    if (stack) key = Tcl_NewStringObj(key->bytes, key->length);
+    Tcl_IncrRefCount(key);
+    h = Tcl_CreateHashEntry(t, (char *)key, &isNew);
+    Tcl_DecrRefCount(key);
+    Tcl_SetHashValue(h, NULL);
+    return h;
+}
+static void jt_na_delete(Tcl_HashEntry *h) {
+    Tcl_Obj *v = (Tcl_Obj *)Tcl_GetHashValue(h);
+    if (v) Tcl_DecrRefCount(v);
+    Tcl_DeleteHashEntry(h);
+}
+static Tcl_Obj *jt_na_get_(Tcl_Interp *interp, void *a, Tcl_Obj *key, int stack, const char *local) {
+    Tcl_HashEntry *h = jt_na_entry(&a, key, stack, 0);
+    Tcl_Obj *v;
+    if (!h) {
+        if (stack) key = Tcl_NewStringObj(key->bytes, key->length);
+        Tcl_IncrRefCount(key);
+        jt_na_err(interp, 0, a != NULL, key, local);
+        Tcl_DecrRefCount(key);
+        return NULL;
+    }
+    v = (Tcl_Obj *)Tcl_GetHashValue(h);
+    Tcl_IncrRefCount(v);
+    return v;
+}
+JT_FN Tcl_Obj *jt_na_get(Tcl_Interp *interp, void *a, Tcl_Obj *key, const char *local) {
+    return jt_na_get_(interp, a, key, 0, local);
+}
+JT_FN Tcl_Obj *jt_na_geti(Tcl_Interp *interp, void *a, Tcl_WideInt key, const char *local) {
+    JtIKey k;
+    return jt_na_get_(interp, a, jt_na_ikey(&k, key), 1, local);
+}
+static Tcl_Obj *jt_na_set_(Tcl_Interp *interp, void **a, Tcl_Obj *key, int stack, Tcl_Obj *v, int flags, const char *local) {
+    Tcl_HashEntry *h = jt_na_entry(a, key, stack, 1);
+    Tcl_Obj *o = (Tcl_Obj *)Tcl_GetHashValue(h);
+    if (!(flags & TCL_APPEND_VALUE) || !o) {
+        if (flags & TCL_LIST_ELEMENT) v = Tcl_NewListObj(1, &v);
+        Tcl_IncrRefCount(v);
+        if (o) Tcl_DecrRefCount(o);
+        Tcl_SetHashValue(h, v);
+        return v;
+    }
+    if (Tcl_IsShared(o)) {
+        Tcl_Obj *c = Tcl_DuplicateObj(o);
+        Tcl_IncrRefCount(c); Tcl_DecrRefCount(o); o = c;
+        Tcl_SetHashValue(h, o);
+    }
+    if (flags & TCL_LIST_ELEMENT) {
+        if (Tcl_ListObjAppendElement(interp, o, v) != TCL_OK) {
+            Tcl_SetErrorCode(interp, "TCL", "WRITE", "VARNAME", (char *)NULL);
+            return NULL;
+        }
+    } else {
+        Tcl_AppendObjToObj(o, v);
+    }
+    return o;
+}
+JT_FN Tcl_Obj *jt_na_set(Tcl_Interp *interp, void **a, Tcl_Obj *key, Tcl_Obj *v, int flags, const char *local) {
+    return jt_na_set_(interp, a, key, 0, v, flags, local);
+}
+JT_FN Tcl_Obj *jt_na_seti(Tcl_Interp *interp, void **a, Tcl_WideInt key, Tcl_Obj *v, int flags, const char *local) {
+    JtIKey k;
+    return jt_na_set_(interp, a, jt_na_ikey(&k, key), 1, v, flags, local);
+}
+static int jt_na_incr_(Tcl_Interp *interp, void **a, Tcl_Obj *key, int stack, Tcl_WideInt amt, Tcl_WideInt *out) {
+    Tcl_HashEntry *h = jt_na_entry(a, key, stack, 1);
+    Tcl_Obj *o = (Tcl_Obj *)Tcl_GetHashValue(h);
+    Tcl_WideInt w = 0, r;
+    if (o && Tcl_GetWideIntFromObj(interp, o, &w) != TCL_OK) return TCL_ERROR;
+    r = (Tcl_WideInt)((Tcl_WideUInt)w + (Tcl_WideUInt)amt);
+    if (((w ^ r) & (amt ^ r)) < 0) {
+        if (!o) jt_na_delete(h);
+        return jt_err_overflow(interp);
+    }
+    *out = r;
+    if (o && !Tcl_IsShared(o)) { Tcl_SetWideIntObj(o, r); return TCL_OK; }
+    if (o) Tcl_DecrRefCount(o);
+    o = Tcl_NewWideIntObj(r);
+    Tcl_IncrRefCount(o);
+    Tcl_SetHashValue(h, o);
+    return TCL_OK;
+}
+JT_FN int jt_na_incr(Tcl_Interp *interp, void **a, Tcl_Obj *key, Tcl_WideInt amt, Tcl_WideInt *out, const char *local) {
+    return jt_na_incr_(interp, a, key, 0, amt, out);
+}
+JT_FN int jt_na_incri(Tcl_Interp *interp, void **a, Tcl_WideInt key, Tcl_WideInt amt, Tcl_WideInt *out, const char *local) {
+    JtIKey k;
+    return jt_na_incr_(interp, a, jt_na_ikey(&k, key), 1, amt, out);
+}
+JT_FN Tcl_WideInt jt_na_exists(void *a, Tcl_Obj *key) {
+    if (!key) return a != NULL;
+    return jt_na_entry(&a, key, 0, 0) != NULL;
+}
+JT_FN Tcl_WideInt jt_na_existsi(void *a, Tcl_WideInt key) {
+    JtIKey k;
+    return jt_na_entry(&a, jt_na_ikey(&k, key), 1, 0) != NULL;
+}
+JT_FN void jt_na_free(void *a) {
+    Tcl_HashTable *t = a;
+    Tcl_HashSearch s;
+    Tcl_HashEntry *h;
+    if (!t) return;
+    for (h = Tcl_FirstHashEntry(t, &s); h; h = Tcl_NextHashEntry(&s)) {
+        Tcl_Obj *v = (Tcl_Obj *)Tcl_GetHashValue(h);
+        if (v) Tcl_DecrRefCount(v);
+    }
+    Tcl_DeleteHashTable(t);
+    Tcl_Free((char *)t);
+}
+JT_FN int jt_na_unset(Tcl_Interp *interp, void **a, Tcl_Obj *key, int report, const char *local) {
+    Tcl_HashEntry *h;
+    if (!key) {
+        if (!*a) {
+            if (report) { jt_na_err(interp, 1, 0, NULL, local); return TCL_ERROR; }
+            return TCL_OK;
+        }
+        jt_na_free(*a);
+        *a = NULL;
+        return TCL_OK;
+    }
+    h = jt_na_entry(a, key, 0, 0);
+    if (!h) {
+        if (report) { jt_na_err(interp, 1, *a != NULL, key, local); return TCL_ERROR; }
+        return TCL_OK;
+    }
+    jt_na_delete(h);
+    return TCL_OK;
+}
+JT_FN Tcl_Obj *jt_na_lappendlist(Tcl_Interp *interp, void **a, Tcl_Obj *key, Tcl_Obj *list, const char *local) {
+    Tcl_Size n, i;
+    Tcl_Obj **e, *r = NULL;
+    if (Tcl_ListObjGetElements(interp, list, &n, &e) != TCL_OK) return NULL;
+    if (n == 0) {
+        Tcl_HashEntry *h = jt_na_entry(a, key, 0, 1);
+        r = (Tcl_Obj *)Tcl_GetHashValue(h);
+        if (!r) { r = Tcl_NewObj(); Tcl_IncrRefCount(r); Tcl_SetHashValue(h, r); }
+        return r;
+    }
+    for (i = 0; i < n; i++) {
+        r = jt_na_set_(interp, a, key, 0, e[i], TCL_APPEND_VALUE | TCL_LIST_ELEMENT, local);
+        if (!r) return NULL;
+    }
+    return r;
+}
+JT_FN void jt_na_make(void **a) {
+    if (!*a) {
+        Tcl_HashTable *t = (Tcl_HashTable *)Tcl_Alloc(sizeof(Tcl_HashTable));
+        Tcl_InitObjHashTable(t);
+        *a = t;
+    }
+}
+/* the pattern matches the key: mode 0 glob, 1 exact, 2 regexp (-1 error) */
+static int jt_na_match(Tcl_Interp *interp, int mode, Tcl_Obj *pat, Tcl_Obj *key) {
+    if (!pat) return 1;
+    switch (mode) {
+    case 1: return strcmp(Tcl_GetString(pat), Tcl_GetString(key)) == 0;
+    case 2: return Tcl_RegExpMatchObj(interp, key, pat);
+    default: return Tcl_StringMatch(Tcl_GetString(key), Tcl_GetString(pat));
+    }
+}
+/* the Tcl command's own error (arguments): on a variable that does not exist */
+static Tcl_Obj *jt_na_cmderr(Tcl_Interp *interp, const char *sub, Tcl_Size objc, Tcl_Obj *const objv[]) {
+    Tcl_Obj *cmd = Tcl_ObjPrintf("::tcl::array::%s", sub);
+    Tcl_Obj *w = Tcl_NewListObj(0, NULL);
+    Tcl_Size i;
+    Tcl_IncrRefCount(w);
+    Tcl_ListObjAppendElement(NULL, w, cmd);
+    Tcl_ListObjAppendElement(NULL, w, Tcl_NewStringObj("::tjit::la::N", -1));
+    for (i = 0; i < objc; i++) Tcl_ListObjAppendElement(NULL, w, objv[i]);
+    Tcl_EvalObjEx(interp, w, TCL_EVAL_DIRECT | TCL_EVAL_GLOBAL);
+    Tcl_DecrRefCount(w);
+    return NULL;
+}
+JT_FN Tcl_Obj *jt_na_cmd(Tcl_Interp *interp, void **a, const char *sub, Tcl_Size objc, Tcl_Obj *const objv[]) {
+    Tcl_HashTable *t = *a;
+    Tcl_HashSearch s;
+    Tcl_HashEntry *h, *next;
+    Tcl_Obj *r, *pat = NULL;
+    int mode = 0, m;
+    if (strcmp(sub, "exists") == 0) {
+        if (objc != 0) return jt_na_cmderr(interp, sub, objc, objv);
+        return Tcl_NewWideIntObj(t != NULL);
+    }
+    if (strcmp(sub, "size") == 0) {
+        if (objc != 0) return jt_na_cmderr(interp, sub, objc, objv);
+        return Tcl_NewWideIntObj(t ? t->numEntries : 0);
+    }
+    if (strcmp(sub, "set") == 0) {
+        Tcl_Size n, i;
+        Tcl_Obj **e;
+        if (objc != 1) return jt_na_cmderr(interp, sub, objc, objv);
+        if (Tcl_ListObjGetElements(interp, objv[0], &n, &e) != TCL_OK) return NULL;
+        if (n & 1) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("list must have an even number of elements", -1));
+            Tcl_SetErrorCode(interp, "TCL", "ARGUMENT", "FORMAT", (char *)NULL);
+            return NULL;
+        }
+        jt_na_make(a);
+        for (i = 0; i < n; i += 2) jt_na_set_(interp, a, e[i], 0, e[i + 1], 0, "");
+        return Tcl_NewObj();
+    }
+    if (strcmp(sub, "names") == 0) {
+        if (objc > 2) return jt_na_cmderr(interp, sub, objc, objv);
+        if (objc == 2) {
+            const char *o = Tcl_GetString(objv[0]);
+            if (strcmp(o, "-exact") == 0) mode = 1;
+            else if (strcmp(o, "-glob") == 0) mode = 0;
+            else if (strcmp(o, "-regexp") == 0) mode = 2;
+            else return jt_na_cmderr(interp, sub, objc, objv);
+            pat = objv[1];
+        } else if (objc == 1) pat = objv[0];
+    } else if (strcmp(sub, "get") == 0 || strcmp(sub, "unset") == 0) {
+        if (objc > 1) return jt_na_cmderr(interp, sub, objc, objv);
+        if (objc == 1) pat = objv[0];
+    } else {
+        return jt_na_cmderr(interp, sub, objc, objv);
+    }
+    if (sub[0] == 'u') {
+        if (!t) return Tcl_NewObj();
+        if (!pat) { jt_na_free(t); *a = NULL; return Tcl_NewObj(); }
+        for (h = Tcl_FirstHashEntry(t, &s); h; h = next) {
+            next = Tcl_NextHashEntry(&s);
+            if (Tcl_StringMatch(Tcl_GetString((Tcl_Obj *)Tcl_GetHashKey(t, h)), Tcl_GetString(pat))) jt_na_delete(h);
+        }
+        return Tcl_NewObj();
+    }
+    r = Tcl_NewListObj(0, NULL);
+    if (!t) return r;
+    for (h = Tcl_FirstHashEntry(t, &s); h; h = Tcl_NextHashEntry(&s)) {
+        Tcl_Obj *k = (Tcl_Obj *)Tcl_GetHashKey(t, h);
+        m = jt_na_match(interp, mode, pat, k);
+        if (m < 0) { Tcl_DecrRefCount(r); return NULL; }
+        if (!m) continue;
+        Tcl_ListObjAppendElement(NULL, r, k);
+        if (sub[0] == 'g') Tcl_ListObjAppendElement(NULL, r, (Tcl_Obj *)Tcl_GetHashValue(h));
+    }
+    return r;
 }

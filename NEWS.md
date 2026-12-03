@@ -1,5 +1,40 @@
 # tjit release notes
 
+## Unreleased
+
+- **`binary scan`** runs in C: no Tcl frame, and with a format known at
+  compile time (a literal, or built from literals and locals such as
+  `"@${pos}cu"`) the fields go from the bytes straight into typed locals.
+  A scan loop runs ~90x faster than interpreted (it was 2x slower). This
+  makes binary parsers (class files, archives) practical.
+- **Variables passed by name between `tjit::proc`s**: a procedure that
+  does `upvar 1 $name v`, called from another `tjit::proc` of the same
+  module, now compiles (it was refused) and gets the variable by reference,
+  with a direct C call: 6x the interpreter on a call-heavy loop.
+- **Local arrays** never passed by name are a hash table of the call (same
+  hash and iteration order as Tcl's arrays), with the `array` subcommands
+  size, exists, names, get, set, unset in C: up to 3x the interpreter.
+- **Dicts**: `dict unset`, `dict merge`, `dict filter` (by key, value or
+  script), `dict update` and `dict with` compile, and `dict set/unset/incr/
+  lappend/append/update/with` work on linked variables (`upvar`, `global`,
+  `variable`), changed in place as Tcl does. `break`/`continue` in the body
+  of `dict update`/`dict with` inside a loop work.
+- `incr` on a generic local changes the value in place when unshared.
+- Fix: a call with every local mirrored (computed variable names) that
+  ended with an error lost the changes it had made to the variables.
+- tcllib coverage: 3534 of 3611 procedures compile (was 3525).
+- **`tjit::jit`** compiles procs that already exist, such as a library's,
+  without touching their source: `tjit::jit ::sha2`, `tjit::jit -package
+  md5`, `tjit::jit ::ns::parse*`. Refused procs stay interpreted; the
+  result lists what compiled and why the rest didn't.
+- FFI: an output buffer `bytes[LEN]:out` is the byte array the variable
+  gets, written by the C function in place (no copy, no zeroing when a
+  length cuts it). New annotation `retlen`: the buffer is cut to the
+  function's result, as `recv`/`read` return. New `tjit::chanfd`: the file
+  descriptor of a Tcl channel, for `send`/`recv`/`sendfile`/`splice` on
+  sockets and files Tcl opened. Socket I/O through `send`/`recv` runs 4.6x
+  faster than through Tcl channels.
+
 ## 0.2 — renamed to tjit
 
 The package was `jitc::tcl` (repository `jitctcl`) in 0.1. Only the names

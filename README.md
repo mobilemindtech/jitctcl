@@ -47,7 +47,11 @@ AMD Ryzen 7 3700U, Tcl 9.0.2, `mir` backend, idle machine:
 | tcllib uuencode, statistics, rc4, ascii85 | 1.5–2.0x |
 | tcllib json, csv, base32, soundex (mostly calls to Tcl commands) | 1.0–1.2x |
 
-As a coverage test, 97% of tcllib's procedures (3525 of 3611) compile
+`tjit::jit ::ns` (or `tjit::jit -package name`) compiles the procs a
+library already defined, unmodified; the ones that don't compile stay
+interpreted.
+
+As a coverage test, 98% of tcllib's procedures (3534 of 3611) compile
 without type annotations, and none triggers a compiler error. See
 [Performance](docs/book/src/performance.md) for the full tables and what
 makes code fast.
@@ -56,8 +60,9 @@ makes code fast.
 
 The core language becomes native code: arithmetic and `expr`, control flow
 (`if`, `for`, `while`, `foreach`, `lmap`, `switch`, `try`, `catch`),
-strings, lists, dicts, local and namespace variables, arrays, `upvar`, and
-direct C calls between `tjit::proc`s. Any other command is called through
+strings, lists, dicts (including `dict update`/`dict with`), local and
+namespace variables, arrays, `upvar` (by reference between `tjit::proc`s),
+`binary scan`, and direct C calls between `tjit::proc`s. Any other command is called through
 the Tcl interpreter, with the same semantics. A few constructs that need the
 procedure's own Tcl frame (`yield`, `info frame`, ...) are
 refused with a clear message. The `tjit::tcl` hatch runs such a fragment
@@ -126,10 +131,8 @@ Every test runs compiled and interpreted and compares the results.
 
 - Integers beyond 64 bits (Tcl's bignums): today an overflow error; it keeps
   tcllib's md5, sha1, and crc32 from compiling.
-- `dict update` and `dict with`.
-- The rest of tcllib's refusals (2.4%): `vwait`/`trace` on locals, more
-  operations on linked variables (`dict set` on an `upvar`), `info
-  args/body/default/vars`.
+- The rest of tcllib's refusals (2.1%): `vwait`/`trace` on locals, `info
+  args/body/default/vars`, linked variables used before they are linked.
 - `errorInfo` names the procedure qualified (Tcl: as it was called), and the
   first call, which compiles the module, adds one `invoked from within` line.
 - An MSVC build on Windows (MinGW-w64 works), DWARF for gdb, and unbounded

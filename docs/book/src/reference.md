@@ -25,6 +25,28 @@ module on the first call of any procedure of the module. See
 Types: `int`, `double`, `bool`, `char`, `string`, `bytes`, `list`, `dict`, `obj`,
 and `void` (return only).
 
+## tjit::jit
+
+```
+tjit::jit ?-module name? ?-norecurse? ?-package pkg ?version?? ?target ...?
+```
+
+Compiles procs that already exist. A target is a namespace (its procs and,
+unless `-norecurse`, its children's) or a proc name or glob pattern,
+resolved in the caller's namespace. `-package` requires the package and
+takes the procs it defined (with targets, only those among them). Each proc
+becomes a `tjit::proc` in its namespace, in module `jit:NS` (or `name` for
+all of them with `-module`), and the modules are compiled now; a proc the
+compiler refuses is defined again as the proc it was, and the module is
+compiled without it. Procs that are already `tjit::proc`s are left alone.
+Returns a dict: `compiled` (a list of procs) and `refused` (proc → the
+reason). A name that matches no proc or namespace is an error; a pattern
+that matches nothing is not.
+
+Procs defined later (by a lazy `package require`, an `auto_load`, or a
+library that redefines its procs) are not affected; TclOO methods and
+`apply` lambdas are not procs.
+
 ## tjit::compile
 
 ```
@@ -130,7 +152,7 @@ Tcl's threaded allocator (the default build on Linux and macOS); without
 it, and on Windows, only `us` is returned. `malloc` is glibc only.
 `tjit::memtime` comes with the `mir` backend's library.
 
-## tjit::clib, tjit::cfunc, tjit::cstruct, tjit::cunion, tjit::ccallback, tjit::pointer
+## tjit::clib, tjit::cfunc, tjit::cstruct, tjit::cunion, tjit::ccallback, tjit::pointer, tjit::chanfd
 
 ```
 tjit::clib name paths
@@ -139,12 +161,14 @@ tjit::cstruct name fields
 tjit::cunion name fields
 tjit::ccallback name params ?result? ?default?
 tjit::pointer register|unregister|registered ptr ?tag?
+tjit::chanfd channel ?read|write?
 ```
 
 Load a shared library and declare its C functions as commands, called
 directly from compiled code; declare structs (with bit fields), unions and
 callback types (a `tjit::proc` as a callback is called directly); manage
-the pointer registry. See [Calling C libraries](ffi.md).
+the pointer registry; get the file descriptor of a Tcl channel. See
+[Calling C libraries](ffi.md).
 
 ## Environment variables
 

@@ -114,8 +114,9 @@ still allocates each one.
    a module are C calls; calls across modules go through the Tcl command.
 5. **Avoid passing locals by name in loops** (`scan ... v`, computed
    names, `eval`). They work, but each call mirrors the variables into a
-   temporary frame. `regexp`/`regsub` with literal variable names are the
-   exception (see [variables passed by name](calls.md#variables-passed-by-name)).
+   temporary frame. `binary scan`, `regexp`/`regsub` with literal variable
+   names, and `upvar 1 $name` between procedures of one module are the
+   exceptions (see [variables passed by name](calls.md#variables-passed-by-name)).
 6. **Mask modular arithmetic early.** `& 0xFFFFFFFF` right after the
    operation keeps the computation in 64-bit registers and avoids the
    overflow error.

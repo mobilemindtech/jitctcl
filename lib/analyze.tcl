@@ -36,7 +36,6 @@ namespace eval ::tjit::analyze {
         break "break outside a loop"
         continue "continue outside a loop"
         yield "yield"
-        verifyDict "dict operations (planned)"
         expandStart "argument expansion {*} (planned)"
     }
 }
@@ -89,7 +88,8 @@ proc ::tjit::analyze::Fallback {op a} {
 variable ::tjit::analyze::access {
     loadScalar {get 0 0 0}     storeScalar {set 0 0 1}     incrScalarImm {incrImm 0 0 0}
     incrScalar {incr 0 0 1}    appendScalar {append 0 0 1} lappendScalar {lappend 0 0 1}
-    lappendList {lappendList 0 0 1}
+    lappendList {lappendList 0 0 1}       lappendListArray {lappendList 0 1 1}
+    lappendListStk {lappendList 1 0 1}    lappendListArrayStk {lappendList 1 1 1}
     loadArray {get 0 1 0}      storeArray {set 0 1 1}      incrArrayImm {incrImm 0 1 0}
     incrArray {incr 0 1 1}     appendArray {append 0 1 1}  lappendArray {lappend 0 1 1}
     existScalar {exists 0 0 0} existArray {exists 0 1 0}
@@ -237,6 +237,133 @@ proc ::tjit::analyze::ApplyMirrors {P pc margs {all 0}} {
     }
 }
 
+# binary scan formats known at compile time (§47): invokeStk pc ->
+# {strcat PC|"" pieces {{lit TEXT}|{var V} ...}} for the calls whose words
+# end in a format word (a literal, or a strcat of literals and local reads)
+# and the literal variable names.  A pattern on the instructions only: the
+# analysis checks that the call is `binary scan` (BinTyped).
+proc ::tjit::analyze::BinFmts {bc} {
+    set lits [dict get $bc lits]
+    set ins {}
+    foreach {pc op a} [dict get $bc ins] { lappend ins [list $pc $op $a] }
+    set r {}
+    set j 0
+    foreach i $ins {
+        lassign $i pc op a
+        if {$op eq "invokeStk" && [lindex $a 0] >= 4} {
+            set nn [expr {[lindex $a 0] - 3}]
+            set k [expr {$j - 1}]
+            set ok 1
+            for {set m 0} {$m < $nn} {incr m} {
+                if {[lindex $ins $k 1] ne "push"} { set ok 0; break }
+                incr k -1
+            }
+            if {$ok} {
+                lassign [lindex $ins $k] fpc fop fa
+                if {$fop eq "push"} {
+                    dict set r $pc [dict create strcat "" pieces [list [list lit [lindex $lits [lindex $fa 0]]]]]
+                } elseif {$fop eq "strcat"} {
+                    set pieces {}
+                    set cnt [lindex $fa 0]
+                    if {$k - $cnt < 0} { incr j; continue }
+                    for {set m [expr {$k - $cnt}]} {$m < $k} {incr m} {
+                        lassign [lindex $ins $m] - pop pa
+                        switch -- $pop {
+                            push { lappend pieces [list lit [lindex $lits [lindex $pa 0]]] }
+                            loadScalar { lappend pieces [list var [lindex $pa 0]] }
+                            default { set pieces ""; break }
+                        }
+                    }
+                    if {$pieces ne ""} {
+                        dict set r $pc [dict create strcat $fpc pieces $pieces]
+                    }
+                }
+            }
+        }
+        incr j
+    }
+    return $r
+}
+
+# The fields of a binary scan format known at compile time, if every one
+# can be read in C: {strcat PC fields {{cmd uns count} ...} kinds {..}
+# pvar V|""}.  count: N, -1 (*), -2 (none) or {var V} (`@$pos`, V an int
+# local).  kinds: the type each target gets (int double obj), "" for the
+# names no field sets.  "" when the generic scan must run (jt_binscan):
+# other fields, more fields than names, a target that is the data or the
+# position, a format Tcl would refuse.
+proc ::tjit::analyze::BinTyped {localT vf bf argv} {
+    set first [dict get $vf first]
+    set vars [dict get $vf vars]
+    # the format as characters, with the local reads as markers
+    set chars {}
+    foreach p [dict get $bf pieces] {
+        lassign $p kind x
+        if {$kind eq "lit"} { foreach ch [split $x ""] { lappend chars $ch } } else { lappend chars [list var $x] }
+    }
+    set pj [lsearch -index 0 [dict get $bf pieces] var]
+    set fields {}
+    set n [llength $chars]
+    set i 0
+    set pvar ""
+    while 1 {
+        while {$i < $n && [lindex $chars $i] eq " "} { incr i }
+        if {$i >= $n} break
+        set cmd [lindex $chars $i]; incr i
+        if {[llength $cmd] != 1 || [string length $cmd] != 1} { return "" }
+        set uns 0
+        if {[lindex $chars $i] eq "u"} { set uns 1; incr i }
+        set c [lindex $chars $i]
+        if {$c eq "*"} { set count -1; incr i } \
+        elseif {[llength $c] == 2} {
+            # a local read: only as the position of @, not followed by digits
+            # (an int local is read directly; any other value from the stack
+            # slot strcat left it in, checked to be decimal: BinScanTyped)
+            if {$cmd ne "@" || $uns || $pvar ne ""} { return "" }
+            set v [lindex $c 1]
+            if {[dict get $localT $v] ni {int none obj link num}} { return "" }
+            incr i
+            set nx [lindex $chars $i]
+            if {[llength $nx] == 2 || [string is digit -strict $nx] || $nx eq "*"} { return "" }
+            set count [list var $v]; set pvar $v
+        } elseif {[string is digit -strict $c]} {
+            set d ""
+            while {$i < $n && [llength [lindex $chars $i]] == 1 && [string is digit -strict [lindex $chars $i]]} {
+                append d [lindex $chars $i]; incr i
+            }
+            if {[llength [lindex $chars $i]] == 2} { return "" }
+            set d [string trimleft $d 0]
+            if {$d eq ""} { set d 0 }
+            if {[string length $d] > 15} { return "" }
+            set count $d
+        } else { set count -2 }
+        lappend fields [list $cmd $uns $count]
+    }
+    set kinds {}
+    foreach f $fields {
+        lassign $f cmd uns count
+        switch -- $cmd {
+            c - s - S - t - i - I - n - w - W - m {
+                if {$count != -2} { return "" }
+                if {$uns && $cmd in {w W m}} { return "" }
+                lappend kinds int
+            }
+            f - r - R - d - q - Q { if {$count != -2} { return "" }; lappend kinds double }
+            a - A - C { lappend kinds obj }
+            x - X - @ { if {$cmd eq "@" && $count eq "-2"} { return "" } }
+            default { return "" }
+        }
+    }
+    if {[llength $kinds] > [llength $vars]} { return "" }
+    while {[llength $kinds] < [llength $vars]} { lappend kinds "" }
+    # the data and the position are read while the targets are set
+    set dsrc [A [lindex $argv $first-2] src]
+    foreach v $vars k $kinds {
+        if {$k ne "" && $v >= 0 && ($v eq $dsrc || $v eq $pvar)} { return "" }
+    }
+    dict create strcat [dict get $bf strcat] fields $fields kinds $kinds pvar $pvar piece $pj
+}
+
 # regexp/regsub called in value form (FrameCheck {vform cmd first indices}):
 # argv the words after the command, nextOp the instruction after the call.
 # Returns {cmd regexp|regsub first i indices 0|1 vars {local|-1 ...}} -- -1:
@@ -296,6 +423,127 @@ proc ::tjit::analyze::NsVarName {ns name} {
     # only (Tcl 9 does not fall back to the global namespace for variables)
     return ${ns}::$name
 }
+# Parameters a procedure links into its caller's frame by name (upvar 1
+# $p v, upvar $p v; p never assigned), when every frame-relative construct
+# of its bytecode is such an upvar: {p ...} sorted, or "" (not callable with
+# references: uplevel, upvar with a computed name, tailcall, none at all).
+# Direct callers pass, for each such parameter, where the variable it names
+# lives (codegen RefArgs / JtRef).
+proc ::tjit::analyze::RefParams {P} {
+    set bc [dict get $P bc]
+    set lits [dict get $bc lits]
+    set np [llength [dict get $P sig params]]
+    if {[dict get $P sig variadic]} { return "" }
+    set ins {}
+    foreach {pc op a} [dict get $bc ins] { lappend ins [list $op $a] }
+    set refs {}
+    set n [llength $ins]
+    for {set j 0} {$j < $n} {incr j} {
+        lassign [lindex $ins $j] op a
+        switch -- $op {
+            upvar {
+                # push LEVEL (loadScalar NAME upvar V)*: the level below the names
+                lassign [lindex $ins $j-1] nop na
+                set k [expr {$j - 2}]
+                while {$k > 0 && [lindex $ins $k 0] eq "upvar"} { incr k -2 }
+                lassign [lindex $ins $k] lop la
+                if {$lop ne "push"} { return "" }
+                set lev [lindex $lits [lindex $la 0]]
+                if {$lev in {#0 0}} continue
+                if {$lev ne "1" || $nop ne "loadScalar" || [lindex $na 0] >= $np} { return "" }
+                lappend refs [lindex $na 0]
+            }
+            invokeStk {
+                set m [lindex $a 0]
+                lassign [lindex $ins $j-$m] w0op w0a
+                if {$w0op ne "push"} continue
+                set cmd [string trimleft [lindex $lits [lindex $w0a 0]] :]
+                if {$cmd in {uplevel tailcall}} { return "" }
+                if {$cmd ne "upvar"} continue
+                # upvar ?level? other my ...: each word one instruction
+                set words {}
+                for {set k [expr {$j - $m + 1}]} {$k < $j} {incr k} {
+                    lassign [lindex $ins $k] wop wa
+                    switch -- $wop {
+                        push { lappend words [list lit [lindex $lits [lindex $wa 0]]] }
+                        loadScalar { lappend words [list var [lindex $wa 0]] }
+                        default { return "" }
+                    }
+                }
+                if {[llength $words] % 2} {
+                    lassign [lindex $words 0] lk lev
+                    if {$lk ne "lit" || $lev ni {1 #0 0}} { return "" }
+                    set words [lrange $words 1 end]
+                    if {$lev in {#0 0}} continue
+                }
+                foreach {o my} $words {
+                    lassign $o ok ov
+                    if {$ok ne "var" || $ov >= $np || [lindex $my 0] ne "lit"} { return "" }
+                    lappend refs $ov
+                }
+            }
+            uplevel - tailcall - tailcallList { return "" }
+            invokeReplace {
+                set cmd [string trimleft [lindex $lits [lindex [lindex $ins $j-1] 1 0]] :]
+                if {$cmd in {uplevel upvar tailcall}} { return "" }
+            }
+        }
+    }
+    if {![llength $refs]} { return "" }
+    set refs [lsort -integer -unique $refs]
+    # the names must be the values the caller passed
+    foreach {pc op a} [dict get $bc ins] {
+        if {$op in {loadScalar existScalar}} continue
+        set v [LinkVarOf $op $a]
+        if {$v ne "" && $v in $refs} { return "" }
+        if {$op in {dictSet dictUnset dictIncrImm dictLappend dictAppend} && [lindex $a end] in $refs} { return "" }
+        if {$op in {dictUpdateStart dictUpdateEnd dictRecombineImm} && [lindex $a 0] in $refs} { return "" }
+        if {$op eq "dictExpand"} { return "" }
+    }
+    dict for {spc d} [foreaches $bc] {
+        foreach v [concat {*}[dict get $d lists]] { if {$v in $refs} { return "" } }
+    }
+    return $refs
+}
+
+# the reference parameters of the procedure being analysed (a variant: of
+# its procedure)
+proc ::tjit::analyze::MyRefParams {P} {
+    variable refParams
+    dict getdef $refParams [lindex [split [dict get $P fq] %] 0] {}
+}
+# where each variable passed to a reference parameter of tgt lives: param
+# index -> {local V} (a local of the caller: its slot) | {link V} | {arr V}
+# (a Tcl variable: the name it holds) | {name} (a qualified name: itself)
+# | {tmp} (no variable of the caller: a slot for the call)
+proc ::tjit::analyze::RefArgs {P pc tgt argv} {
+    variable refParams
+    upvar 1 localT localT
+    set names [lmap x [dict get $P bc vars] {dict get $x name}]
+    set refs {}
+    foreach k [dict get $refParams $tgt] {
+        if {$k >= [llength $argv]} { dict set refs $k tmp; continue }
+        set w [lindex $argv $k]
+        if {[HasA $w expand]} { Err $P $pc "{*} in a call to $tgt, which links its arguments by name" }
+        if {![HasA $w text]} {
+            Err $P $pc "$tgt links argument [expr {$k + 1}] by name (upvar), and the name is computed here; a tjit::proc can pass its variables by literal name only"
+        }
+        set t [A $w text]
+        if {[string first :: $t] >= 0} { dict set refs $k name; continue }
+        if {[string first ( $t] >= 0} {
+            Err $P $pc "$tgt links argument [expr {$k + 1}] by name (upvar): an array element "$t" of a tjit::proc cannot be passed by name"
+        }
+        set v [lsearch -exact $names $t]
+        if {$v < 0} { dict set refs $k tmp; continue }
+        switch -- [dict get $localT $v] {
+            link { dict set refs $k [list link $v] }
+            larray { dict set refs $k [list arr $v] }
+            default { dict set refs $k [list local $v] }
+        }
+    }
+    return $refs
+}
+
 # does a proc body use upvar into its caller's frame (level 1, or no level)?
 proc ::tjit::analyze::FrameRel {body} {
     # upvar #N and upvar 0 (a qualified name: the same as #0) do not
@@ -470,10 +718,12 @@ proc ::tjit::analyze::resolve {P pc name registry argv} {
         variable deps
         dict set deps $c [::tjit::DepState $c]
         if {[dict exists $registry $c]} {
-            if {[FrameRel [dict get $registry $c sig body]]} {
-                Err $P $pc "$c uses upvar into its caller's frame, and a tjit::proc has no Tcl frame to give it (its variables live in C); call it from Tcl code, or pass and return values"
+            variable refParams
+            set same [expr {[dict get $registry $c module] eq [dict get $P module]}]
+            if {[FrameRel [dict get $registry $c sig body]] && !($same && [dict exists $refParams $c])} {
+                Err $P $pc "$c uses upvar into its caller's frame, and a tjit::proc has no Tcl frame to give it (its variables live in C); [expr {$same ? {name the variable by a parameter (upvar 1 $nameVar v)} : {put it in the same module (-module)}}], call it from Tcl code, or pass and return values"
             }
-            if {[dict get $registry $c module] eq [dict get $P module]} { return [list call $c] }
+            if {$same} { return [list call $c] }
             Strict $P $pc "call to tjit::proc $c of another module"
             return [list xcall $c]
         }
@@ -481,7 +731,8 @@ proc ::tjit::analyze::resolve {P pc name registry argv} {
     }
     set fc [FrameCheck $P $pc $name $argv]
     # the value form calls the builtin: not a command of the namespace
-    if {[lindex $fc 0] eq "vform" && $c ne "::[lindex $fc 1]"} { set fc "" }
+    set vcmd [expr {[lindex $fc 1] eq "binscan" ? "binary" : [lindex $fc 1]}]
+    if {[lindex $fc 0] eq "vform" && $c ni [list ::$vcmd ::tcl::binary::scan]} { set fc "" }
     Strict $P $pc "call out to Tcl command \"$name\""
     return [list escape $name $fc]
 }
@@ -498,9 +749,11 @@ proc ::tjit::analyze::Strict {P pc what} {
 proc ::tjit::analyze::FrameCheck {P pc name argv} {
     # Tcl compiles ensemble subcommands straight to their implementation:
     # `info vars` arrives as ::tcl::info::vars with the subcommand dropped
+    set isEns 0
     if {[regexp {^(?:::)?tcl::(\w+)::(\w+)$} $name -> ens sub]} {
         set name $ens
         set argv [linsert $argv 0 [V obj text $sub]]
+        set isEns 1
     }
     set cmd [namespace tail $name]
     if {$name ni [list $cmd ::$cmd]} return     ;# a namespaced command, not the builtin
@@ -532,6 +785,11 @@ proc ::tjit::analyze::FrameCheck {P pc name argv} {
             # (the forms Tcl compiles to opcodes are native)
             if {$sub in {incr lappend append unset set} && [lindex $lit 1] ne "?"} { return "" }
             if {$sub in {incr lappend append unset set}} { return all }
+            # dict filter by key or value: a value form
+            if {$sub eq "filter" && [lindex $lit 2] ne "?" && [lindex $lit 2 0] in {key value}} { return "" }
+            # forms that run a script or name variables, called as commands
+            # (Tcl compiles the literal ones): every local is mirrored
+            if {$sub in {filter for map update with}} { return all }
             if {$sub ni {get create exists keys values size merge remove replace info getdef getwithdefault}} {
                 set bad "\"dict $sub\" works on a variable or a script; use the value forms (dict replace, dict merge, dict remove...) and set the result"
             }
@@ -549,6 +807,11 @@ proc ::tjit::analyze::FrameCheck {P pc name argv} {
             }]
             # computed names: every local is mirrored
             if {"?" in $names} { return all }
+            # binary scan: the runtime's own scan returns the values, which
+            # are set into the locals in C (analysis VForm) -- no frame
+            if {$cmd eq "binary" && $sub eq "scan" && [llength $lit] >= 3} {
+                return [list vform binscan [expr {$isEns ? 2 : 3}] 0]
+            }
             # regexp/regsub with the options spelled out (-command: its
             # prefix resolves in the caller's namespace) and the words
             # after them known: the value form (regexp -inline, regsub
@@ -660,6 +923,7 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
     set fe [foreaches $bc]
     set stepOf {}
     dict for {spc d} $fe { dict set stepOf [dict get $d stepPc] $spc }
+    set binFmts [BinFmts $bc]
 
     set byPc {}; set next {}; set prev ""
     foreach {pc op a} [dict get $bc ins] {
@@ -764,6 +1028,11 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                 }
             }
             Link $P $pc localT changed assigned calls $v $how
+            # upvar 1 $param v in a procedure called with references: the
+            # variable its caller passed for that parameter (codegen LinkC)
+            if {$how eq "frame" && [HasA $name src] && [A $name src] in [MyRefParams $P]} {
+                dict set calls $pc [list link $v frame "" [A $name src]]
+            }
             set stack [lrange $stack 0 end-1]
             set op linked
         } elseif {$lv ne "" && [dict get $localT $lv] eq "none"
@@ -829,6 +1098,7 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
         set succ [expr {$nx ne "" ? [list $nx] : {}}]
         set top [lindex $stack end]
         set extra {}        ;# {pc assigned} for a successor with extra assignments
+        set sstacks {}      ;# pc -> stack for a successor reached with another stack
         switch -- $op {
             linked - lsetvar { }
             push {
@@ -906,21 +1176,124 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
             returnStk {
                 # return -options $opts $value: goes on (-level 0 -code ok),
                 # returns from the proc (-level 1 -code ok), or raises an error
+                # -code break/continue -level 0 (a break in the body of dict
+                # update/with, re-raised): the innermost loop's targets, with
+                # the options and the value popped
                 needStr $P $pc $top "return options"; needStr $P $pc [lindex $stack end-1] "return value"
+                set pstack [lrange $stack 0 end-2]
                 set stack [lreplace $stack end-1 end [V obj]]
                 lappend rets obj
+                set r [RangeAt $bc $pc]
+                if {[lindex $r 0] eq "loop"} {
+                    set e [lindex [dict get $bc exceptions] [lindex $r 1]]
+                    # Tcl unwinds the stack to the loop's depth
+                    if {![dict exists $states [dict get $e from]]} { Err $P $pc "return -options inside a loop entered elsewhere" }
+                    set d [llength [lindex [dict get $states [dict get $e from]] 0]]
+                    if {[llength $pstack] < $d} { Err $P $pc "inconsistent stack depth at return -options" }
+                    set pstack [lrange $pstack 0 $d-1]
+                    foreach t [list [dict get $e break] [dict get $e continue]] {
+                        lappend succ $t; dict set targets $t 1; dict set sstacks $t $pstack
+                    }
+                }
             }
-            dictSet {
-                # dict set on a local
-                lassign $a nk v
-                if {[dict get $localT $v] in {link larray}} { Err $P $pc "dict set on a linked variable or an array is not supported yet" }
-                foreach w [lrange $stack end-$nk end] { needStr $P $pc $w "dict set" }
-                set stack [lrange $stack 0 end-[expr {$nk + 1}]]
-                SetVar $P $pc localT changed $v obj
-                if {![dict exists $assigned $v]} { dict set nullable $v 1 }
-                dict set assigned $v 1
-                set stack [unalias $stack $v]
-                lappend stack [V obj src $v]
+            dictSet - dictUnset - dictIncrImm - dictLappend - dictAppend {
+                # dict set/unset/incr/lappend/append on a local or a linked
+                # variable: pops the keys (and the value), pushes the new dict
+                set v [lindex $a end]
+                set m [switch -- $op {
+                    dictSet { expr {[lindex $a 0] + 1} }
+                    dictUnset { lindex $a 0 }
+                    dictIncrImm { expr 1 }
+                    default { expr 2 }
+                }]
+                set what "dict [string tolower [string range $op 4 end-[expr {$op eq "dictIncrImm" ? 3 : 0}]]]"
+                if {[dict get $localT $v] eq "larray"} { Err $P $pc "$what on an array (a dict is a scalar value)" }
+                if {$m} { foreach w [lrange $stack end-[expr {$m - 1}] end] { needStr $P $pc $w $what } }
+                set stack [lrange $stack 0 end-$m]
+                if {[dict get $localT $v] eq "link"} {
+                    NeedLinked $P $pc $localT $assigned $v
+                    lappend stack [V obj]
+                } else {
+                    SetVar $P $pc localT changed $v obj
+                    if {![dict exists $assigned $v]} { dict set nullable $v 1 }
+                    dict set assigned $v 1
+                    set stack [unalias $stack $v]
+                    lappend stack [V obj src $v]
+                }
+            }
+            verifyDict {
+                # dict merge: its first argument must be a dict
+                needStr $P $pc $top "dict merge"
+                set stack [lrange $stack 0 end-1]
+            }
+            dictUpdateStart - dictUpdateEnd {
+                # dict update: the key list stays on the stack around the
+                # body; the start sets the variables from the dict (unset
+                # for a missing key), the end puts them back
+                lassign $a v aux
+                set utargets [dict get [lindex [dict get $bc aux] $aux] variables]
+                foreach t [concat $v $utargets] {
+                    switch -- [dict get $localT $t] {
+                        larray { Err $P $pc "dict update with an array variable (a dict is a scalar value)" }
+                        link { if {$t ne $v} { Err $P $pc "dict update into a linked variable is not supported yet" } }
+                    }
+                }
+                needStr $P $pc $top "dict update"
+                if {[dict get $localT $v] eq "link"} {
+                    NeedLinked $P $pc $localT $assigned $v
+                } else {
+                    SetVar $P $pc localT changed $v obj
+                    if {![dict exists $assigned $v]} { dict set nullable $v 1 }
+                    set stack [unalias $stack $v]
+                }
+                if {$op eq "dictUpdateStart"} {
+                    foreach t $utargets {
+                        SetVar $P $pc localT changed $t obj
+                        dict set nullable $t 1
+                        dict unset assigned $t
+                        set stack [unalias $stack $t]
+                    }
+                } else {
+                    set stack [lrange $stack 0 end-1]
+                }
+            }
+            dictExpand - dictRecombineImm {
+                # dict with (§50): the keys of the dict become variables,
+                # named at run time -- matched against the names of the
+                # locals (codegen DictWithC), so any named local may be set
+                set m 2
+                foreach w [lrange $stack end-1 end] { needStr $P $pc $w "dict with" }
+                set stack [lrange $stack 0 end-2]
+                if {$op eq "dictExpand"} {
+                    set i 0
+                    foreach x [dict get $bc vars] {
+                        if {[dict get $x name] ne "" && [dict get $localT $i] ni {link larray}} {
+                            SetVar $P $pc localT changed $i obj
+                            set stack [unalias $stack $i]
+                        }
+                        incr i
+                    }
+                    lappend stack [V obj]
+                } else {
+                    set v [lindex $a 0]
+                    switch -- [dict get $localT $v] {
+                        larray { Err $P $pc "dict with on an array (a dict is a scalar value)" }
+                        link { NeedLinked $P $pc $localT $assigned $v }
+                        default {
+                            SetVar $P $pc localT changed $v obj
+                            if {![dict exists $assigned $v]} { dict set nullable $v 1 }
+                            set stack [unalias $stack $v]
+                        }
+                    }
+                }
+            }
+            dictRecombineStk {
+                # dict with on a variable named on the stack (qualified, an
+                # array element): a Tcl helper with every local mirrored
+                foreach w [lrange $stack end-2 end] { needStr $P $pc $w "dict with" }
+                set stack [lrange $stack 0 end-3]
+                dict set calls $pc [list escape ::tjit::rt::dictWithFinish]
+                ApplyMirrors $P $pc [AllLocals $P] 1
             }
             dictFirst - dictNext {
                 # dict for / dict map: the iteration lives in the temporary
@@ -935,20 +1308,6 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                     dict set iters $v 1
                 }
                 lappend stack [V obj] [V obj] [V int]
-            }
-            dictIncrImm - dictLappend - dictAppend {
-                # dict incr/lappend/append on a local: pops key (and value),
-                # pushes the new dict
-                set v [lindex $a end]
-                if {[dict get $localT $v] in {link larray}} { Err $P $pc "dict [string range [string tolower $op] 4 end-[expr {$op eq "dictIncrImm" ? 3 : 0}]] on a linked variable or an array is not supported yet" }
-                set m [expr {$op eq "dictIncrImm" ? 1 : 2}]
-                foreach w [lrange $stack end-[expr {$m - 1}] end] { needStr $P $pc $w "dict" }
-                set stack [lrange $stack 0 end-$m]
-                SetVar $P $pc localT changed $v obj
-                if {![dict exists $assigned $v]} { dict set nullable $v 1 }
-                dict set assigned $v 1
-                set stack [unalias $stack $v]
-                lappend stack [V obj src $v]
             }
             existScalar {
                 # info exists on a local
@@ -1360,7 +1719,7 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                     }
                     if {![llength $argv]} { Err $P $pc "wrong # args: upvar" }
                     set names [lmap x [dict get $P bc vars] {dict get $x name}]
-                    set pairs {}
+                    set pairs {}; set refps {}
                     foreach {other my} $argv {
                         needStr $P $pc $other "upvar name"
                         if {![HasA $my text]} { Err $P $pc "upvar with a computed local name" }
@@ -1368,10 +1727,13 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                         if {$v >= 0} {
                             Link $P $pc localT changed assigned calls $v [dict get {#0 global 1 frame 0 zero} $lt]
                             lappend pairs $off $v
+                            if {$lt eq "1" && [HasA $other src] && [A $other src] in [MyRefParams $P]} {
+                                dict set refps $off [A $other src]
+                            }
                         }
                         incr off 2
                     }
-                    dict set calls $pc [list upvarStk [dict get {#0 global 1 frame 0 zero} $lt] $pairs]
+                    dict set calls $pc [list upvarStk [dict get {#0 global 1 frame 0 zero} $lt] $pairs $refps]
                     lappend stack [V obj text ""]
                 } elseif {[K $cmd] eq "obj" && [HasA $cmd text]
                           && [set ares [ArrayCmd $P $localT [A $cmd text] [lrange $words 1 end]]] ne ""} {
@@ -1459,6 +1821,26 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                     call {
                         set tgt [Specialize [lindex $res 1] [lrange $words 1 end] $registry]
                         if {$tgt ne [lindex $res 1]} { dict set calls $pc [list call $tgt] }
+                        variable refParams
+                        set rbase [lindex [split $tgt %] 0]
+                        if {[dict exists $refParams $rbase]} {
+                            # variables passed by name to a procedure that links
+                            # them: where each one lives (codegen RefArgs)
+                            set refs [RefArgs $P $pc $rbase [lrange $words 1 end]]
+                            dict set calls $pc [list call $tgt $refs]
+                            dict for {k r} $refs {
+                                lassign $r rk rv
+                                if {$rk eq "local"} {
+                                    # set or unset by the callee
+                                    SetVar $P $pc localT changed $rv obj
+                                    dict set nullable $rv 1
+                                    dict unset assigned $rv
+                                    set stack [unalias $stack $rv]
+                                } elseif {$rk eq "link"} {
+                                    NeedLinked $P $pc $localT $assigned $rv
+                                }
+                            }
+                        }
                         lappend stack [CallType $P $pc $tgt [lrange $words 1 end] $registry $retTypes]
                         CalleeExits $P $pc $tgt
                     }
@@ -1471,7 +1853,23 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                             lset res 2 $vf
                             dict set calls $pc $res
                         }
-                        if {$vf ne ""} {
+                        set bt ""
+                        if {$vf ne "" && [dict get $vf cmd] eq "binscan" && [dict exists $binFmts $pc]} {
+                            set bt [BinTyped $localT $vf [dict get $binFmts $pc] [lrange $words 1 end]]
+                        }
+                        if {$bt ne ""} {
+                            # binary scan with a format known here: the fields
+                            # are read in C into the locals, typed (BinScanC)
+                            dict set vf typed $bt
+                            dict set calls $pc [lreplace $res 2 2 $vf]
+                            if {[dict get $bt strcat] ne ""} { dict set calls [dict get $bt strcat] binfmt }
+                            foreach v [dict get $vf vars] k [dict get $bt kinds] {
+                                if {$v < 0 || $k eq ""} continue
+                                SetVar $P $pc localT changed $v $k
+                                if {![dict exists $assigned $v]} { dict set nullable $v 1 }
+                                set stack [unalias $stack $v]
+                            }
+                        } elseif {$vf ne ""} {
                             # regexp/regsub value form: the variables are set
                             # from the result (regexp: only on a match)
                             foreach v [dict get $vf vars] {
@@ -1535,12 +1933,13 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
         foreach s $succ {
             set sassigned $assigned
             if {[llength $extra] && $s == [lindex $extra 0]} { set sassigned [lindex $extra 1] }
+            set sstack [dict getdef $sstacks $s $stack]
             if {![dict exists $states $s]} {
-                dict set states $s [list $stack $sassigned]; lappend work $s; continue
+                dict set states $s [list $sstack $sassigned]; lappend work $s; continue
             }
             lassign [dict get $states $s] ostack oassigned
-            if {[llength $ostack] != [llength $stack]} { Err $P $s "inconsistent stack depth at merge" }
-            set nstack [lmap p $ostack q $stack {join $P $s $p $q "value"}]
+            if {[llength $ostack] != [llength $sstack]} { Err $P $s "inconsistent stack depth at merge" }
+            set nstack [lmap p $ostack q $sstack {join $P $s $p $q "value"}]
             set nassigned [dict filter $oassigned script {k v} {dict exists $sassigned $k}]
             if {$nstack ne $ostack || [dict size $nassigned] != [dict size $oassigned]} {
                 dict set states $s [list $nstack $nassigned]
@@ -1732,6 +2131,13 @@ proc ::tjit::analyze::Module {procs registry} {
     set variantPs {}
     set retTypes {}
     variable exitsOf {}
+    # procedures of the module whose upvar into the caller's frame names a
+    # parameter: callable directly, the variables passed by reference (§48)
+    variable refParams {}
+    dict for {fq P} $procs {
+        set rp [RefParams $P]
+        if {$rp ne ""} { dict set refParams $fq $rp }
+    }
     dict for {fq P} $procs {
         precheck $P
         set r [dict get $P sig ret]

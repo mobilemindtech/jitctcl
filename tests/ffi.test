@@ -353,4 +353,85 @@ test ffi-5.6 {a struct by value to libm: cabs (msvcrt: _cabs)} -constraints libm
     list [::ffz::cabs {x 3 y 4}] [::ffz::f 3.0]
 } -cleanup { namespace delete ::ffz } -result {5.0 5.0}
 
+testConstraint linux [expr {$::tcl_platform(os) eq "Linux"}]
+
+# a connected pair of sockets in binary mode, unbuffered: {client server}
+proc sockPair {} {
+    set ::ffiSrv ""
+    set ls [socket -server {apply {{s a p} { set ::ffiSrv $s }}} -myaddr 127.0.0.1 0]
+    set cl [socket 127.0.0.1 [lindex [fconfigure $ls -sockname] 2]]
+    vwait ::ffiSrv
+    close $ls
+    foreach ch [list $cl $::ffiSrv] { fconfigure $ch -translation binary -buffering none -blocking 1 }
+    list $cl $::ffiSrv
+}
+
+test ffi-6.1 {sockets: send from a byte array, recv into a buffer cut to the result (retlen), from Tcl and compiled} -constraints {libc unix} -body {
+    namespace eval ::ffs {
+        tjit::cfunc c send {fd:int buf:bytes n:size_t flags:int} int64
+        tjit::cfunc c recv {fd:int buf:bytes[n]:out:retlen n:size_t flags:int} int64
+        tjit::proc echo {from to msg} {
+            send $from $msg [string length $msg] 0
+            set k [recv $to buf 64 0]
+            list $k $buf
+        }
+    }
+    lassign [sockPair] cl sv
+    set cfd [tjit::chanfd $cl write]; set sfd [tjit::chanfd $sv read]
+    set big [string repeat [binary format c* {0 1 2 255}] 4096]
+    set r {}
+    lappend r [::ffs::send $cfd abc 3 0] [::ffs::recv $sfd b 100000 0] $b
+    lappend r [::ffs::echo $cfd $sfd [binary format a3c xyz 0]]
+    # filled whole (handed over without a copy), and nearly empty (copied)
+    ::ffs::send $cfd $big [string length $big] 0
+    set got ""
+    while {[string length $got] < [string length $big]} { ::ffs::recv $sfd p 16384 0; append got $p }
+    lappend r [string equal $got $big]
+    close $cl
+    lappend r [::ffs::recv $sfd e 10 0] [string length $e]
+    close $sv
+    set r
+} -cleanup { namespace delete ::ffs } -result [list 3 3 abc [list 4 [binary format a3c xyz 0]] 1 0 0]
+
+test ffi-6.2 {retlen and tjit::chanfd errors} -constraints {libc unix} -body {
+    set r {}
+    lappend r [catch {tjit::cfunc c strlen {s:bytes[4]:out:retlen} double} m] $m
+    lappend r [catch {tjit::cfunc c strlen {s:int:retlen} int} m] $m
+    lassign [sockPair] cl sv
+    puts -nonewline $cl abcdef
+    read $sv 1
+    lappend r [catch {tjit::chanfd $sv read} m o] [dict get $o -errorcode]
+    lappend r [catch {tjit::chanfd nosuchchan} m] $m
+    set f [open [info script] r]
+    lappend r [catch {tjit::chanfd $f write} m] [string map [list $f F] $m]
+    close $f; close $cl; close $sv
+    set r
+} -result {1 {retlen needs an integer result (strlen)} 1 {retlen is for output buffers, bytes[LEN]:out (s of strlen)} 1 {TJIT FFI BUFFERED} 1 {can not find channel named "nosuchchan"} 1 {channel "F" wasn't opened for writing}}
+
+test ffi-6.3 {sendfile: a file to a socket without passing through Tcl} -constraints {libc linux} -body {
+    tjit::cfunc c {sendfile ::ffs_sendfile} {out:int in:int off:pointer n:size_t} int64
+    tjit::cfunc c {recv ::ffs_recv} {fd:int buf:bytes[n]:out:retlen n:size_t flags:int} int64
+    set fh [file tempfile path]
+    fconfigure $fh -translation binary
+    puts -nonewline $fh [string repeat "0123456789" 20000]
+    close $fh
+    lassign [sockPair] cl sv
+    set fh [open $path rb]
+    set sent 0; set got ""
+    while {$sent < 200000} {
+        set w [::ffs_sendfile [tjit::chanfd $cl write] [tjit::chanfd $fh] NULL [expr {200000 - $sent}]]
+        if {$w <= 0} break
+        incr sent $w
+        # drain as we go: the socket buffer is smaller than the file
+        while {1} {
+            set k [::ffs_recv [tjit::chanfd $sv read] p 65536 64]
+            if {$k <= 0} break
+            append got $p
+        }
+    }
+    while {[string length $got] < 200000} { ::ffs_recv [tjit::chanfd $sv read] p 65536 0; append got $p }
+    close $fh; close $cl; close $sv; file delete $path
+    list $sent [string length $got] [string range $got 199990 end]
+} -cleanup { rename ::ffs_sendfile ""; rename ::ffs_recv "" } -result {200000 200000 0123456789}
+
 cleanupTests

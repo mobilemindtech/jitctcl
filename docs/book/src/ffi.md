@@ -87,6 +87,7 @@ types refuse negative values.
 | `dispose` | (pointer) the pointer is unregistered after the call, as by a `close` or `free` |
 | `nullok` | (pointer.TAG) `NULL` is accepted |
 | `byval` | (struct.NAME) the struct is passed by value |
+| `retlen` | (`bytes[LEN]:out`) the buffer comes back cut to the function's integer result, as `recv` and `read` report what they wrote (negative: empty) |
 
 Numbers, pointers, arrays, buffers and structs can be outputs. In a
 `tjit::proc` the variable name must be a literal local variable.
@@ -121,8 +122,14 @@ destructor) can be declared `intptr` to pass `-1` (`SQLITE_TRANSIENT`).
 An input array comes from a list; with a length (`double[3]`) a longer
 list is an error. An output array `T[LEN]:out` is allocated with `LEN`
 elements and comes back as a list. An output buffer `bytes[LEN]:out` comes
-back as a byte array; if `LEN` names an `inout` parameter, its value after
-the call gives the length, as zlib reports how much it wrote:
+back as a byte array: the function writes into the byte array object that
+the variable then gets, with no copy. If `LEN` names an `inout` parameter,
+its value after the call gives the length, as zlib reports how much it
+wrote (with `retlen`, the function's result does). When the result would
+leave most of a large buffer unused (more than half, and over 4 KB), the
+bytes are copied to an object of their size instead, so a small result
+does not hold a large allocation. An input `bytes` parameter passes the
+byte array's own bytes, also without a copy.
 
 ```tcl
 tjit::clib z {libz.so.1 libz.dylib zlib1.dll}
@@ -239,6 +246,37 @@ set k [snprintf b 64 "%s=%d" string x int 7]     ;# b: "x=7" and zeros
 
 In a `tjit::proc` the types must be literal words; from Tcl, a command is
 compiled per combination of types.
+
+### Sockets and file descriptors
+
+`tjit::chanfd channel ?read|write?` gives the operating system handle of a
+Tcl channel (a file descriptor; a `SOCKET` or `HANDLE` on Windows), so
+that C functions can work on a socket or file that Tcl opened. Tcl's
+buffered output is flushed first. Input that Tcl has already read ahead
+(by `gets`/`read` on the channel) would be skipped by the C function, so it
+is an error (`TJIT FFI BUFFERED`): read it through Tcl first, or don't mix
+the two on one channel.
+
+With `send` and `recv` the data goes between the socket and Tcl byte
+arrays with no copy in user space; `sendfile` (Linux) sends a file to a
+socket without the data passing through the process at all:
+
+```tcl
+tjit::clib c {libc.so.6}
+tjit::cfunc c send {fd:int buf:bytes n:size_t flags:int} int64
+tjit::cfunc c recv {fd:int buf:bytes[n]:out:retlen n:size_t flags:int} int64
+tjit::cfunc c sendfile {out:int in:int off:pointer n:size_t} int64
+
+fconfigure $sock -translation binary
+set fd [tjit::chanfd $sock]
+send $fd $data [string length $data] 0
+set k [recv $fd buf 65536 0]       ;# buf: the k bytes received
+sendfile $fd [tjit::chanfd $file] NULL $size
+```
+
+Receiving 655 MB in 32 KB blocks over a local socket from a `tjit::proc`:
+0.36 s with `send`/`recv` (1.8 GB/s), 1.65 s with `puts`/`read` on the Tcl
+channels.
 
 ## Speed
 

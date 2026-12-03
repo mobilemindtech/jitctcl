@@ -47,7 +47,7 @@ foreach f {signature frontend analyze codegen ffi} {
 
 namespace eval ::tjit::la {}   ;# private arrays of local arrays (§23)
 namespace eval ::tjit {
-    namespace export proc compile dump configure report tcl cache memtime clib cfunc cstruct cunion ccallback pointer
+    namespace export proc compile dump configure report tcl cache memtime clib cfunc cstruct cunion ccallback pointer chanfd jit
 }
 
 proc ::tjit::proc {name arglist args} {
@@ -167,6 +167,116 @@ proc ::tjit::Define {callerNs name arglist args} {
     if {$fq ni $mprocs} { dict set modules $module procs [linsert $mprocs end $fq] }
     Invalidate $module
     return
+}
+
+# tjit::jit ?-module NAME? ?-norecurse? ?-package PKG ?VERSION??? ?TARGET ...?
+#
+# Compile procs that already exist (a library's, unmodified, no type
+# annotations): each is redefined as a tjit::proc in its own namespace, one
+# module per namespace (jit:NS, or NAME for all), and compiled now.  A proc
+# the compiler refuses goes back to the proc it was.  TARGET: a namespace
+# (its procs, and its children's unless -norecurse), or a proc name or glob
+# pattern, resolved in the caller's namespace.  -package requires PKG and
+# takes the procs it defined (with the targets, only those among them).
+# Returns a dict: compiled {fq ...} refused {fq reason ...}.
+proc ::tjit::jit {args} {
+    variable registry; variable config
+    set module ""; set recurse 1; set pkg ""
+    while {[llength $args] && [string match -* [lindex $args 0]]} {
+        set args [lassign $args o]
+        switch -- $o {
+            -module { set args [lassign $args module] }
+            -norecurse { set recurse 0 }
+            -package {
+                set args [lassign $args pkg]
+                if {[regexp {^[0-9]} [lindex $args 0]]} { set args [lassign $args pver] }
+            }
+            -- { break }
+            default { return -code error "bad option \"$o\": must be -module, -norecurse, -package or --" }
+        }
+    }
+    set callerNs [uplevel 1 {namespace current}]
+    set procs {}
+    if {$pkg ne ""} {
+        set before [JitAllProcs ::]
+        uplevel #0 [list package require $pkg {*}[expr {[info exists pver] ? [list $pver] : {}}]]
+        set new [lmap p [JitAllProcs ::] { expr {$p in $before ? [continue] : $p} }]
+        if {![llength $args]} { set procs $new }
+    }
+    foreach t $args {
+        set q [Qualify $callerNs $t]
+        if {[namespace exists $q]} {
+            set found [expr {$recurse ? [JitAllProcs $q] : [lmap p [info procs ${q}::*] { Qualify :: $p }]}]
+        } else {
+            set found [lmap p [uplevel 1 [list ::info procs $t]] { Qualify [namespace qualifiers $q] [namespace tail $p] }]
+            if {![llength $found] && ![string match {*[*?[]*} $t]} {
+                return -code error -errorcode {TJIT JIT NOTFOUND} "no proc or namespace \"$t\""
+            }
+        }
+        if {$pkg ne ""} { set found [lmap p $found { expr {$p in $new ? $p : [continue]} }] }
+        foreach p $found { if {$p ni $procs} { lappend procs $p } }
+    }
+    # already tjit::procs, and tjit's own
+    set procs [lmap p $procs {
+        if {[dict exists $registry $p] || [string match ::tjit::* $p] || [string match ::jtmir::* $p]} continue
+        set p
+    }]
+    # definitions, by module
+    set defs {}; set bymod {}
+    foreach fq $procs {
+        set al {}
+        foreach a [info args $fq] {
+            if {[info default $fq $a d]} { lappend al [list $a $d] } else { lappend al $a }
+        }
+        dict set defs $fq [list $al [info body $fq]]
+        set ns [namespace qualifiers $fq]; if {$ns eq ""} { set ns :: }
+        dict lappend bymod [expr {$module ne "" ? $module : "jit:$ns"}] $fq
+    }
+    set compiled {}; set refused {}
+    set onfail [dict get $config -onfail]
+    dict set config -onfail error
+    try {
+        dict for {mod in} $bymod {
+            foreach fq $in { JitDefine $fq [dict get $defs $fq] $mod }
+            while {[llength $in]} {
+                if {![catch {::tjit::compile $mod} msg]} break
+                # the proc the compiler names goes back to Tcl; the rest again
+                if {[regexp {^tjit::proc (\S+): ([^\n]*)} $msg -> bad why] && $bad in $in} {
+                    dict set refused $bad $why
+                    set in [lsearch -all -inline -not -exact $in $bad]
+                    JitRestore $bad [dict get $defs $bad]
+                    continue
+                }
+                # not attributable to one proc: the module stays Tcl
+                foreach fq $in {
+                    dict set refused $fq [lindex [split $msg \n] 0]
+                    JitRestore $fq [dict get $defs $fq]
+                }
+                set in {}
+            }
+            lappend compiled {*}$in
+        }
+    } finally {
+        dict set config -onfail $onfail
+    }
+    dict create compiled $compiled refused $refused
+}
+proc ::tjit::JitAllProcs {ns} {
+    set r [lmap p [info procs ${ns}::*] { Qualify :: $p }]
+    foreach c [namespace children $ns] {
+        if {$c in {::tjit ::jtmir ::jitc ::tcl ::oo}} continue
+        lappend r {*}[JitAllProcs $c]
+    }
+    return $r
+}
+proc ::tjit::JitDefine {fq def mod} {
+    lassign $def al body
+    set ns [namespace qualifiers $fq]; if {$ns eq ""} { set ns :: }
+    Define $ns [namespace tail $fq] $al $body -module $mod
+}
+proc ::tjit::JitRestore {fq def} {
+    lassign $def al body
+    uplevel #0 [list ::proc $fq $al $body]
 }
 
 # ---------------------------------------------------------------- runtime helpers
@@ -536,3 +646,27 @@ if {[info exists ::env(JT_PERFMAP)] && [string is true -strict $::env(JT_PERFMAP
 }
 
 package provide tjit 0.2
+
+# dict with (§50) on a variable named on the stack (qualified, an array
+# element), called with every local of the tjit::proc mirrored into the
+# caller's frame: TclDictWithFinish in Tcl
+proc ::tjit::rt::dictWithFinish {var path keys} {
+    ::upvar 1 $var d
+    if {![::info exists d]} return
+    ::dict size $d
+    if {[::llength $path]} {
+        if {![::dict exists $d {*}$path]} return
+        set leaf [::dict get $d {*}$path]
+    } else {
+        set leaf $d
+    }
+    foreach k $keys {
+        if {[::uplevel 1 [::list ::info exists $k]]} {
+            ::dict set leaf $k [::uplevel 1 [::list ::set $k]]
+        } else {
+            ::dict unset leaf $k
+        }
+    }
+    if {[::llength $path]} { ::dict set d {*}$path $leaf } else { set d $leaf }
+    return
+}

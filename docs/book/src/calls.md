@@ -51,8 +51,11 @@ compiler **mirrors** them:
 4. It reads the variables back, including variables the command created or
    unset, and also after an error.
 
-`regexp` and `regsub` skip the mirroring when their options and variable
-names are literal and the names are plain locals: the compiler calls the
+`binary scan` with literal variable names skips the mirroring: the
+compiler scans in C and sets the locals (with a format known at compile
+time, straight from the bytes into typed locals). `regexp` and `regsub`
+skip it when their options and variable names are literal and the names
+are plain locals: the compiler calls the
 value form (`regexp -inline ...`, or `regsub` without the variable name)
 with no frame, and sets the locals from the result. For `regsub` this needs
 its count to be unused (the usual `regsub ... line` statement).
@@ -60,7 +63,17 @@ its count to be unused (the usual `regsub ... line` statement).
 Commands whose variable names are computed (`set $name`, `eval $script`,
 `subst $text`, `expr $e`) mirror **all** locals, because any of them could
 be named. This is correct but slower, and it forces those locals to be
-generic Tcl values in that procedure.
+generic Tcl values in that procedure. `dict with` also names variables at
+run time (the keys of the dict), but it needs no frame: each key is
+matched against the names of the locals; every named local becomes a
+generic Tcl value in that procedure.
+
+A `tjit::proc` that links a parameter into its caller's frame
+(`upvar 1 $name v`), called from another `tjit::proc` of the same module,
+needs no frame either: the caller passes where its variable lives (its C
+local, or the name of a Tcl variable), and the callee reads and writes it
+directly. The callee must use the parameter only as the name to link
+(no `uplevel`, no computed names, no `tailcall`).
 
 ## tailcall
 

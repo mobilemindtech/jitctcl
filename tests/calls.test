@@ -538,4 +538,47 @@ test errinfo-1.1 {errorInfo as Tcl writes it: the command, its line, the procedu
     set bad
 } -result {}
 
+test jit-1.1 {tjit::jit: existing procs compiled in place, refusals stay procs, results unchanged} -body {
+    namespace eval ::jt1 {
+        variable tbl {3 1 4 1 5 9 2 6}
+        proc sum {l {k 1}} { set s 0; foreach x $l { incr s [expr {$x * $k}] }; return $s }
+        proc tsum {} { variable tbl; sum $tbl 2 }
+        proc waits {} { vwait ::jt1::never }
+        namespace eval inner { proc twice {x} { expr {2 * $x} } }
+    }
+    set before [list [::jt1::tsum] [::jt1::sum {1 2} 3] [::jt1::inner::twice 21]]
+    set r [tjit::jit ::jt1]
+    list [lsort [dict get $r compiled]] [dict keys [dict get $r refused]] \
+        [string equal $before [list [::jt1::tsum] [::jt1::sum {1 2} 3] [::jt1::inner::twice 21]]] \
+        [dict exists $::tjit::registry ::jt1::sum] [dict exists $::tjit::registry ::jt1::waits] \
+        [info body ::jt1::waits]
+} -cleanup { namespace delete ::jt1 } -result {{::jt1::inner::twice ::jt1::sum ::jt1::tsum} ::jt1::waits 1 1 0 { vwait ::jt1::never }}
+
+test jit-1.2 {tjit::jit: patterns, -norecurse, -module, already converted procs, errors} -body {
+    namespace eval ::jt2 {
+        proc a1 {} { return 1 }
+        proc a2 {} { expr {[a1] + 1} }
+        proc b {} { return b }
+        namespace eval c { proc d {} { return d } }
+    }
+    set r {}
+    lappend r [dict get [namespace eval ::jt2 { tjit::jit a* }] compiled]
+    lappend r [dict get [tjit::jit -norecurse ::jt2] compiled]
+    lappend r [dict get [tjit::jit -module jt2m ::jt2] compiled] [dict get $::tjit::registry ::jt2::c::d module]
+    lappend r [::jt2::a2] [::jt2::c::d]
+    lappend r [catch {tjit::jit ::jt2::nothing} m] $m [dict get [tjit::jit ::jt2::zz*] compiled]
+    lappend r [catch {tjit::jit -bad} m] $m
+} -cleanup { namespace delete ::jt2 } -result {{::jt2::a1 ::jt2::a2} ::jt2::b ::jt2::c::d jt2m 2 d 1 {no proc or namespace "::jt2::nothing"} {} 1 {bad option "-bad": must be -module, -norecurse, -package or --}}
+
+test jit-1.3 {tjit::jit -package: the procs the package defines} -body {
+    proc ::jt3pre {} { return pre }
+    package ifneeded jt3pkg 1.0 {
+        namespace eval ::jt3 { proc f {x} { expr {$x + 1} }; proc g {} { return [f 1] } }
+        proc ::jt3top {} { return top }
+        package provide jt3pkg 1.0
+    }
+    set r [tjit::jit -package jt3pkg 1.0]
+    list [lsort [dict get $r compiled]] [::jt3::g] [dict exists $::tjit::registry ::jt3pre]
+} -cleanup { namespace delete ::jt3; rename ::jt3top ""; rename ::jt3pre ""; package forget jt3pkg } -result {{::jt3::f ::jt3::g ::jt3top} 2 0}
+
 cleanupTests

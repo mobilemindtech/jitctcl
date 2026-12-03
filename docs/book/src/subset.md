@@ -22,8 +22,14 @@ each bytecode operation becomes. There are three possible outcomes:
   it is not linked it is an unset local, so reading it fails as in Tcl and
   `info exists` gives 0, but writing it there is an error
   (`TJIT UNLINKED`).
+- **Variables passed by name between `tjit::proc`s**: a procedure that
+  links a parameter with `upvar 1 $name v`, called from another
+  `tjit::proc` of the same module, gets the caller's variable by reference:
+  a direct C call, no Tcl frame.
 - **Arrays**: local arrays (`set a($k) ...`, `incr count($c)`,
-  `array set/get/names/size/exists`) and namespace or global arrays.
+  `array set/get/names/size/exists/unset`) and namespace or global arrays.
+  A local array that is never passed by name is a hash table of the call,
+  with Tcl's hash and iteration order.
 - **Expressions**: every `expr` operator, the common math functions, and
   integer/double/boolean arithmetic with Tcl's semantics. Functions that need
   the interpreter, such as `rand()` and user `tcl::mathfunc`s, call Tcl.
@@ -39,10 +45,16 @@ each bytecode operation becomes. There are three possible outcomes:
   indexes such as `end-1` and `$i+1`.
 - **Lists**: `list`, `lindex`, `llength`, `lrange`, `lappend`, `lset` on a
   local list (modified in place when not shared), `lassign`.
-- **Dicts**: `dict get`, `dict exists`, `dict for`, `dict map`, and on
-  locals `dict set`, `dict incr`, `dict lappend`, `dict append`. Forms Tcl
-  does not compile to bytecode (`dict incr d k $n`, `dict lappend d k a b`)
-  call Tcl with the variable mirrored.
+- **Dicts**: `dict get`, `dict exists`, `dict for`, `dict map`,
+  `dict merge`, `dict filter` by key or value, and `dict set`, `dict unset`,
+  `dict incr`, `dict lappend`, `dict append`, `dict update`, `dict with` on
+  locals and on linked variables (`upvar`, `global`). Forms Tcl does not
+  compile to bytecode (`dict incr d k $n`, `dict lappend d k a b`,
+  `dict filter ... script`) call Tcl with the variables mirrored.
+- **`binary scan`** with literal variable names: no Tcl frame. With a
+  format known at compile time (a literal, or one built from literals and
+  locals such as `"@${pos}cu"`), the fields are read from the bytes
+  straight into typed locals.
 - **Regular expressions**: `regexp` with a literal pattern.
 - **Calls** to other `tjit::proc`s: direct C calls within a module.
 - `{*}` expansion, computed variable names (`set $name v`), `eval`,
@@ -69,7 +81,7 @@ the call.
 | `vwait`, `trace` on a local | need a Tcl variable that lives in a frame | use a namespace variable |
 | a call, inside a loop, of a `tjit::proc` that may `return -code break`/`continue` | the loop would have to be left from the middle of the call | a plain proc, or `catch` around the call |
 | `switch` with backslash escapes in patterns given as separate words, or with `-matchvar`/`-indexvar` | Tcl doesn't compile that switch (the form with one braced list of patterns is rewritten as `if`/`elseif` and compiles) | one braced list, or `if`/`elseif` with `eq` |
-| calling, from a `tjit::proc`, a `tjit::proc` that uses `upvar`/`uplevel` with a relative level | the callee needs its caller's Tcl frame | make the callee a plain proc, or pass and return values |
+| calling, from a `tjit::proc`, a `tjit::proc` that uses `upvar`/`uplevel` with a relative level, except `upvar 1 $param v` within one module | the callee needs its caller's Tcl frame | put both in the same module, make the callee a plain proc, or pass and return values |
 
 A module that contains a refused procedure does not compile. Either fix the
 procedure, move it to its own `-module`, wrap the fragment in
@@ -79,6 +91,6 @@ procedure, move it to its own `-module`, wrap the fragment in
 ## Coverage on real code
 
 As a check of coverage, every procedure of tcllib 2.0 (3611 procs, no type
-annotations) was declared as a `tjit::proc` and compiled: **3525 compile
-(97.6%)** and none triggers a compiler error. The rest use the constructs in
+annotations) was declared as a `tjit::proc` and compiled: **3534 compile
+(97.9%)** and none triggers a compiler error. The rest use the constructs in
 the table above.

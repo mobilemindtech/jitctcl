@@ -476,6 +476,9 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
     variable curRk $rk
     set abn [dict get $info abn]
     set localT [dict get $info localT]
+    variable curLocalT $localT
+    variable bsOperands {}
+    variable narrs [NativeArrays $P $localT [dict get $info calls] [dict get $info mirrors]]
     set states [dict get $info states]
     set outs [dict get $info outs]
     set targets [dict get $info targets]
@@ -506,6 +509,9 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
 
     variable wrapPcs [Modular $bc $states $outs $targets $localT $calls [dict get $info mirrors]]
     variable curWrap 0
+    # names computed at run time somewhere in the proc (_jtdyn): a value form
+    # that sets a variable which is no local of the proc keeps it there
+    variable dynProc [expr {1 in [lmap mi [dict values [dict get $info mirrors]] {dict getdef $mi all 0}]}]
     foreach {pc op a} [dict get $bc ins] {
         if {![dict exists $states $pc]} continue      ;# unreachable
         set curWrap [dict exists $wrapPcs $pc]
@@ -698,7 +704,12 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                     } else {
                         append c "  Tcl_WideInt _w; if (Tcl_GetWideIntFromObj(interp, v$v, &_w) != TCL_OK) goto [label E_out];\n"
                     }
-                    append c "  JT_ADD(_w, _w, $amt, [label E_ovf]);\n  JT_OSET(v$v, Tcl_NewWideIntObj(_w));\n"
+                    # in place when unshared, as Tcl (no view of it is cached)
+                    if {![dict exists $ucache $v] && ![dict exists $bytesv $v]} {
+                        append c "  JT_ADD(_w, _w, $amt, [label E_ovf]);\n  if (v$v && !Tcl_IsShared(v$v)) Tcl_SetWideIntObj(v$v, _w); else JT_OSET(v$v, Tcl_NewWideIntObj(_w));\n"
+                    } else {
+                        append c "  JT_ADD(_w, _w, $amt, [label E_ovf]);\n  JT_OSET(v$v, Tcl_NewWideIntObj(_w));\n"
+                    }
                     append c [RefreshVar $v] $post "  [slot $dst int] = _w;\n"
                 } else {
                     if {[dict exists $info incrInit $pc]} { append c "  if (!v${v}_ok) v$v = 0;\n" }
@@ -859,8 +870,24 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 # stack: options, value (top)
                 lassign [Obj $k2 $sec] pre oo post
                 lassign [Obj $k1 $top] pre2 vo post2
-                append c "  \{ Tcl_Obj *_v = NULL; int _c; $pre${pre2}_c = jt_return_stk(interp, $oo, $vo, &_v);$post$post2[Drops [list $k1 $top $k2 $sec]]\n"
+                # -code break/continue -level 0: to the innermost loop's
+                # targets or catch (analysis returnStk)
+                set rg [::tjit::analyze::RangeAt $bc $pc]
+                append c "  \{ Tcl_Obj *_v = NULL; int _c; $pre${pre2}_c = jt_return_stk(interp, $oo, $vo, &_v, [expr {$rg ne ""}]);$post$post2[Drops [list $k1 $top $k2 $sec]]\n"
                 append c "    if (_c == 1) goto [label E_out];\n"
+                if {[lindex $rg 0] eq "loop"} {
+                    set e [lindex [dict get $bc exceptions] [lindex $rg 1]]
+                    # unwound to the loop's depth: the entries above dropped
+                    set d [llength [lindex [dict get $states [dict get $e from]] 0]]
+                    set pout [lrange $out 0 $d-1]
+                    set dl {}
+                    for {set kk $d} {$kk < $k2} {incr kk} { lappend dl $kk [lindex $out $kk] }
+                    set dr [string trim [Drops $dl]]
+                    append c "    if (_c == 3) \{ Tcl_DecrRefCount(_v); $dr [Goto $pout [dict get $e break]] \}\n"
+                    append c "    if (_c == 4) \{ Tcl_DecrRefCount(_v); $dr [Goto $pout [dict get $e continue]] \}\n"
+                } elseif {[lindex $rg 0] eq "catch"} {
+                    append c "    if (_c == 3 || _c == 4) \{ _jtcode = _c; Tcl_SetObjResult(interp, _v); Tcl_DecrRefCount(_v); goto C_$curCatch; \}\n"
+                }
                 switch -- $rk {
                     obj { append c "    if (_c == 2) \{ *rv = _v; goto [label Q_ok]; \}\n" }
                     void { append c "    if (_c == 2) \{ Tcl_DecrRefCount(_v); goto [label Q_ok]; \}\n" }
@@ -868,8 +895,25 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 }
                 append c "    [slot $k2 obj] = _v; \}\n"
             }
+            dictUnset {
+                append c [DictOpC $op $a $stack $P]
+            }
+            verifyDict {
+                lassign [Obj $k1 $top] pre o post
+                append c "  \{ Tcl_Size _n; int _rc; ${pre}_rc = Tcl_DictObjSize(interp, $o, &_n);$post if (_rc != TCL_OK) goto [label E_out];[Drops [list $k1 $top]] \}\n"
+            }
+            dictUpdateStart - dictUpdateEnd {
+                append c [DictUpdateC $op $a $stack $P $bc]
+            }
+            dictExpand - dictRecombineImm {
+                append c [DictWithC $op $a $stack $P $bc]
+            }
+            dictRecombineStk {
+                append c [DictWithStkC $pc $stack $P $calls [dict get $info mirrors]]
+            }
             dictSet {
                 lassign $a nk v
+                if {[dict get $localT $v] eq "link"} { append c [DictOpC $op $a $stack $P] } else {
                 set base [expr {$n - $nk - 1}]
                 set pre ""; set post ""; set keys {}
                 for {set kk $base} {$kk < $n - 1} {incr kk} {
@@ -885,6 +929,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 append c "    else if (Tcl_IsShared(v$v)) \{ Tcl_Obj *_d = Tcl_DuplicateObj(v$v); Tcl_IncrRefCount(_d); Tcl_DecrRefCount(v$v); v$v = _d; \}\n"
                 append c "    _rc = Tcl_DictObjPutKeyList(interp, v$v, $nk, _k, $vo);$post if (_rc != TCL_OK) goto [label E_out];[Drops [Top $stack [expr {$nk + 1}]]] \}\n"
                 append c [RefreshVar $v]
+                }
             }
             dictFirst - dictNext {
                 # the dict iterated is held in v (a reference), the search in
@@ -906,6 +951,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
             dictIncrImm - dictLappend - dictAppend {
                 # on the local v, in place when it holds the only reference
                 set v [lindex $a end]
+                if {[dict get $localT $v] eq "link"} { append c [DictOpC $op $a $stack $P] } else {
                 set m [expr {$op eq "dictIncrImm" ? 1 : 2}]
                 set r [expr {$n - $m}]
                 lassign [Obj $r [lindex $stack $r]] pre ko post
@@ -920,6 +966,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 }]
                 append c "  \{ int _rc; ${pre}_rc = $call;$post if (_rc != TCL_OK) goto [label E_out];[Drops [Top $stack $m]] \}\n"
                 append c [RefreshVar $v]
+                }
             }
             tailcallList {
                 lassign [Obj $k1 $top] pre o post
@@ -1105,6 +1152,13 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
             strcat {
                 set cnt [lindex $a 0]
                 set base [expr {$n - $cnt}]
+                if {[dict getdef $calls $pc ""] eq "binfmt"} {
+                    # the format of a typed binary scan: read by BinScanC,
+                    # which also takes (and drops) the position's slot
+                    append c "  [slot $base obj] = NULL;\n"
+                    variable bsOperands
+                    dict set bsOperands $base [Top $stack $cnt]
+                } else {
                 append c "  { Tcl_Obj *_r = Tcl_NewObj();"
                 foreach {kk v} [Top $stack $cnt] {
                     switch -- [K $v] {
@@ -1116,6 +1170,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                     }
                 }
                 append c " Tcl_IncrRefCount(_r);[Drops [Top $stack $cnt]] [slot $base obj] = _r; }\n"
+                }
             }
             strclass {
                 variable classCode
@@ -1314,7 +1369,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 switch -- [lindex $res 0] {
                     mathfunc { append c [Mathfunc [lindex $res 1] $argv $base] }
                     ffi { append c [FfiC $res $argv $base] }
-                    call { append c [Call [lindex $res 1] $argv $base $infos $procs] }
+                    call { append c [Call [lindex $res 1] $argv $base $infos $procs "" [lindex $res 2]] }
                     xcall - escape {
                         if {[lindex $res 0] eq "escape" && [lindex $res 2 0] eq "cmd"} {
                             append c [VFormC $res $base [list $base [lindex $stack $base]] $argv [dict get $P ns] $P]
@@ -1325,10 +1380,20 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                     }
                     upvarStk { append c [UpvarStk $res $base $stack] }
                     builtin {
-                        append c [Escape $res $base "" $argv [dict get $P ns] [list $base [lindex $stack $base]]]
+                        variable narrs
+                        set nv [dict getdef [lindex $res 4] 0 ""]
+                        if {$nv ne "" && [dict exists $narrs $nv] && [string match ::tcl::array::* [lindex $res 1]]} {
+                            append c [NArrCmdC $res $base $argv [list $base [lindex $stack $base]] $nv]
+                        } else {
+                            append c [Escape $res $base "" $argv [dict get $P ns] [list $base [lindex $stack $base]]]
+                        }
                     }
                 }
-                append c [expr {[lindex $res 0] in {mathfunc ffi} ? [RefreshFor] : [RefreshAll]}]
+                # binary scan runs no Tcl code: only its operands may have
+                # changed representation (the data becomes a byte array)
+                set noTcl [expr {[lindex $res 0] in {mathfunc ffi}
+                    || ([lindex $res 0] eq "escape" && [lindex $res 2 0] eq "cmd" && [dict get [lindex $res 2] cmd] eq "binscan")}]
+                append c [expr {$noTcl ? [RefreshFor] : [RefreshAll]}]
             }
             invokeReplace {
                 # {word0 .. wordN-1 cmd}: the first M words are replaced by cmd
@@ -1403,6 +1468,8 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
     # ---- assemble
     set np [llength [dict get $P sig params]]
     set cc "[typedProto $i $P $ret] {\n  JT_TEMPS;\n"
+    # called with references (§48): taken at once, before any other call
+    if {[llength [::tjit::analyze::MyRefParams $P]]} { append cc "  JtRef *_jtrf = jt_refs; jt_refs = NULL;\n" }
     set objvars {}
     if {"self" in [dict values $calls]} {
         append cc "  Tcl_Obj *_jtself = NULL;\n"; lappend objvars _jtself
@@ -1411,6 +1478,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
         append cc "  Tcl_Obj *_jtdyn = NULL;\n"; lappend objvars _jtdyn
     }
     set larrays {}          ;# local arrays: private Tcl arrays, one per call (§23)
+    set nlarrays {}         ;# native local arrays: a hash table of the call (§49)
     set linkvars {}
     if {[dict size $catchBase]} { append cc "  int _jtcode = TCL_OK;\n" }
     if {[dict exists $labels X_out]} { append cc "  int _jtx = TCL_OK;\n" }
@@ -1422,6 +1490,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
             append cc "  Tcl_Obj *v$v = NULL;\n  void *vp$v = NULL;\n"; lappend objvars v$v; lappend linkvars $v
             continue
         }
+        if {$t eq "larray" && [dict exists $narrs $v]} { append cc "  void *na$v = NULL;\n"; lappend nlarrays $v; continue }
         if {$t eq "larray"} { append cc "  Tcl_Obj *v$v = NULL;\n"; lappend larrays $v; continue }
         if {$t ne "obj" && [dict exists $nullable $v]} { append cc "  int v${v}_ok = [expr {$v < $np}];\n" }
         if {$t eq "num"} { append cc "  int v${v}t = 0; Tcl_WideInt v${v}i = 0; double v${v}d = 0.0;\n"; continue }
@@ -1487,6 +1556,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
     if {$tailSelf} {
         # tailcall of itself: every local unset, as in a new call
         set reset [concat [lmap v $larrays {set _ "if (v$v) { jt_larray_free(interp, v$v); v$v = NULL; }"}] \
+                          [lmap v $nlarrays {set _ "jt_na_free(na$v); na$v = NULL;"}] \
                           [lmap v $linkvars {set _ "jt_tv_unref(vp$v); vp$v = NULL;"}] \
                           [lmap v [dict keys $iters] {set _ "if (v$v) Tcl_DictObjDone(&ds$v);"}] \
                           [lmap o $objvars {set _ "JT_DROP($o);"}]]
@@ -1500,6 +1570,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
     }
     append cc $body
     set cleanup [::join [concat [lmap v $larrays {set _ "if (v$v) jt_larray_free(interp, v$v);"}] \
+                                [lmap v $nlarrays {set _ "jt_na_free(na$v);"}] \
                                 [lmap k [dict keys $tailObj] {set _ "JT_DROP(_tco$k);"}] \
                                 [lmap v $linkvars {set _ "jt_tv_unref(vp$v);"}] \
                                 [lmap v [dict keys $iters] {set _ "if (v$v) Tcl_DictObjDone(&ds$v);"}] \
@@ -1590,6 +1661,11 @@ proc ::tjit::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
         regexp { return 2 }
         invokeExpanded { return [expr {[llength $stack] - [lindex [lsearch -exact -index 0 -all $stack xmark] end]}] }
         dictSet { return [expr {[lindex $a 0] + 1}] }
+        dictUnset { return [lindex $a 0] }
+        verifyDict - dictUpdateEnd { return 1 }
+        dictUpdateStart { return 0 }
+        dictExpand - dictRecombineImm { return 2 }
+        dictRecombineStk { return 3 }
         dictFirst - dictIncrImm { return 1 }
         dictNext { return 0 }
         dictLappend - dictAppend { return 2 }
@@ -1737,11 +1813,17 @@ proc ::tjit::codegen::FfiC {res argv base} {
                     set set "$aout\(_fA$j, [LenOf $p lenOut] < _fn$j ? [LenOf $p lenOut] : _fn$j, $code)"
                 }
                 buf {
-                    append decls "unsigned char *_fB$j = NULL; Tcl_WideInt _fn$j = 0; "
-                    append conv2 "_fn$j = [LenOf $p lenIn]; if (!(_fB$j = jt_ffi_buf(interp, _fn$j, [expr {$io ? "_fi$j" : "NULL"}]))) goto $fl; "
+                    # the C function writes into a byte array object, handed
+                    # to the variable as is (cut to the length: the result
+                    # with retlen, an inout length parameter, else LEN)
+                    set li [dict get $p lenidx]
+                    set cut [expr {[dict get $p retlen] || ($li >= 0 && [dict get [lindex $ps $li] dir] eq "inout")}]
+                    set lout [expr {[dict get $p retlen] ? "(Tcl_WideInt)_fr" : [LenOf $p lenOut]}]
+                    append decls "Tcl_Obj *_fO$j = NULL; unsigned char *_fB$j = NULL; Tcl_WideInt _fn$j = 0; "
+                    append conv2 "_fn$j = [LenOf $p lenIn]; if (!(_fO$j = jt_ffi_bufnew(interp, _fn$j, [expr {$io ? "_fi$j" : "NULL"}], [expr {!$cut}], &_fB$j))) goto $fl; "
                     lappend cargs "_fB$j"
-                    append frees " jt_ffi_free(_fB$j);"
-                    set set "jt_ffi_bufobj(_fB$j, [LenOf $p lenOut], _fn$j)"
+                    append frees " jt_ffi_bufdrop(_fO$j);"
+                    set set "jt_ffi_buftake(_fO$j, $lout, _fn$j)"
                 }
                 struct {
                     set sn [dict get $p sname]
@@ -2432,7 +2514,7 @@ proc ::tjit::codegen::MathfuncNum {fn argv base} {
     return "$c \}\n"
 }
 
-proc ::tjit::codegen::Call {target argv base infos procs {mode ""}} {
+proc ::tjit::codegen::Call {target argv base infos procs {mode ""} {refs {}}} {
     set TP [dict get $procs $target]
     set ti [dict get $TP idx]
     set ret [dict get $infos $target ret]
@@ -2521,6 +2603,29 @@ proc ::tjit::codegen::Call {target argv base infos procs {mode ""}} {
         set argv [concat $argv $vargs]
     }
     if {$mode eq "self"} { return [TailSelf $TP $pre $post $cargs $rk $argv] }
+    # variables passed by name to parameters the callee links (§48): where
+    # each lives, in jt_refs for the callee to take on entry
+    set setrefs ""; set refsync ""
+    if {[dict size $refs]} {
+        append pre "JtRef _jrf\[[llength [dict get $TP sig params]]\]; "
+        dict for {k r} $refs {
+            lassign $r kind v
+            switch -- $kind {
+                local { append pre "_jrf\[$k\].slot = &v$v; _jrf\[$k\].name = NULL; "; append refsync [RefreshVar $v] }
+                link  { append pre "_jrf\[$k\].slot = JT_ISCREF(vp$v) ? JT_CREF_SLOT(vp$v) : NULL; _jrf\[$k\].name = v$v; " }
+                arr   { append pre "_jrf\[$k\].slot = NULL; _jrf\[$k\].name = v$v; " }
+                name  {
+                    lassign [Obj {*}[lindex $argv $k]] p1 o p2
+                    append pre "${p1}_jrf\[$k\].slot = NULL; _jrf\[$k\].name = $o; "; append post $p2
+                }
+                tmp {
+                    append pre "Tcl_Obj *_jrt$k = NULL; _jrf\[$k\].slot = &_jrt$k; _jrf\[$k\].name = NULL; "
+                    append post " JT_DROP(_jrt$k);"
+                }
+            }
+        }
+        set setrefs "jt_refs = _jrf; "
+    }
     set c "  { int _rc;"
     if {$rk ne "void"} {
         append c " [ctype $rk] _r[expr {$rk eq "obj" ? " = NULL" : ""}];"
@@ -2528,7 +2633,7 @@ proc ::tjit::codegen::Call {target argv base infos procs {mode ""}} {
     append c " $pre\n    if (++jt_depth > JT_MAX_DEPTH) { jt_depth--;$post jt_err_depth(interp); goto [label E_out]; }\n"
     variable inlineMode
     set fn [expr {[dict getdef $inlineMode $ti auto] eq "never" ? "JTp$ti" : "JT$ti"}]
-    append c "    _rc = $fn\([::join $cargs {, }]); jt_depth--;$post\n"
+    append c "    ${setrefs}_rc = $fn\([::join $cargs {, }]); jt_depth--;$post\n$refsync"
     variable abn; variable curPc
     if {[HasTail [dict get $infos $target] $ti $procs]} {
         # the callee ended with a tailcall: run it now, its result typed
@@ -2602,9 +2707,14 @@ proc ::tjit::codegen::LinkC {op a pc stack P calls} {
     set top [lindex $stack end]; set sec [lindex $stack end-1]
     set E_out [label E_out]
     if {$op in {variable upvar nsupvar}} {
-        lassign [dict get $calls $pc] - v mode data
+        lassign [dict get $calls $pc] - v mode data refp
         # linked (again): the variable held for the previous link is let go
         set rl [expr {[dict get $localT $v] eq "link" ? "  jt_tv_unref(vp$v); vp$v = NULL;\n" : ""}]
+        if {$mode eq "frame" && $refp ne ""} {
+            # the parameter names a variable of a compiled caller (§48)
+            lassign [Obj $k1 $top] pre o post
+            return "$rl  \{ ${pre}[RefLink $v $refp $o]$post[Drops [list $k1 $top]] \}\n"
+        }
         switch -- $mode {
             abs { return "$rl  JT_OSET(v$v, [lit $data]);\n" }
             rel {
@@ -2628,6 +2738,10 @@ proc ::tjit::codegen::LinkC {op a pc stack P calls} {
     }
     lassign [dict get $::tjit::analyze::access $op] kind stk key val
     lassign [::tjit::analyze::AccessShape $op] m rk
+    variable narrs
+    if {!$stk && [dict exists $narrs [::tjit::analyze::LinkVarOf $op $a]]} {
+        return [NArrC $op $a $stack $P]
+    }
     if {$stk} {
         set qn [lindex [dict get $calls $pc] 1]
         set N [lit $qn]
@@ -2671,6 +2785,16 @@ proc ::tjit::codegen::LinkC {op a pc stack P calls} {
         }]
         set c "  if (!$N) \{ $u \} else \{ "
     }
+    set crefClose ""
+    if {!$stk && [dict get $localT $v] eq "link" && ($key || $kind in {arrexists arrmake})} {
+        # a variable passed by a compiled caller is a scalar there (§48)
+        if {$kind in {exists arrexists}} {
+            append c "if (JT_ISCREF(vp$v)) \{ [slot $r int] = 0;[Drops $dl] \} else \{ "
+            set crefClose " \}"
+        } else {
+            append c "if (JT_ISCREF(vp$v)) \{ jt_err_crefarr(interp, $L); goto $E_out; \} "
+        }
+    }
     switch -- $kind {
         get {
             set call [expr {$ptr ? "jt_tv_pget(interp, &vp$v, $N, $L)" : "jt_tv_get(interp, $N, $ko, $L)"}]
@@ -2683,7 +2807,8 @@ proc ::tjit::codegen::LinkC {op a pc stack P calls} {
         }
         incrImm - incr {
             if {$kind eq "incr"} { lassign [Amount $pv $vv] p1 amt } else { set p1 ""; set amt $imm }
-            append c "$pre${p1}Tcl_WideInt _w; int _rc = jt_tv_incr(interp, $N, $ko, $amt, &_w, $L);$post if (_rc != TCL_OK) goto $E_out;[Drops $dl] [slot $r int] = _w;"
+            set call [expr {$ptr ? "jt_tv_pincr(interp, &vp$v, $N, $amt, &_w, $L)" : "jt_tv_incr(interp, $N, $ko, $amt, &_w, $L)"}]
+            append c "$pre${p1}Tcl_WideInt _w; int _rc = $call;$post if (_rc != TCL_OK) goto $E_out;[Drops $dl] [slot $r int] = _w;"
         }
         append - lappend - lappendList {
             lassign [Obj $pv $vv] p1 o p2
@@ -2696,21 +2821,171 @@ proc ::tjit::codegen::LinkC {op a pc stack P calls} {
                     expr {$ptr ? "jt_tv_pset(interp, &vp$v, $N, $o, TCL_APPEND_VALUE | TCL_LIST_ELEMENT, $L)"
                                : "jt_tv_set(interp, $N, $ko, $o, TCL_APPEND_VALUE | TCL_LIST_ELEMENT, $L)"}
                 }
-                lappendList { format {jt_tv_lappendlist(interp, %s, %s, %s, %s)} $N $ko $o $L }
+                lappendList {
+                    expr {$ptr ? "jt_tv_plappendlist(interp, &vp$v, $N, $o, $L)"
+                               : [format {jt_tv_lappendlist(interp, %s, %s, %s, %s)} $N $ko $o $L]}
+                }
             }]
             append c "$pre${p1}Tcl_Obj *_r = $call;$post$p2 if (!_r) goto $E_out; Tcl_IncrRefCount(_r);[Drops $dl] [slot $r obj] = _r;"
         }
         exists {
-            append c "${pre}Tcl_WideInt _e = jt_tv_exists(interp, $N, $ko);$post[Drops $dl] [slot $r int] = _e;"
+            set call [expr {$ptr ? "jt_tv_pexists(interp, &vp$v, $N)" : "jt_tv_exists(interp, $N, $ko)"}]
+            append c "${pre}Tcl_WideInt _e = $call;$post[Drops $dl] [slot $r int] = _e;"
         }
         unset {
-            append c "${pre}int _rc = jt_tv_unset(interp, $N, $ko, [expr {[lindex $a 0] & 1}], $L);$post if (_rc != TCL_OK) goto $E_out;[Drops $dl]"
+            set call [expr {$ptr ? "jt_tv_punset(interp, &vp$v, $N, [expr {[lindex $a 0] & 1}], $L)"
+                                 : "jt_tv_unset(interp, $N, $ko, [expr {[lindex $a 0] & 1}], $L)"}]
+            append c "${pre}int _rc = $call;$post if (_rc != TCL_OK) goto $E_out;[Drops $dl]"
         }
         arrexists { append c "[slot $r int] = jt_tv_arrexists(interp, $N);" }
         arrmake { append c "if (jt_tv_arrmake(interp, $N, $L) != TCL_OK) goto $E_out;" }
     }
-    append c " \}\n"
+    append c "$crefClose \}\n"
     append c [RefreshAll]
+    return $c
+}
+
+# a linked local v named to a Tcl command: {pre expr post}, its name, or if
+# it holds a compiled caller's slot (§48) a Tcl variable with the value
+# during the call (the post-call code copies it back)
+proc ::tjit::codegen::RefSpill {v} {
+    variable curLocalT
+    if {[dict get $curLocalT $v] ne "link"} { return [list "" v$v ""] }
+    list "Tcl_Obj *_sp$v = NULL; " "(JT_ISCREF(vp$v) ? (_sp$v = jt_cref_spill(interp, vp$v)) : v$v)" \
+        " if (_sp$v) jt_cref_unspill(interp, vp$v, _sp$v);"
+}
+
+# link local v to what a compiled caller passed for reference parameter p
+# (_jtrf, JtRef): its slot, or a Tcl variable's name; called from Tcl
+# (_jtrf NULL), the name o in the caller's frame, as upvar
+proc ::tjit::codegen::RefLink {v p o} {
+    return "if (_jtrf && _jtrf\[$p\].slot) \{ JT_OSET(v$v, $o); vp$v = JT_CREF(_jtrf\[$p\].slot); \} else JT_OSET(v$v, _jtrf ? _jtrf\[$p\].name : $o);"
+}
+
+# Local arrays kept in a hash table of the call (§49) instead of a private
+# Tcl array: those never named to anything (a Tcl command, a procedure
+# linking it), never used whole as a scalar, and whose array subcommands
+# are size, exists, names, get, set and unset.  -> dict v -> 1
+proc ::tjit::codegen::NativeArrays {P localT calls mirrors} {
+    set r {}
+    dict for {v t} $localT { if {$t eq "larray"} { dict set r $v 1 } }
+    if {![dict size $r]} { return $r }
+    dict for {pc mi} $mirrors {
+        foreach v [dict getdef $mi links {}] { dict unset r $v }
+    }
+    dict for {pc res} $calls {
+        switch -- [lindex $res 0] {
+            call {
+                dict for {k ref} [lindex $res 2] {
+                    if {[lindex $ref 0] eq "arr"} { dict unset r [lindex $ref 1] }
+                }
+            }
+            builtin {
+                if {[string match ::tcl::array::* [lindex $res 1]]} {
+                    set sub [namespace tail [lindex $res 1]]
+                    foreach v [dict values [lindex $res 4]] {
+                        if {$sub ni {size exists names get set unset}} { dict unset r $v }
+                    }
+                }
+            }
+        }
+    }
+    # the whole array as a scalar (set a 1, $a): a Tcl variable decides
+    foreach {pc op a} [dict get $P bc ins] {
+        if {![dict exists $::tjit::analyze::access $op]} continue
+        lassign [dict get $::tjit::analyze::access $op] kind stk key
+        if {$stk || $key} continue
+        set v [::tjit::analyze::LinkVarOf $op $a]
+        if {$v ne "" && $kind in {get set incrImm incr append lappend lappendList}} { dict unset r $v }
+    }
+    return $r
+}
+# an operation on a native local array (LinkC)
+proc ::tjit::codegen::NArrC {op a stack P} {
+    lassign [dict get $::tjit::analyze::access $op] kind stk key val
+    lassign [::tjit::analyze::AccessShape $op] m rk
+    set v [::tjit::analyze::LinkVarOf $op $a]
+    set E_out [label E_out]
+    set n [llength $stack]
+    set L [cstr [::tjit::analyze::VarName $P $v]]
+    set r [expr {$n - $m}]
+    set p $r
+    set pre ""; set post ""; set ko NULL; set ik ""
+    if {$key} {
+        set kv [lindex $stack $p]
+        if {[K $kv] eq "int" && ![HasA $kv text]} {
+            # an integer key: looked up without an object
+            set ik [E $p $kv]
+        } else {
+            lassign [Obj $p $kv] p1 ko p2
+            append pre $p1; append post $p2
+        }
+        incr p
+    }
+    set fn [expr {$ik ne "" ? "i" : ""}]
+    set kx [expr {$ik ne "" ? $ik : $ko}]
+    set pv $p
+    set vv [lindex $stack $pv]
+    set dl {}
+    for {set k $r} {$k < $n} {incr k} {
+        if {$kind eq "set" && $k == $pv} continue
+        lappend dl $k [lindex $stack $k]
+    }
+    set c "  \{ "
+    switch -- $kind {
+        get {
+            append c "${pre}Tcl_Obj *_r = jt_na_get$fn\(interp, na$v, $kx, $L);$post if (!_r) goto $E_out;[Drops $dl] [slot $r obj] = _r;"
+        }
+        set {
+            lassign [Obj $pv $vv] p1 o p2
+            append c "$pre${p1}if (!jt_na_set$fn\(interp, &na$v, $kx, $o, 0, $L)) \{$post$p2 goto $E_out; \}$post$p2[Drops $dl][Move $pv $r $vv]"
+        }
+        incrImm - incr {
+            if {$kind eq "incr"} { lassign [Amount $pv $vv] p1 amt } else { set p1 ""; set amt [clit int [lindex $a end]] }
+            append c "$pre${p1}Tcl_WideInt _w; int _rc = jt_na_incr$fn\(interp, &na$v, $kx, $amt, &_w, $L);$post if (_rc != TCL_OK) goto $E_out;[Drops $dl] [slot $r int] = _w;"
+        }
+        append - lappend {
+            lassign [Obj $pv $vv] p1 o p2
+            set fl [expr {$kind eq "append" ? "TCL_APPEND_VALUE" : "TCL_APPEND_VALUE | TCL_LIST_ELEMENT"}]
+            append c "$pre${p1}Tcl_Obj *_r = jt_na_set$fn\(interp, &na$v, $kx, $o, $fl, $L);$post$p2 if (!_r) goto $E_out; Tcl_IncrRefCount(_r);[Drops $dl] [slot $r obj] = _r;"
+        }
+        lappendList {
+            if {$ik ne ""} { lassign [Obj [expr {$pv - 1}] [lindex $stack $pv-1]] p0 ko p00; append pre $p0; append post $p00 }
+            lassign [Obj $pv $vv] p1 o p2
+            append c "$pre${p1}Tcl_Obj *_r = jt_na_lappendlist(interp, &na$v, $ko, $o, $L);$post$p2 if (!_r) goto $E_out; Tcl_IncrRefCount(_r);[Drops $dl] [slot $r obj] = _r;"
+        }
+        exists {
+            set call [expr {$key ? "jt_na_exists$fn\(na$v, $kx)" : "jt_na_exists(na$v, NULL)"}]
+            append c "${pre}Tcl_WideInt _e = $call;$post[Drops $dl] [slot $r int] = _e;"
+        }
+        unset {
+            if {$key && $ik ne ""} { lassign [Obj [expr {$pv - 1}] [lindex $stack $pv-1]] p0 ko p00; append pre $p0; append post $p00 }
+            append c "${pre}int _rc = jt_na_unset(interp, &na$v, [expr {$key ? $ko : "NULL"}], [expr {[lindex $a 0] & 1}], $L);$post if (_rc != TCL_OK) goto $E_out;[Drops $dl]"
+        }
+        arrexists { append c "[slot $r int] = na$v != NULL;" }
+        arrmake { append c "jt_na_make(&na$v);" }
+    }
+    append c " \}\n"
+    return $c
+}
+# array SUB name ?arg ...? on a native local array v (a builtin call)
+proc ::tjit::codegen::NArrCmdC {res base argv extra v} {
+    set sub [namespace tail [lindex $res 1]]
+    set args [lrange $argv 1 end]
+    set pre ""; set post ""; set ov {}
+    foreach av $args {
+        lassign [Obj {*}$av] p1 o p2
+        append pre $p1; append post $p2
+        lappend ov $o
+    }
+    set nargs [llength $ov]
+    set c "  \{ Tcl_Obj *_av\[[expr {max($nargs, 1)}]\]; Tcl_Obj *_r; $pre"
+    set j 0
+    foreach o $ov { append c "_av\[$j\] = $o; "; incr j }
+    append c "_r = jt_na_cmd(interp, &na$v, [cstr $sub], $nargs, _av);$post"
+    set dl $extra
+    foreach av $argv { lappend dl {*}$av }
+    append c "[Drops $dl] if (!_r) goto [label E_out]; Tcl_IncrRefCount(_r); [slot $base obj] = _r; \}\n"
     return $c
 }
 
@@ -2742,11 +3017,16 @@ proc ::tjit::codegen::StkCmdC {op a pc stack P calls mirrors} {
 
 # upvar ?level? other my ... called as a command (no literal level)
 proc ::tjit::codegen::UpvarStk {res base stack} {
-    lassign $res - mode pairs
+    lassign $res - mode pairs refps
     set c ""
     foreach {off v} $pairs {
         set k [expr {$base + $off}]
         lassign [Obj $k [lindex $stack $k]] pre o post
+        append c "  jt_tv_unref(vp$v); vp$v = NULL;\n"
+        if {[dict exists $refps $off]} {
+            append c "  \{ ${pre}[RefLink $v [dict get $refps $off] $o]$post \}\n"
+            continue
+        }
         if {$mode eq "zero"} {
             append c "  \{ ${pre}Tcl_Obj *_z = jt_tv_zero(interp, $o);$post if (!_z) goto [label E_out]; JT_OSET(v$v, _z); \}\n"
             continue
@@ -2788,7 +3068,7 @@ proc ::tjit::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}} {P {
             }
             foreach {__jt_n __jt_v} $__jt_dyn { set $__jt_n $__jt_v }
             foreach {__jt_n __jt_v} $__jt_in { set $__jt_n $__jt_v }
-            set __jt_r [{*}$__jt_cmd]
+            set __jt_c [catch {{*}$__jt_cmd} __jt_r __jt_x]
             set __jt_o {}
             foreach __jt_n $__jt_out {
                 if {[info exists $__jt_n]} { lappend __jt_o 1 [set $__jt_n] } else { lappend __jt_o 0 {} }
@@ -2799,7 +3079,11 @@ proc ::tjit::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}} {P {
                     || $__jt_n in [dict keys $__jt_ln] || [array exists $__jt_n]} continue
                 lappend __jt_d $__jt_n [set $__jt_n]
             }
-            list $__jt_r $__jt_o $__jt_d
+            if {!$__jt_c} { return [list $__jt_r $__jt_o $__jt_d] }
+            # error (or break, return...): the variables still come back
+            set ::tjit::rt::mirrorOut [list $__jt_o $__jt_d]
+            dict incr __jt_x -level
+            return -options $__jt_x $__jt_r
         }}
         lappend lambda $ns
         set names [lmap v $locals {::tjit::analyze::VarName $P $v}]
@@ -2809,7 +3093,9 @@ proc ::tjit::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}} {P {
         }
         # a link not linked on this path (analysis unlinked) is left out
         foreach v $links {
-            append pre "if (v$v) \{ Tcl_ListObjAppendElement(NULL, _ml, [lit [::tjit::analyze::VarName $P $v]]); Tcl_ListObjAppendElement(NULL, _ml, v$v); \} "
+            lassign [RefSpill $v] sp e sq
+            append pre "${sp}if (v$v) \{ Tcl_ListObjAppendElement(NULL, _ml, [lit [::tjit::analyze::VarName $P $v]]); Tcl_ListObjAppendElement(NULL, _ml, $e); \} "
+            append post $sq
         }
         append pre "if (!_jtdyn) { _jtdyn = Tcl_NewObj(); Tcl_IncrRefCount(_jtdyn); } "
         append post " Tcl_DecrRefCount(_mi); Tcl_DecrRefCount(_ml);"
@@ -2837,7 +3123,9 @@ proc ::tjit::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}} {P {
         # links: those linked on this path (analysis unlinked), counted in _nk
         append pre "Tcl_Size _nk = 0; "
         foreach v $links {
-            append pre "if (v$v) \{ _ln\[2*_nk\] = [lit [::tjit::analyze::VarName $P $v]]; _ln\[2*_nk+1\] = v$v; _nk++; \} "
+            lassign [RefSpill $v] sp e sq
+            append pre "${sp}if (v$v) \{ _ln\[2*_nk\] = [lit [::tjit::analyze::VarName $P $v]]; _ln\[2*_nk+1\] = $e; _nk++; \} "
+            append post $sq
         }
         set nk _nk
     } elseif {$kind ni {builtin tail}} {
@@ -2863,7 +3151,9 @@ proc ::tjit::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}} {P {
         lappend expand [::tjit::analyze::HasA $v expand]
         if {[dict exists $subst $j]} {
             # a linked local named as an argument: pass the link's name
-            lappend ov v[dict get $subst $j]
+            lassign [RefSpill [dict get $subst $j]] sp e sq
+            append pre $sp; append post $sq
+            lappend ov $e
         } else {
             lassign [Obj $kk $v] p1 o p2
             append pre $p1; append post $p2
@@ -2925,6 +3215,21 @@ proc ::tjit::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}} {P {
         label X_out
         append c "    if (_rc == JT_TAILPEND) \{ _jtx = _rc; goto X_out; \}\n"
     }
+    if {$mirrored && !$fast} {
+        # the call failed: the variables as the lambda left them
+        append c "    if (_rc != TCL_OK) \{ Tcl_Obj *_mo = jt_mirror_out(interp);\n"
+        append c "      if (_mo) \{ Tcl_Size _mn, _on; Tcl_Obj **_me, **_oe;\n"
+        append c "        if (Tcl_ListObjGetElements(NULL, _mo, &_mn, &_me) == TCL_OK && _mn == 2\n"
+        append c "            && Tcl_ListObjGetElements(NULL, _me\[0\], &_on, &_oe) == TCL_OK && _on == [expr {2 * [llength $locals]}]) \{\n"
+        set j 0
+        foreach v $locals {
+            append c "        if (Tcl_GetStringFromObj(_oe\[[expr {2*$j}]\], NULL)\[0\] == '1') JT_OSET(v$v, _oe\[[expr {2*$j+1}]\]); else JT_DROP(v$v);\n"
+            append c [RefreshVar $v]
+            incr j
+        }
+        if {$dyn} { append c "        JT_OSET(_jtdyn, _me\[1\]);\n" }
+        append c "        \}\n        Tcl_DecrRefCount(_mo); \}\n    \}\n"
+    }
     append c "    if (_rc != TCL_OK) goto [label E_out];\n"
     if {$fast && $mirrored} {
     } elseif {$mirrored} {
@@ -2973,6 +3278,7 @@ proc ::tjit::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}} {P {
 # regsub: the string to its variable (the count is discarded).
 proc ::tjit::codegen::VFormC {res base cmdkv argv ns P} {
     set vf [lindex $res 2]
+    if {[dict get $vf cmd] eq "binscan"} { return [BinScanC $vf $base $cmdkv $argv] }
     set first [dict get $vf first]
     set keep [lrange $argv 0 $first-1]
     set names [lrange $argv $first end]
@@ -2994,19 +3300,191 @@ proc ::tjit::codegen::VFormC {res base cmdkv argv ns P} {
         foreach v [dict get $vf vars] {
             if {$v >= 0} {
                 append c " JT_OSET(v$v, $k < _n ? _e\[$k\] : $none);[string trim [RefreshVar $v]]"
+            } else {
+                set ds [DynSet [lindex $names $k] "$k < _n ? _e\[$k\] : $none"]
+                if {$ds ne ""} { append c " $ds" }
             }
             incr k
         }
         append c " \}
-    $i = _n > 0; Tcl_DecrRefCount($r); \}
+    $i = _n > 0; JT_DROP($r); \}
 "
     } else {
         set v [lindex [dict get $vf vars] 0]
         if {$v >= 0} { append c "  JT_OSET(v$v, $r);[string trim [RefreshVar $v]]
-" }
-        append c "  Tcl_DecrRefCount($r); $i = 0;
+" } elseif {[set ds [DynSet [lindex $names 0] $r]] ne ""} { append c "  $ds\n" }
+        append c "  JT_DROP($r); $i = 0;
 "
     }
+    return $c
+}
+
+# a value form setting a variable that is no local of the proc (the stack
+# entry {k v} of its literal name): kept in _jtdyn if the proc names
+# variables at run time (Escape: the next such call sees it), else let go
+proc ::tjit::codegen::DynSet {av val} {
+    variable dynProc
+    if {!$dynProc} { return "" }
+    return "jt_dyn_set(&_jtdyn, [lit [::tjit::analyze::A [lindex $av 1] text]], $val); "
+}
+
+# binary scan with a format known at compile time (analysis BinTyped): the
+# fields read in C from the byte array, straight into the locals, in order
+# (Tcl sets each variable as its field is scanned, and stops at the first
+# field the data is too short for); the result is the count
+proc ::tjit::codegen::BinScanTyped {vf base cmdkv argv} {
+    variable curLocalT; set localT $curLocalT
+    variable bsOperands
+    # stack depth -> value of the operands strcat left for this scan
+    variable bsPos [dict getdef $bsOperands [lindex $argv [dict get $vf first]-1 0] {}]
+    set bt [dict get $vf typed]
+    set first [dict get $vf first]
+    set vars [dict get $vf vars]
+    set done [label BS$base[incr ::tjit::codegen::bsSeq]]
+    lassign [Obj {*}[lindex $argv $first-2]] p1 d q1
+    set c "  \{ Tcl_Size _bl = 0, _bp = 0; Tcl_WideInt _bn = 0; int _rc = TCL_OK; const unsigned char *_bq;\n"
+    append c "    ${p1}const unsigned char *_bb = Tcl_GetBytesFromObj(interp, $d, &_bl);$q1\n"
+    append c "    if (!_bb) \{ _rc = TCL_ERROR; goto $done; \}\n"
+    set little [expr {$::tcl_platform(byteOrder) eq "littleEndian"}]
+    set k 0
+    foreach f [dict get $bt fields] {
+        lassign $f cmd uns count
+        switch -- $cmd {
+            @ {
+                if {[llength $count] == 2} {
+                    set v [lindex $count 1]
+                    # the format word's operands, left on the stack by strcat
+                    set fk [lindex $argv $first-1 0]
+                    set pk [expr {$fk + [dict get $bt piece]}]
+                    if {[dict get $localT $v] eq "int"} {
+                        append c "    if (v$v < 0) \{ jt_err_bscount(interp); _rc = TCL_ERROR; goto $done; \}\n"
+                        append c "    _bp = v$v > _bl ? _bl : (Tcl_Size)v$v;\n"
+                    } else {
+                        # a string: the count Tcl would read after @ (decimal)
+                        variable bsPos
+                        lassign [Obj $pk [dict get $bsPos $pk]] p3 o3 q3
+                        append c "    \{ Tcl_WideInt _bw; ${p3}_rc = jt_bs_count(interp, $o3, &_bw);$q3 if (_rc != TCL_OK) goto $done;\n"
+                        append c "      _bp = _bw > _bl ? _bl : (Tcl_Size)_bw; \}\n"
+                    }
+                } elseif {$count == -1} {
+                    append c "    _bp = _bl;\n"
+                } else {
+                    append c "    _bp = ${count}LL > _bl ? _bl : (Tcl_Size)${count}LL;\n"
+                }
+                continue
+            }
+            x {
+                if {$count == -2} { set count 1 }
+                append c [expr {$count == -1 ? "    _bp = _bl;\n"
+                    : "    if (${count}LL > _bl - _bp) _bp = _bl; else _bp += ${count}LL;\n"}]
+                continue
+            }
+            X {
+                if {$count == -2} { set count 1 }
+                append c [expr {$count == -1 ? "    _bp = 0;\n"
+                    : "    if (${count}LL > _bp) _bp = 0; else _bp -= ${count}LL;\n"}]
+                continue
+            }
+            a - A - C {
+                set cn [expr {$count == -2 ? 1 : $count}]
+                if {$cn == -1} {
+                    append c "    _bq = _bb + _bp; \{ Tcl_Size _bc = _bl - _bp;\n"
+                } else {
+                    append c "    if (${cn}LL > _bl - _bp) goto $done;\n    _bq = _bb + _bp; \{ Tcl_Size _bc = ${cn}LL;\n"
+                }
+                set val "jt_bs_str(_bq, _bc, '$cmd')"
+                append c "    [BsSet [lindex $vars $k] [lindex $argv $first+$k] obj $val] _bp += _bc; \}\n"
+            }
+            default {
+                set size [dict get {c 1 s 2 S 2 t 2 i 4 I 4 n 4 w 8 W 8 m 8 f 4 r 4 R 4 d 8 q 8 Q 8} $cmd]
+                set le [switch -- $cmd {
+                    s - i - w - r - q { expr 1 }
+                    S - I - W - R - Q { expr 0 }
+                    c { expr 0 }
+                    default { set little }
+                }]
+                append c "    if (_bl - _bp < $size) goto $done;\n    _bq = _bb + _bp;\n"
+                set bytes {}
+                for {set b 0} {$b < $size} {incr b} {
+                    set sh [expr {8 * ($le ? $b : $size - 1 - $b)}]
+                    lappend bytes [expr {$sh ? "((Tcl_WideUInt)_bq\[$b\] << $sh)" : "(Tcl_WideUInt)_bq\[$b\]"}]
+                }
+                set u "([join $bytes { | }])"
+                if {$cmd in {f r R d q Q}} {
+                    set val "jt_bs_dbl($u, $size)"
+                    set kind double
+                } else {
+                    set kind int
+                    set val [expr {$size == 8 || $uns ? "(Tcl_WideInt)$u"
+                        : "((Tcl_WideInt)($u ^ [expr {1 << (8*$size-1)}]ULL) - [expr {1 << (8*$size-1)}]LL)"}]
+                }
+                append c "    [BsSet [lindex $vars $k] [lindex $argv $first+$k] $kind $val] _bp += $size;\n"
+            }
+        }
+        append c "    _bn++;\n"
+        incr k
+    }
+    append c "  $done: ;\n"
+    set dl $cmdkv
+    foreach av $argv { lappend dl {*}$av }
+    # the operands of the format's strcat (codegen strcat binfmt)
+    variable bsPos
+    dict for {pk pv} $bsPos { lappend dl $pk $pv }
+    append c "   [Drops $dl]\n"
+    append c "    if (_rc != TCL_OK) goto [label E_out];\n"
+    append c "    [slot $base int] = _bn;\n  \}\n"
+    return $c
+}
+# set local v (-1: no local; av its name on the stack) to a value of kind
+# int, double or obj (a new object) computed by the C expression e
+proc ::tjit::codegen::BsSet {v av kind e} {
+    variable curLocalT; set localT $curLocalT
+    if {$v < 0} {
+        set box [dict get {int Tcl_NewWideIntObj double Tcl_NewDoubleObj obj ""} $kind]
+        set ds [DynSet $av "_bv"]
+        if {$ds eq ""} { return "" }
+        return "\{ Tcl_Obj *_bv = $box\($e\); Tcl_IncrRefCount(_bv); $ds Tcl_DecrRefCount(_bv); \}"
+    }
+    set t [dict get $localT $v]
+    switch -- $t {
+        int - double { return "v$v = $e;[SetOk $v]" }
+        num {
+            if {$kind eq "int"} { return "v${v}t = 0; v${v}i = $e; v${v}d = 0.0;[SetOk $v]" }
+            return "v${v}t = 1; v${v}i = 0; v${v}d = $e;[SetOk $v]"
+        }
+        default {
+            set box [dict get {int Tcl_NewWideIntObj double Tcl_NewDoubleObj obj ""} $kind]
+            return "JT_OSET(v$v, $box\($e\));[string trim [RefreshVar $v]]"
+        }
+    }
+}
+
+# binary scan DATA FORMAT name ... (analysis VForm): jt_binscan returns the
+# values of the fields it scanned, set into the locals here in order (a
+# name that is no local of the proc is let go); the result is their count
+proc ::tjit::codegen::BinScanC {vf base cmdkv argv} {
+    if {[dict exists $vf typed]} { return [BinScanTyped $vf $base $cmdkv $argv] }
+    set first [dict get $vf first]
+    set vars [dict get $vf vars]
+    set nv [llength $vars]
+    lassign [Obj {*}[lindex $argv $first-2]] p1 d q1
+    lassign [Obj {*}[lindex $argv $first-1]] p2 f q2
+    set c "  \{ Tcl_Obj *_bo\[[expr {max($nv, 1)}]\]; Tcl_WideInt _bn; int _rc;\n"
+    append c "    $p1${p2}_rc = jt_binscan(interp, $d, $f, $nv, _bo, &_bn);$q1$q2\n"
+    set k 0
+    foreach v $vars {
+        if {$v >= 0} {
+            append c "    if (_bn > $k) \{ JT_DROP(v$v); v$v = _bo\[$k\];[string trim [RefreshVar $v]] \}\n"
+        } else {
+            append c "    if (_bn > $k) \{ [DynSet [lindex $argv $first+$k] _bo\[$k\]]Tcl_DecrRefCount(_bo\[$k\]); \}\n"
+        }
+        incr k
+    }
+    set dl $cmdkv
+    foreach av $argv { lappend dl {*}$av }
+    append c "   [Drops $dl]\n"
+    append c "    if (_rc != TCL_OK) goto [label E_out];\n"
+    append c "    [slot $base int] = _bn;\n  \}\n"
     return $c
 }
 
@@ -3180,4 +3658,195 @@ proc ::tjit::codegen::module {procs infos} {
         append h "static const Tcl_UniChar jt_u$idx\[\] = {[::join $cps {, }]};\n"
     }
     return "$h$c$bodies"
+}
+
+# dict set/unset/incr/lappend/append through a link (jt_tv_pdict), and
+# dict unset on a local (jt_dict_opv): the keys (and the value) are the top
+# of the stack; the new dict is pushed (on a local: the local itself)
+proc ::tjit::codegen::DictOpC {op a stack P} {
+    variable curLocalT
+    set v [lindex $a end]
+    set n [llength $stack]
+    lassign [switch -- $op {
+        dictSet     { list [lindex $a 0] 1 JT_DICT_SET }
+        dictUnset   { list [lindex $a 0] 0 JT_DICT_UNSET }
+        dictIncrImm { list 1 0 JT_DICT_INCR }
+        dictLappend { list 1 1 JT_DICT_LAPPEND }
+        dictAppend  { list 1 1 JT_DICT_APPEND }
+    }] nk hasv dop
+    set m [expr {$nk + $hasv}]
+    set r [expr {$n - $m}]
+    set pre ""; set post ""; set keys {}
+    for {set kk $r} {$kk < $r + $nk} {incr kk} {
+        lassign [Obj $kk [lindex $stack $kk]] p1 o p2
+        append pre $p1; append post $p2; lappend keys $o
+    }
+    set vo NULL
+    if {$hasv} {
+        lassign [Obj [expr {$n - 1}] [lindex $stack end]] p1 vo p2
+        append pre $p1; append post $p2
+    }
+    set amt [expr {$op eq "dictIncrImm" ? [clit int [lindex $a 0]] : 0}]
+    set kd [expr {$nk ? "_k\[$nk\]" : "_k\[1\]"}]
+    set c "  \{ Tcl_Obj *$kd; $pre"
+    set j 0
+    foreach o $keys { append c "_k\[$j\] = $o; "; incr j }
+    if {[dict get $curLocalT $v] eq "link"} {
+        set L [cstr [::tjit::analyze::VarName $P $v]]
+        append c "\n    Tcl_Obj *_r = jt_tv_pdict(interp, &vp$v, v$v, $dop, $nk, _k, $vo, $amt, $L);$post if (!_r) goto [label E_out];[Drops [Top $stack $m]] [slot $r obj] = _r; \}\n"
+    } else {
+        append c "\n    int _rc = jt_dict_opv(interp, &v$v, $dop, $nk, _k, $vo, $amt);$post if (_rc != TCL_OK) goto [label E_out];[Drops [Top $stack $m]] \}\n"
+        append c [RefreshVar $v]
+    }
+    return $c
+}
+
+# dict update: the start sets the target locals from the dict (unset for a
+# missing key); the end puts them back -- the key list is the top of the
+# stack, popped by the end only.  The dict variable is a local or a link.
+proc ::tjit::codegen::DictUpdateC {op a stack P bc} {
+    variable curLocalT
+    lassign $a v aux
+    set targets [dict get [lindex [dict get $bc aux] $aux] variables]
+    set nt [llength $targets]
+    set n [llength $stack]
+    set k1 [expr {$n - 1}]
+    lassign [Obj $k1 [lindex $stack end]] pre o post
+    set link [expr {[dict get $curLocalT $v] eq "link"}]
+    set L [cstr [::tjit::analyze::VarName $P $v]]
+    if {$op eq "dictUpdateStart"} {
+        set c "  \{ Tcl_Obj *_d, *_uv\[$nt\]; int _rc; $pre\n"
+        if {$link} {
+            append c "    _d = jt_tv_pget(interp, &vp$v, v$v, $L);"
+        } else {
+            append c "    _d = v$v; if (_d) Tcl_IncrRefCount(_d); else jt_err_novar(interp, $L, 0);"
+        }
+        append c " _rc = _d ? jt_dict_upd_get(interp, _d, $o, $nt, _uv) : TCL_ERROR;\n    if (_rc == TCL_OK) \{"
+        set i 0
+        foreach t $targets {
+            append c " if (_uv\[$i\]) JT_OSET(v$t, _uv\[$i\]); else JT_DROP(v$t);"
+            incr i
+        }
+        append c " \}\n    if (_d) Tcl_DecrRefCount(_d);$post if (_rc != TCL_OK) goto [label E_out]; \}\n"
+        foreach t $targets { append c [RefreshVar $t] }
+        if {!$link} { append c [RefreshVar $v] }
+        return $c
+    }
+    set vals [join [lmap t $targets { set _ v$t }] ", "]
+    set c "  \{ int _rc = TCL_OK; $pre\n"
+    if {$link} {
+        append c "    Tcl_Obj *_d = jt_tv_pget0(interp, &vp$v, v$v);\n"
+        append c "    if (_d) \{ Tcl_Obj *_uv\[$nt\] = \{$vals\}; _rc = jt_dict_upd_put(interp, &_d, $o, $nt, _uv);"
+        append c " if (_rc == TCL_OK && !jt_tv_pset(interp, &vp$v, v$v, _d, 0, $L)) _rc = TCL_ERROR; Tcl_DecrRefCount(_d); \}\n"
+    } else {
+        append c "    if (v$v) \{ Tcl_Obj *_uv\[$nt\] = \{$vals\}; _rc = jt_dict_upd_put(interp, &v$v, $o, $nt, _uv); \}\n"
+    }
+    append c "   $post if (_rc != TCL_OK) goto [label E_out];[Drops [list $k1 [lindex $stack end]]] \}\n"
+    if {!$link} { append c [RefreshVar $v] }
+    return $c
+}
+
+# dict with (§50).  The expansion sets the keys of the dict (at the path)
+# as variables and pushes the key list; the recombination (dict variable a
+# local or a link) puts the variables named by the keys back.  A key is
+# matched at run time against the names of the locals; another name is kept
+# in _jtdyn if the proc names variables at run time (nothing else can see
+# it), or set as is when qualified.
+proc ::tjit::codegen::DictWithC {op a stack P bc} {
+    variable curLocalT; variable dynProc
+    set n [llength $stack]
+    set base [expr {$n - 2}]
+    lassign [Obj $base [lindex $stack $base]] p1 o1 q1
+    lassign [Obj [expr {$n - 1}] [lindex $stack end]] p2 o2 q2
+    set names {}; set locs {}
+    set i 0
+    foreach x [dict get $bc vars] {
+        if {[dict get $x name] ne ""} { lappend names [cstr [dict get $x name]]; lappend locs $i }
+        incr i
+    }
+    set nn [llength $names]
+    set nm [expr {$nn ? "const char *const _nm\[\] = \{[join $names ", "]\};" : "const char *const *_nm = NULL;"}]
+    set dyn [expr {$dynProc ? "&_jtdyn" : "NULL"}]
+    if {$op eq "dictExpand"} {
+        set c "  \{ Tcl_Obj *_d, *_sd, *_kl = NULL, *_k, *_x; Tcl_DictSearch _s; int _done = 1, _rc = TCL_ERROR; $nm\n"
+        append c "    $p1$p2 _d = $o1; Tcl_IncrRefCount(_d);\n"
+        append c "    _sd = jt_dict_path(interp, _d, $o2);\n"
+        append c "    if (_sd && Tcl_DictObjFirst(interp, _sd, &_s, &_k, &_x, &_done) == TCL_OK) \{\n"
+        append c "      _rc = TCL_OK; _kl = Tcl_NewListObj(0, NULL); Tcl_IncrRefCount(_kl);\n"
+        append c "      for (; !_done; Tcl_DictObjNext(&_s, &_k, &_x, &_done)) \{\n"
+        append c "        Tcl_ListObjAppendElement(NULL, _kl, _k);\n"
+        append c "        switch (jt_name_index(_k, _nm, $nn)) \{\n"
+        set j 0
+        foreach v $locs {
+            set L [lindex $names $j]
+            switch -- [dict get $curLocalT $v] {
+                link {
+                    append c "        case $j: if (!v$v) _rc = jt_err_unlinked(interp, $L); else if (!jt_tv_pset(interp, &vp$v, v$v, _x, 0, $L)) _rc = TCL_ERROR; break;\n"
+                }
+                larray {
+                    append c "        case $j: _rc = jt_err_isarray(interp, $L); break;\n"
+                }
+                default { append c "        case $j: JT_OSET(v$v, _x); break;\n" }
+            }
+            incr j
+        }
+        append c "        default: _rc = jt_dw_other(interp, $dyn, _k, _x);\n        \}\n"
+        append c "        if (_rc != TCL_OK) \{ Tcl_DictObjDone(&_s); break; \}\n      \}\n    \}\n"
+        append c "    Tcl_DecrRefCount(_d);$q1$q2\n"
+        append c "    if (_rc != TCL_OK) \{ if (_kl) Tcl_DecrRefCount(_kl); goto [label E_out]; \}\n"
+        append c "   [Drops [list $base [lindex $stack $base] [expr {$n - 1}] [lindex $stack end]]] [slot $base obj] = _kl; \}\n"
+        foreach v $locs { if {[dict get $curLocalT $v] ni {link larray}} { append c [RefreshVar $v] } }
+        return $c
+    }
+    set v [lindex $a 0]
+    set link [expr {[dict get $curLocalT $v] eq "link"}]
+    set L [cstr [::tjit::analyze::VarName $P $v]]
+    # o1: the path, o2: the key list
+    set c "  \{ Tcl_Obj *_d, *_lf = NULL, **_kv; Tcl_Size _kn, _i; int _rc = TCL_OK; $nm\n    $p1$p2\n"
+    if {$link} {
+        append c "    Tcl_Obj **_dp = &_d; _d = jt_tv_pget0(interp, &vp$v, v$v);\n"
+    } else {
+        append c "    Tcl_Obj **_dp = &v$v; _d = v$v;\n"
+    }
+    append c "    if (_d) _lf = jt_dw_begin(interp, _dp, $o1, &_rc);\n"
+    append c "    if (_lf) \{\n      Tcl_ListObjGetElements(NULL, $o2, &_kn, &_kv);\n"
+    append c "      for (_i = 0; _i < _kn; _i++) \{ Tcl_Obj *_k = _kv\[_i\], *_x;\n"
+    append c "        switch (jt_name_index(_k, _nm, $nn)) \{\n"
+    set j 0
+    foreach w $locs {
+        switch -- [dict get $curLocalT $w] {
+            link {
+                append c "        case $j: _x = v$w ? jt_tv_pget0(interp, &vp$w, v$w) : NULL; jt_dw_put(_lf, _k, _x); if (_x) Tcl_DecrRefCount(_x); continue;\n"
+            }
+            larray { append c "        case $j: _x = NULL; break;\n" }
+            default { append c "        case $j: _x = v$w; break;\n" }
+        }
+        incr j
+    }
+    # a qualified name: read as is
+    append c "        default: \{ const char *_s = Tcl_GetString(_k); if (_s\[0\] == ':' && _s\[1\] == ':') _x = Tcl_ObjGetVar2(interp, _k, NULL, 0); else "
+    append c [expr {$dynProc ? "_x = jt_dyn_get(_jtdyn, _k); \}\n" : "continue; \}\n"}]
+    append c "        \}\n        jt_dw_put(_lf, _k, _x);\n      \}\n"
+    append c "      _rc = jt_dw_end(interp, *_dp, $o1, _lf);\n"
+    if {$link} {
+        append c "      if (_rc == TCL_OK && !jt_tv_pset(interp, &vp$v, v$v, _d, 0, $L)) _rc = TCL_ERROR;\n"
+    }
+    append c "    \}\n"
+    if {$link} { append c "    if (_d) Tcl_DecrRefCount(_d);\n" }
+    append c "   $q1$q2 if (_rc != TCL_OK) goto [label E_out];[Drops [list $base [lindex $stack $base] [expr {$n - 1}] [lindex $stack end]]] \}\n"
+    if {!$link} { append c [RefreshVar $v] }
+    return $c
+}
+
+# dict with on a variable named on the stack: the Tcl helper, every local
+# mirrored (analysis dictRecombineStk)
+proc ::tjit::codegen::DictWithStkC {pc stack P calls mirrors} {
+    set n [llength $stack]
+    set base [expr {$n - 3}]
+    set argv {}
+    for {set k $base} {$k < $n} {incr k} { lappend argv [list $k [lindex $stack $k]] }
+    set c [Escape [dict get $calls $pc] $base "" $argv [dict get $P ns] {} [dict getdef $mirrors $pc {}] $P]
+    append c "  JT_DROP([slot $base obj]);\n"
+    append c [RefreshAll]
+    return $c
 }

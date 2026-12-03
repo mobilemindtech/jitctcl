@@ -145,8 +145,10 @@ JT_FN int jt_err_zeropow(Tcl_Interp *interp);
 JT_FN int jt_err_depth(Tcl_Interp *interp);
 
 #define JT_MAX_DEPTH 10000
+typedef struct JtRef { Tcl_Obj **slot; Tcl_Obj *name; } JtRef;   /* see jt_tv_pincr */
 #ifndef JT_AOT
 static int jt_depth;      /* per module: the recursion limit of direct calls */
+static JtRef *jt_refs;    /* per module: the references of the next direct call */
 /* tailcall: the words in jt_tail_cmd, run by the module's trampoline
  * after the procedure returns JT_TAILPEND (design.md §37) */
 static Tcl_Obj *jt_tail_cmd;
@@ -194,6 +196,19 @@ JT_FN int jt_isbytes(Tcl_Interp *interp, Tcl_Obj *o);
 JT_FN int jt_dict_incr(Tcl_Interp *interp, Tcl_Obj **vp, Tcl_Obj *key, Tcl_WideInt amount);
 JT_FN int jt_dict_lappend(Tcl_Interp *interp, Tcl_Obj **vp, Tcl_Obj *key, Tcl_Obj *val);
 JT_FN int jt_dict_append(Tcl_Interp *interp, Tcl_Obj **vp, Tcl_Obj *key, Tcl_Obj *val);
+JT_FN Tcl_Obj *jt_mirror_out(Tcl_Interp *interp);
+JT_FN Tcl_Obj *jt_dict_path(Tcl_Interp *interp, Tcl_Obj *d, Tcl_Obj *path);
+JT_FN int jt_err_isarray(Tcl_Interp *interp, const char *name);
+JT_FN int jt_name_index(Tcl_Obj *k, const char *const *names, int n);
+JT_FN int jt_dw_other(Tcl_Interp *interp, Tcl_Obj **dyn, Tcl_Obj *k, Tcl_Obj *x);
+JT_FN Tcl_Obj *jt_dw_begin(Tcl_Interp *interp, Tcl_Obj **dp, Tcl_Obj *path, int *rc);
+JT_FN void jt_dw_put(Tcl_Obj *leaf, Tcl_Obj *k, Tcl_Obj *x);
+JT_FN int jt_dw_end(Tcl_Interp *interp, Tcl_Obj *d, Tcl_Obj *path, Tcl_Obj *leaf);
+JT_FN Tcl_Obj *jt_dyn_get(Tcl_Obj *dyn, Tcl_Obj *k);
+enum { JT_DICT_SET, JT_DICT_UNSET, JT_DICT_INCR, JT_DICT_LAPPEND, JT_DICT_APPEND };
+JT_FN int jt_dict_opv(Tcl_Interp *interp, Tcl_Obj **vp, int op, Tcl_Size nk, Tcl_Obj *const *keys, Tcl_Obj *val, Tcl_WideInt amt);
+JT_FN int jt_dict_upd_get(Tcl_Interp *interp, Tcl_Obj *d, Tcl_Obj *keys, Tcl_Size n, Tcl_Obj **out);
+JT_FN int jt_dict_upd_put(Tcl_Interp *interp, Tcl_Obj **dp, Tcl_Obj *keys, Tcl_Size n, Tcl_Obj *const *vals);
 /* byte view of a bytes variable, refreshed as JT_UFRESH; fail: on an error */
 #define JT_BFRESH(interp, v, u, n, d, fail) do { if (d) { if (v) { \
     (u) = Tcl_GetBytesFromObj((interp), (v), &(n)); if (!(u)) { fail; } } (d) = 0; } } while (0)
@@ -290,6 +305,30 @@ JT_FN Tcl_Obj *jt_tv_pget(Tcl_Interp *interp, void **vp, Tcl_Obj *name, const ch
 JT_FN Tcl_Obj *jt_tv_pset(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_Obj *v, int flags, const char *local);
 JT_FN void jt_tv_unref(void *p);
 
+/* Variables passed by reference between compiled procedures (design.md
+ * §48).  A direct call to a procedure that links a parameter into its
+ * caller's frame (upvar 1 $p v) passes, for each such parameter, where the
+ * variable it names lives: the caller's local (its C slot), or the name of
+ * a Tcl variable (a linked variable, a local array, a qualified name).  The
+ * callee takes them from jt_refs on entry.  A slot is held in the link's
+ * vp, tagged (JT_CREF); every access through vp handles it. */
+#define JT_CREF(s) ((void *)((char *)(s) + 2))
+#define JT_ISCREF(p) ((((size_t)(p)) & 3) == 2)
+#define JT_CREF_SLOT(p) ((Tcl_Obj **)((char *)(p) - 2))
+JT_FN int jt_tv_pincr(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_WideInt amt, Tcl_WideInt *out, const char *local);
+JT_FN Tcl_WideInt jt_tv_pexists(Tcl_Interp *interp, void **vp, Tcl_Obj *name);
+JT_FN int jt_tv_punset(Tcl_Interp *interp, void **vp, Tcl_Obj *name, int report, const char *local);
+JT_FN Tcl_Obj *jt_tv_plappendlist(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_Obj *list, const char *local);
+JT_FN Tcl_Obj *jt_tv_pdict(Tcl_Interp *interp, void **vp, Tcl_Obj *name, int op, Tcl_Size nk, Tcl_Obj *const *keys, Tcl_Obj *val, Tcl_WideInt amt, const char *local);
+JT_FN Tcl_Obj *jt_tv_pget0(Tcl_Interp *interp, void **vp, Tcl_Obj *name);
+/* an array operation on a variable passed by reference that is a local
+ * (a scalar) of the compiled caller */
+JT_FN int jt_err_crefarr(Tcl_Interp *interp, const char *local);
+/* a slot named to a Tcl command (escape): a Tcl variable holds the value
+ * during the call (spill: its name), copied back after it (unspill) */
+JT_FN Tcl_Obj *jt_cref_spill(Tcl_Interp *interp, void *vp);
+JT_FN void jt_cref_unspill(Tcl_Interp *interp, void *vp, Tcl_Obj *name);
+
 /* lappend name {*}list */
 JT_FN Tcl_Obj *jt_tv_lappendlist(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem, Tcl_Obj *list, const char *local);
 
@@ -353,7 +392,7 @@ JT_FN Tcl_WideInt jt_index_d(Tcl_Interp *interp, double d, Tcl_WideInt n);
 /* lindex with a string index (an index list in Tcl) */
 JT_FN Tcl_Obj *jt_lindex(Tcl_Interp *interp, Tcl_Obj *l, Tcl_Obj *i);
 /* return -options $opts $value (0 go on, 2 return from the proc, 1 error) */
-JT_FN int jt_return_stk(Tcl_Interp *interp, Tcl_Obj *opts, Tcl_Obj *value, Tcl_Obj **res);
+JT_FN int jt_return_stk(Tcl_Interp *interp, Tcl_Obj *opts, Tcl_Obj *value, Tcl_Obj **res, int loop);
 JT_FN int jt_err_retkind(Tcl_Interp *interp);
 JT_FN void jt_set_return_opts(Tcl_Interp *interp, int code, int level);
 JT_FN int jt_return_imm(Tcl_Interp *interp, Tcl_Obj *value, Tcl_Obj *opts, int code, int level);
@@ -388,8 +427,9 @@ JT_FN int jt_ffi_range(Tcl_Interp *interp, Tcl_WideInt v, const char *ctype);
 JT_FN Tcl_Obj *jt_ffi_str(const char *s);
 JT_FN void *jt_ffi_arr_in(Tcl_Interp *interp, Tcl_Obj *list, int code, Tcl_WideInt cap);
 JT_FN Tcl_Obj *jt_ffi_arr_out(const void *a, Tcl_WideInt n, int code);
-JT_FN unsigned char *jt_ffi_buf(Tcl_Interp *interp, Tcl_WideInt n, Tcl_Obj *init);
-JT_FN Tcl_Obj *jt_ffi_bufobj(const unsigned char *b, Tcl_WideInt len, Tcl_WideInt cap);
+JT_FN Tcl_Obj *jt_ffi_bufnew(Tcl_Interp *interp, Tcl_WideInt n, Tcl_Obj *init, int zero, unsigned char **bp);
+JT_FN Tcl_Obj *jt_ffi_buftake(Tcl_Obj *o, Tcl_WideInt len, Tcl_WideInt cap);
+JT_FN void jt_ffi_bufdrop(Tcl_Obj *o);
 JT_FN void jt_ffi_free(void *p);
 JT_FN void *jt_ffi_struct_new(Tcl_Interp *interp, const char *name, Tcl_Obj *dict);
 JT_FN Tcl_Obj *jt_ffi_struct_get(const char *name, const void *mem);
@@ -402,8 +442,43 @@ JT_FN int jt_cb_pending(Tcl_Interp *interp);
 JT_FN int jt_cb_direct(Tcl_Interp *interp, Tcl_Obj *cmd, void *proc, void *cd);
 JT_FN void jt_ffi_init(Tcl_Interp *interp);
 /* local arrays: a private Tcl array per call */
+/* native local arrays (design.md §49): a hash table of the call (NULL: no
+ * array yet), keys Tcl_Obj (an object hash table: the hash and order of
+ * Tcl's arrays), values Tcl_Obj.  The *i forms take an integer key, looked
+ * up without an object.  Errors are Tcl's own, naming the local. */
+JT_FN Tcl_Obj *jt_na_get(Tcl_Interp *interp, void *a, Tcl_Obj *key, const char *local);
+JT_FN Tcl_Obj *jt_na_geti(Tcl_Interp *interp, void *a, Tcl_WideInt key, const char *local);
+JT_FN Tcl_Obj *jt_na_set(Tcl_Interp *interp, void **a, Tcl_Obj *key, Tcl_Obj *v, int flags, const char *local);
+JT_FN Tcl_Obj *jt_na_seti(Tcl_Interp *interp, void **a, Tcl_WideInt key, Tcl_Obj *v, int flags, const char *local);
+JT_FN int jt_na_incr(Tcl_Interp *interp, void **a, Tcl_Obj *key, Tcl_WideInt amt, Tcl_WideInt *out, const char *local);
+JT_FN int jt_na_incri(Tcl_Interp *interp, void **a, Tcl_WideInt key, Tcl_WideInt amt, Tcl_WideInt *out, const char *local);
+JT_FN Tcl_WideInt jt_na_exists(void *a, Tcl_Obj *key);
+JT_FN Tcl_WideInt jt_na_existsi(void *a, Tcl_WideInt key);
+JT_FN int jt_na_unset(Tcl_Interp *interp, void **a, Tcl_Obj *key, int report, const char *local);
+JT_FN Tcl_Obj *jt_na_lappendlist(Tcl_Interp *interp, void **a, Tcl_Obj *key, Tcl_Obj *list, const char *local);
+JT_FN void jt_na_make(void **a);
+JT_FN void jt_na_free(void *a);
+/* array SUB name ?arg ...? (sub: size exists names get set unset); a new
+ * reference, or NULL with an error */
+JT_FN Tcl_Obj *jt_na_cmd(Tcl_Interp *interp, void **a, const char *sub, Tcl_Size objc, Tcl_Obj *const objv[]);
 JT_FN Tcl_Obj *jt_larray_new(const char *name);
 JT_FN void jt_larray_free(Tcl_Interp *interp, Tcl_Obj *n);
 JT_FN Tcl_Obj *jt_tv_zero(Tcl_Interp *interp, Tcl_Obj *n);
 JT_FN Tcl_Obj *jt_tv_rel(const char *procNs, Tcl_Obj *n);
 JT_FN int jt_regexp(Tcl_Interp *interp, Tcl_Obj *pat, Tcl_Obj *s, int cflags, Tcl_WideInt *res);
+/* binary scan DATA FORMAT, without variables: out[i] (new references) for
+ * the first *n of nvars fields scanned; *n is set on error too (Tcl sets
+ * the variables before the failing field) */
+/* a variable set by a value form that is no local of the procedure, kept
+ * with the ones calls by computed names created (*dyn: name value ...) */
+JT_FN void jt_dyn_set(Tcl_Obj **dyn, Tcl_Obj *name, Tcl_Obj *v);
+/* typed binary scan (codegen BinScanTyped): a/A/C fields, the float of
+ * the bits u (size 4 or 8), and the error of `@` without a count */
+JT_FN Tcl_Obj *jt_bs_str(const unsigned char *src, Tcl_Size n, int cmd);
+JT_FN double jt_bs_dbl(Tcl_WideUInt u, int size);
+JT_FN void jt_err_bscount(Tcl_Interp *interp);
+/* the count of `@$pos` with pos a string: decimal digits (Tcl's error if
+ * it does not start with one; a TJIT error if it goes on with others, which
+ * Tcl would read as more of the format) */
+JT_FN int jt_bs_count(Tcl_Interp *interp, Tcl_Obj *o, Tcl_WideInt *out);
+JT_FN int jt_binscan(Tcl_Interp *interp, Tcl_Obj *data, Tcl_Obj *fmt, Tcl_Size nvars, Tcl_Obj **out, Tcl_WideInt *n);

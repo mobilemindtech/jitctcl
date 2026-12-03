@@ -1898,10 +1898,10 @@ Deixados para depois da 0.1, por ordem de impacto:
 1. Inteiros além de 64 bits: hoje erro de overflow onde o Tcl promove para
    bignum; impede md5, sha1 e crc32 do tcllib. Um caminho lento com
    `mp_int` (via Tcl_Obj) quando a operação transborda.
-2. `dict update` / `dict with`.
-3. As 86 recusas do tcllib (2,4%): `vwait`/`trace` em locais (32),
-   operações em variáveis ligadas como `dict set` num `upvar` (22),
-   `info args/body/default/vars` (16).
+2. ~~`dict update` / `dict with`~~ (§50).
+3. As 77 recusas do tcllib (2,1%): `vwait`/`trace` em locais (32),
+   `info args/body/default/vars` (16), variáveis ligadas usadas antes do
+   link ou com operações que não são escalares (17).
 4. errorInfo: o nome da proc sai qualificado (o Tcl usa o nome da
    chamada); a primeira chamada, que compila o módulo (`Trigger` com
    `tailcall`), acrescenta um `invoked from within`.
@@ -2078,3 +2078,206 @@ em C: `tjit::proc` direto 16 ms, `tjit::proc` pelo Tcl 430 ms, proc Tcl
 Os testes (`ffi-5.x`) compilam `tests/ffitest.c` com o compilador C da
 máquina (`cc`, `gcc` ou `clang`; sem compilador, pulados): o layout de
 referência é o dele.
+
+## 47. `binary scan` nativo
+
+`binary scan $d FMT v1 v2 ...` com os nomes das variáveis literais não
+passa mais por um quadro Tcl. Há dois caminhos:
+
+- **Genérico** (formato calculado em tempo de execução): `jt_binscan`
+  (runtime) implementa o `binary scan` do Tcl 9 inteiro (todos os
+  especificadores, contagens, `*`, `@`, `x`/`X`, `u` sem sinal, erros com a
+  mesma mensagem do Tcl, apontando o espaço antes do especificador ruim) e
+  devolve os valores; o C os grava nos locais, como as formas de valor do
+  `regexp` (§VForm, `vform binscan`). A contagem do resultado é a do Tcl:
+  o scan para no primeiro campo para o qual faltam bytes.
+- **Tipado** (`BinTyped`, formato conhecido na compilação): o formato é
+  um literal ou um `strcat` de literais e leituras de locais
+  (`"@${pos}cu"`, `"x${n}Iu"`; o prepasso `BinFmts` reconhece o padrão nas
+  instruções). A análise decodifica os campos e o C lê os bytes direto do
+  byte array para os locais, já no tipo: os numéricos de um valor só
+  (`c s S t i I n w W m`, com `u` exceto nos de 64 bits) viram `int`,
+  `f r R d q Q` viram `double`, `a A C` viram `obj`; `x X @` só movem a
+  posição. Os locais destino mantêm o tipo `int`/`double` (sem `Tcl_Obj`
+  por campo). Um `@$pos` com `pos` inteiro vira posição C; com `pos`
+  string, `jt_bs_count` exige um decimal simples (senão erro
+  `TJIT BINARYPOS`: o Tcl leria o resto como mais formato). Numéricos com
+  contagem (listas), `b B h H`, mais campos que variáveis, ou um destino
+  que é o próprio dado ou a variável da posição: caminho genérico.
+
+Antes, cada `binary scan` espelhava as variáveis num quadro descartável.
+Laço de 100.000 `binary scan $d @${p}cu b` (bench1 `scanloop`):
+interpretado ~28 ms, tjit antes 54 ms, agora ~0,3 ms. É o que destrava
+parsers binários (o leitor de `.class`/`.jar`).
+
+## 48. Variáveis passadas por referência entre `tjit::proc`s
+
+O padrão `proc p {name} { upvar 1 $name v; ... }` chamado de outro
+`tjit::proc` era recusado (§FrameRel: quem chama não tem quadro Tcl). Agora,
+quando quem chama e quem é chamado estão no mesmo módulo, a chamada é
+direta em C e a variável vai **por referência**:
+
+- O prepasso `RefParams` acha, por proc, os parâmetros usados só como alvo
+  de `upvar 1 $param v` (também `upvar` com nível calculado igual a 1 via
+  `upvarStk`). Desqualificam: `uplevel`, `tailcall`, nomes calculados,
+  escrita no próprio parâmetro, `foreach` sobre ele, `dict with`.
+- Na chamada (`RefArgs`), cada argumento numa posição dessas é
+  classificado: local (passa o endereço do slot C, `JtRef.slot`), variável
+  ligada, array local ou nome qualificado (passa o nome, `JtRef.name`).
+  Nome calculado ou elemento de array é erro de compilação. O vetor
+  `JtRef _jrf[np]` vai em `jt_refs` (estático por módulo) logo antes da
+  chamada; o chamado o pega no prólogo (`_jtrf = jt_refs; jt_refs = NULL`).
+- No chamado, o link guarda o slot marcado (`JT_CREF`, ponteiro +2) em
+  `vp<v>`; todos os acessos por `vp` (`jt_tv_pget/pset/pincr/pexists/
+  punset/plappendlist/pdict`) tratam o caso. Array através de CREF é erro
+  (`TJIT REFARRAY`: no chamador é um escalar).
+- Quando o chamado precisa de uma variável Tcl de verdade (passa o link
+  por nome a um comando, espelhamento, `array`), o valor é despejado numa
+  variável temporária `::tjit::la::<seq>_ref` e lido de volta depois
+  (`jt_cref_spill/unspill`).
+- No chamador, o local passado vira `obj` e anulável, e `info exists`
+  depois da chamada é verificado (o chamado pode ter dado `unset`).
+
+Laço de 100.000 chamadas `bump x` com `upvar 1 $n v; incr v` (bench1
+`upvloop`): interpretado ~101 ms, antes recusado, agora ~16 ms.
+
+## 49. Arrays locais nativos
+
+Um array local era um array Tcl privado por chamada (variável
+`::tjit::la::<seq>`). Agora, se o array nunca é passado por nome (a um
+comando, a um proc que o liga), nunca é usado inteiro como escalar, e só
+usa os subcomandos `size exists names get set unset` de `array`, ele vira
+uma tabela de hash da chamada (`na<v>`, `NativeArrays`/`NArrC`/`NArrCmdC`):
+
+- `Tcl_InitObjHashTable`: o mesmo hash e a mesma ordem de iteração dos
+  arrays do Tcl, então `array names`/`array get` saem na mesma ordem.
+- Chave inteira (`set a($i)` com `i` int) é procurada com um `Tcl_Obj`
+  na pilha (`JtIKey`, refCount 2), sem alocar.
+- `array names -exact|-glob|-regexp`, `array get` com padrão, `array set`,
+  `array unset` com padrão, `array exists`, `array size` nativos.
+- Erros iguais aos do Tcl: os casos de erro são reproduzidos em arrays de
+  rascunho (`::tjit::la::E`, vazio, e `::tjit::la::N`, inexistente) e a
+  mensagem é renomeada para o local (`jt_tv_fixerr`); erros de argumento
+  vêm do `::tcl::array::*` de verdade sobre `::tjit::la::N`.
+
+Laço de 200.000 `incr cnt($k)` (bench1 `arrloop`): interpretado ~290 ms,
+antes 340–480 ms, agora ~212 ms; com chaves inteiras pequenas, 2,3x o
+interpretado.
+
+## 50. As operações de dict que faltavam
+
+- **`dict unset`** (`dictUnset`): no local, `jt_dict_opv(JT_DICT_UNSET)`;
+  em variável não definida começa de um dict vazio, e um `dict unset` que
+  falha (chave intermediária inexistente) a deixa não definida, como o Tcl.
+- **`dict merge`** (`verifyDict` + o laço `dictFirst/dictSet` que o Tcl
+  já compila): só faltava o `verifyDict` (`Tcl_DictObjSize`).
+- **`dict filter`** por `key`/`value`: forma de valor, chamada sem quadro.
+  `dict filter ... script` e `dict for/map/update/with` chamados como
+  comando (palavras não literais) espelham todos os locais.
+- **`dict set/unset/incr/lappend/append` em variável ligada** (`upvar`,
+  `global`, `variable`, referência do §48): `jt_tv_pdict`. Lê o valor da
+  variável sem tomar referência, então quando não está compartilhado é
+  alterado no lugar e gravado de volta (`TclPtrSetVar` com o mesmo objeto),
+  como o Tcl: um laço de `dict lappend` num `upvar` é linear, e traces de
+  escrita disparam a cada operação.
+- **`dict update`** (`dictUpdateStart/End`, `DictUpdateC`): nativo. A
+  lista de chaves fica na pilha durante o corpo; o início grava os locais
+  destino (não definidos para chave ausente, `jt_dict_upd_get`), o fim
+  devolve os valores (`jt_dict_upd_put`; variável não definida remove a
+  chave; dict não definido no fim: nada). A variável do dict pode ser
+  ligada; os destinos são locais.
+- **`dict with`** (`dictExpand`, `dictRecombineImm`, `DictWithC`): as
+  chaves viram variáveis com nomes de tempo de execução. Cada chave é
+  comparada (`jt_name_index`) com os nomes dos locais conhecidos na
+  compilação: casou, grava o local (ou pelo link; array local: o erro do
+  Tcl). Não casou: nome qualificado (`::x`) é gravado como está; senão vai
+  para `_jtdyn` se o proc usa nomes calculados (só eles poderiam vê-la),
+  senão é descartado (nada no proc a enxerga, e a recombinação mantém a
+  chave como estava). A recombinação faz o inverso
+  (`jt_dw_begin/put/end`; com caminho, a sub-dict é copiada e regravada com
+  `Tcl_DictObjPutKeyList`, que invalida as representações de texto da
+  cadeia). Como qualquer local nomeado pode ser gravado, todos viram `obj`
+  no proc. `dict with` sobre variável com nome na pilha (`::g`, `a(x)`:
+  `dictRecombineStk`) usa o helper Tcl `::tjit::rt::dictWithFinish` com os
+  locais espelhados.
+- **`break`/`continue` no corpo de `dict update`/`dict with`** dentro de
+  um laço: o Tcl compila o corpo num catch e re-lança o código com
+  `returnStk` (`-code 3/4 -level 0`). A análise agora dá ao `returnStk`
+  os alvos break/continue do laço mais interno (range `loop` do bytecode)
+  como sucessores, com a pilha desempilhada até a profundidade do início
+  do laço (o Tcl desempilha; o C solta o excedente); dentro de um catch,
+  vai para o tratador com `_jtcode` 3/4. Para isso a propagação de estados
+  ganhou pilha por sucessor (`sstacks`).
+
+Duas correções que vieram junto:
+
+- Chamadas com todos os locais espelhados (nomes calculados) perdiam as
+  variáveis quando o comando terminava com erro: o lambda agora captura o
+  código, guarda as variáveis em `::tjit::rt::mirrorOut` e re-lança; o C
+  as grava de volta antes de ir ao tratador de erro (`jt_mirror_out`), como
+  o caminho com espelhamento por nome já fazia.
+- `incr` num local `obj` alocava sempre um objeto novo; agora altera no
+  lugar quando não compartilhado (e sem visão unicode/bytes em cache), como
+  o Tcl. Um laço com locais `obj` (que `dict with`/`dict update` forçam)
+  caiu de 53 ms para 19 ms (interpretado 19 ms).
+
+Medidas (100.000–200.000 iterações): `dict update` num laço 81 ms
+(interpretado 115 ms); `dict with` num laço 72 ms (interpretado 79 ms;
+com os dois helpers Tcl espelhados, a primeira versão levava 3960 ms);
+`dict incr`/`dict lappend` num `upvar` empatam com o interpretado.
+
+No levantamento do tcllib (§43), as recusas caíram de 144 para 77 em
+3611 procs, sem regressões e sem erro no C gerado; as recusas de dict
+(`dict set` em variável ligada, `dict append` em variável, `dict merge`)
+sumiram.
+
+## 51. Buffers sem cópia e `tjit::chanfd`
+
+- **`bytes[LEN]:out` sem cópia**: antes, o buffer era um `Tcl_Alloc`
+  zerado, e depois do C o resultado era copiado para um byte array novo
+  (`Tcl_NewByteArrayObj`). Agora o buffer já é o byte array
+  (`jt_ffi_bufnew`: `Tcl_NewByteArrayObj(NULL, n)`, o C escreve em
+  `Tcl_GetBytesFromObj`), cortado no comprimento com
+  `Tcl_SetByteArrayLength` (que não realoca ao encolher) e entregue à
+  variável (`jt_ffi_buftake`). Exceção: se sobrar mais da metade e mais de
+  4 KB, copia para um objeto do tamanho certo, para um resultado pequeno
+  não segurar um buffer grande. O buffer só é zerado quando nenhum
+  comprimento o corta (o tamanho é `LEN` fixo ou um parâmetro só de
+  entrada): senão os bytes não escritos nunca aparecem. A entrada `bytes`
+  já passava o ponteiro do próprio byte array.
+- **`retlen`** (anotação de `bytes[LEN]:out`): o comprimento é o
+  resultado inteiro da função (`_fr`), como `recv`/`read` devolvem;
+  negativo dá buffer vazio. Exige resultado inteiro.
+- **`tjit::chanfd canal ?read|write?`** (`::jtmir::chanfd`):
+  `Tcl_GetChannelHandle` do canal. Esvazia a saída bufferizada do Tcl
+  antes; entrada já lida adiantado pelo Tcl seria pulada pelo C, então é
+  erro (`TJIT FFI BUFFERED`).
+
+Com isso `send`/`recv` movem dados entre o socket e byte arrays do Tcl sem
+cópia em espaço de usuário, e `sendfile`/`splice` sem passar pelo
+processo. Medida: 655 MB em blocos de 32 KB por um socket local, de um
+`tjit::proc`: `send`/`recv` 0,36 s, `puts`/`read` nos canais Tcl 1,65 s.
+
+## 52. `tjit::jit`: compilar procs que já existem
+
+Oficializa o que `bench/tcllib.tcl` (`jitize`) e o levantamento já faziam:
+
+- Coleta: namespace (recursivo, exceto `::tjit`, `::jtmir`, `::jitc`,
+  `::tcl`, `::oo`; `-norecurse` só o próprio), nome ou padrão glob no
+  namespace de quem chama, ou `-package PKG`: as procs que existem depois
+  do `package require` e não existiam antes. Procs que já são
+  `tjit::proc` (no registro) ficam de fora.
+- Definição: `info args`/`info default`/`info body`, e `Define` no próprio
+  namespace (a resolução de comandos não muda) com `-module jit:NS`: um
+  módulo próprio, para não misturar com `tjit::proc`s que o usuário já
+  tenha no namespace (o módulo padrão deles é o namespace).
+- Compilação imediata, com `-onfail error` forçado durante a chamada. Uma
+  recusa que nomeia uma das procs convertidas (`tjit::proc FQ: ...`) a
+  devolve à definição original (`proc`; o trace de comando a tira do
+  registro) e o módulo é recompilado sem ela. Erro que não aponta uma proc
+  convertida: o módulo inteiro volta a ser Tcl.
+- Resultado: `compiled` e `refused` (proc → primeira linha do motivo).
+
+Exemplo: `tjit::jit ::sha2` compila 33 das 35 procs (as duas restantes
+usam `vwait`), mesmo resultado, `sha2::sha256 -hex` de 160 KB de 589 ms
+para 290 ms.

@@ -81,6 +81,46 @@ Tcl:
 fib abc   ;# expected integer but got "abc"
 ```
 
+## Compiling an existing library
+
+`tjit::jit` compiles procs that already exist, such as a library's, without
+changing their source:
+
+```tcl
+package require sha256
+tjit::jit ::sha2                 ;# every proc of ::sha2 and its children
+tjit::jit -package md5           ;# require md5 and compile the procs it defines
+tjit::jit ::mylib::parse*        ;# procs matching a pattern
+```
+
+Each proc is redefined as a `tjit::proc` in its namespace (one module per
+namespace, so calls between them are C calls) and compiled at once. A proc
+the compiler refuses stays the proc it was. The result says which:
+
+```tcl
+% tjit::jit ::sha2
+compiled {::sha2::SHA256Init ...} refused {::sha2::hmac {"vwait" works on ...}}
+```
+
+The procs keep their names: callers go on calling `sha2::sha256` as before
+and get the compiled code. A module is only how tjit groups procedures for
+compilation; it adds no command and renames nothing.
+
+`-package md5` is `package require md5` followed by compiling the procs
+that the require defined, wherever they are: useful when you don't know
+the package's namespaces.
+
+`-module` puts the procs of several targets in one module. Calls inside a
+module are direct C calls; calls between modules go through Tcl. Use it
+when the namespaces call each other a lot:
+
+```tcl
+namespace eval ::a { proc sum {x y} { expr {$x + $y} } }
+namespace eval ::b { proc double {x} { ::a::sum $x $x } }
+tjit::jit -module m ::a ::b
+::b::double 5      ;# 10: compiled, and its call to ::a::sum is a C call
+```
+
 ## Looking inside
 
 ```tcl

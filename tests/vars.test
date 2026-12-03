@@ -136,14 +136,14 @@ test var-2.1 {unicode cache stays valid when Tcl code shimmers a shared value} -
     }
     ::uc::scan
 } -result "héllo wörld"
-test var-2.2 {a proc that upvars into its caller cannot be called from a tjit::proc} -body {
+test var-2.2 {a proc that upvars into its caller: called from a tjit::proc with literal names only} -body {
     namespace eval ::fr {
         tjit::proc setv {name val} { upvar 1 $name v; set v $val }
-        tjit::proc user {} { setv x 1; return 1 }
+        tjit::proc user {} { set n x; setv $n 1; return 1 }
     }
     tjit::compile ::fr
-} -returnCodes error -result {tjit::proc ::fr::user: ::fr::setv uses upvar into its caller's frame, and a tjit::proc has no Tcl frame to give it (its variables live in C); call it from Tcl code, or pass and return values
-    at line 1: setv x 1}
+} -returnCodes error -result {tjit::proc ::fr::user: ::fr::setv links argument 1 by name (upvar), and the name is computed here; a tjit::proc can pass its variables by literal name only
+    at line 1: setv $n 1}
 test var-2.3 {... but works from Tcl} -body {
     namespace eval ::fr { tjit::proc user {} { return 1 } }
     proc ::tfr {} { ::fr::setv y 42; return $y }
@@ -329,6 +329,240 @@ test vform-1.3 {not the value form: a namespace's own regexp, linked and array v
     list [::vf3::f a] [::vf4::g ab] [tjit::dump c ::vf4::g]
 } -match glob -result {0 {a b} *jt_call_ns*}
 
+test binscan-1.1 {binary scan without a frame: every field type, counts, cursor moves, short data, errors} -body {
+    set data [binary format a3x2cSsIiWwRrQqfdH4B8 abc 200 0x8001 0x8001 0xfffffffe 0xfffffffe \
+        -2 0x8000000000000001 1.5 -2.25 3.125 -0.5 0.75 2.5 a5c1 10110001]
+    set fmts {
+        a3 A5 C* a* cu c3 c* Su S s su t tu Iu I i iu n nu Wu W w wu m mu R r Q q f d
+        {H4 h4 B8 b8 H* b*} {@3 c} {@100 c} {x2 c} {x* c} {X1 c} {@4 X* c} {c2 X2 cu2}
+        {a3 x2 cu Su} {S2 s2} {I* } {c c c c c c} {c3 a2 S} {a100} {S100} {a1 a1 a1 a1 a1 a1}
+        {  a2  c } {c*} {@} {cuu} {k} {\u00e9} {a1 a1 a1 a1 a1 a1 a1} {c u}
+    }
+    set cases {}
+    foreach f $fmts { lappend cases [list $data $f] }
+    lappend cases [list \u0100abc a2] [list "" c] [list abc @2c]
+    difftest bs1 {d f} - {
+        set r [list [binary scan $d $f v1 v2 v3 v4 v5 v6]]
+        foreach n {v1 v2 v3 v4 v5 v6} {
+            if {[info exists $n]} { lappend r [set $n] } else { lappend r - }
+        }
+        return $r
+    } $cases
+} -result {}
+
+test binscan-1.2 {binary scan in a loop: computed cursor, the data also a target, locals kept on a short scan} -body {
+    set data [string repeat [binary format SuIuSu 513 70000 9] 50]
+    difftest bs2 {data} - {
+        set n [string length $data]; set pos 0; set sum 0; set a old
+        while {$pos + 6 <= $n} {
+            binary scan $data @${pos}SuIu a b
+            incr pos 6
+            set sum [expr {($sum + $a + $b) & 0xffffffff}]
+        }
+        set k [binary scan $data @${pos}SuIu a b]
+        binary scan $data a2 data
+        list $sum $k $a $b $data
+    } [list [list $data] [list abc]]
+} -result {}
+
+test binscan-1.3 {binary scan with a computed format: jt_binscan, no Tcl call; other forms still mirrored} -body {
+    tjit::proc ::bs3 {d {f cu}} { binary scan $d $f x; return $x } -module bs3
+    namespace eval ::bs4 { variable st }
+    tjit::proc ::bs4::f {d} { variable st; binary scan $d cu st(x); return $st(x) }
+    list [::bs3 A] [::bs4::f B] [string match *jt_binscan* [tjit::dump c ::bs3]] \
+        [string match *jt_call_ns* [tjit::dump c ::bs3]] [string match *jt_call_ns* [tjit::dump c ::bs4::f]]
+} -result {65 66 1 0 1}
+
+test binscan-2.1 {typed binary scan (format known when compiling): fields, short data, cursor, kinds of the targets} -body {
+    set d1 [binary format a3x2cSsIiWwRrQqfd abc 200 0x8001 0x8001 0xfffffffe 0xfffffffe \
+        -2 0x8000000000000001 1.5 -2.25 3.125 -0.5 0.75 2.5]
+    set cases {}
+    foreach n {0 1 2 3 5 6 8 10 14 18 26 34 38 42 50 58 62 66} {
+        lappend cases [list [string range $d1 0 $n-1] 3]
+    }
+    lappend cases [list $d1 -1] [list $d1 1000] [list $d1 0] [list \u0100 0]
+    difftest bs21 {d p:int} - {
+        set r {}
+        lappend r [binary scan $d a3x2cuSsIuiWwRrQqfd a b c e f g h i j k l m n o] \
+            [list $a [info exists b] [info exists o]]
+        foreach v {b c e f g h i j k l m n o} { if {[info exists $v]} { lappend r [set $v] } }
+        lappend r [binary scan $d cucscS x1 x2 x3 x4] [expr {[info exists x4] ? $x4 : "-"}]
+        lappend r [binary scan $d @${p}cu y] [expr {[info exists y] ? $y : "-"}]
+        lappend r [binary scan $d @${p}x2X1cu A* z1 z2] [expr {[info exists z2] ? $z2 : "-"}]
+        lappend r [binary scan $d A5C2a* q1 q2 q3] [expr {[info exists q3] ? [string length $q3] : "-"}]
+        lappend r [binary scan $d x*X3t3 tt] [binary scan $d " c  c " s1 s2]
+        set str x; append str [binary scan $d cu str] ;# obj target: boxed
+        set nm 1.5; binary scan $d cu nm; set nm [expr {$nm + 0}] ;# num target
+        lappend r $str $nm
+    } $cases
+} -result {}
+
+test binscan-2.4 {typed binary scan into int and double locals, position from an int local} -body {
+    set d1 [binary format cSIWRd -5 0x8001 0xfffffffe -2 1.5 2.5]
+    set cases {}
+    foreach n {0 1 3 7 15 19 27} { foreach p {0 1 2 -1 100} { lappend cases [list [string range $d1 0 $n-1] $p] } }
+    difftest bs24 {d p:int} - {
+        set r [binary scan $d cSuIWRd a b c e f g]
+        set t 0; set u 0.0
+        if {[info exists a]} { incr t $a }
+        if {[info exists b]} { incr t $b }
+        if {[info exists c]} { incr t $c }
+        if {[info exists e]} { incr t $e }
+        if {[info exists f]} { set u [expr {$u + $f}] }
+        if {[info exists g]} { set u [expr {$u + $g}] }
+        lappend r $t $u
+        if {[catch {binary scan $d @${p}x1cu h} k]} { lappend r err $k } else { lappend r $k }
+        if {[info exists h]} { lappend r [expr {$h * 2}] }
+        return $r
+    } $cases
+} -result {}
+
+test binscan-2.2 {typed binary scan: in-place and fallback cases, errors, dynamic names} -body {
+    difftest bs22 {d p:int} - {
+        set r {}
+        set p2 $p
+        lappend r [binary scan $d @${p2}cu p2] $p2 ;# the position is a target: generic
+        set dd $d; lappend r [binary scan $dd a2 dd] $dd ;# the data is a target: generic
+        lappend r [catch {binary scan $d @${p}c v} m] $m
+        binary scan $d cu w1 w2
+        foreach n {w1 w2} { lappend r [expr {[info exists $n] ? [set $n] : "-"}] }
+        return $r
+    } {{abcd 1} {abcd -3} {{} 0} {abcd 9}}
+} -result {}
+
+test binscan-2.3 {typed binary scan: no jt_binscan, no Tcl object for the fields} -body {
+    tjit::proc ::bs23 {d} {
+        set n [string length $d]; set pos 0; set s 0
+        while {$pos + 2 <= $n} { binary scan $d @${pos}Su v; incr s $v; incr pos 2 }
+        return $s
+    } -module bs23
+    list [::bs23 [binary format S* {1 2 3 513}]] [string match *jt_binscan* [tjit::dump c ::bs23]] \
+        [dict get [tjit::dump types ::bs23] variables]
+} -result {519 0 {d obj n int pos int s int v int}}
+
+test byref-1.1 {variables passed by name to procedures of the module that link them (upvar 1 $name v)} -body {
+    set helpers {
+        rd2 {dataVar posVar} { upvar 1 $dataVar data $posVar pos; binary scan $data @${pos}Su v; incr pos 2; return $v }
+        put {name val} { upvar $name x; set x $val }
+        app {lv sv} { upvar 1 $lv l $sv s; lappend l a b; append s xy; lappend l {*}{c d}; return [llength $l] }
+        clr {name} { upvar 1 $name v; set e [info exists v]; unset -nocomplain v; return $e }
+        fwd {posVar} { upvar 1 $posVar p; incr p 10; inner p; return $p }
+        inner {qVar} { upvar 1 $qVar q; incr q }
+        viaTcl {name} { upvar 1 $name v; lappend v z; ::brTcl v; regexp {(z)} $v -> v2; return $v }
+        arrset {name} { upvar 1 $name a; set a(k) 1; return [array size a] }
+        getv {name} { upvar 1 $name v; return $v }
+        twice {a b} { upvar 1 $a x $b y; set x 1; incr y; return [list $x $y] }
+    }
+    foreach {n a b} $helpers {
+        namespace eval ::dt::br1 [list tjit::proc $n $a $b]
+        namespace eval ::dt::br1::ref {}
+        proc ::dt::br1::ref::$n $a $b
+    }
+    proc ::brTcl {name} { upvar 1 $name v; lappend v fromTcl }
+    difftest br1 {d} - {
+        set pos 0; set r {}
+        lappend r [rd2 d pos] [rd2 d pos] $pos [catch {rd2 d pos} m] $m
+        put newv 5; lappend r $newv
+        set l {1}; set s ab; lappend r [app l s] $l $s
+        lappend r [clr s] [info exists s] [clr s]
+        set p 1; lappend r [fwd p] $p
+        set w {}; lappend r [viaTcl w] $w
+        set arr(z) 0; lappend r [arrset arr] [lsort [array get arr]]
+        put ::brg 7; lappend r $::brg
+        put nolocal 3
+        lappend r [catch {getv nothere} m] $m [catch {getv d2} m] $m
+        set q 5; lappend r [twice q q] $q
+        set t abc; lappend r [catch {inner t} m] $m $t
+        return $r
+    } [list [list [binary format SuSu 258 772]] {{}}]
+} -result {}
+
+test byref-1.2 {called from Tcl, the same procedures link by name; other modules and computed levels still refused} -body {
+    proc ::brT {} { set k 1; ::dt::br1::inner k; ::dt::br1::put j 2; list $k $j }
+    namespace eval ::br2 { tjit::proc user {} { set y 0; ::dt::br1::inner y; return $y } }
+    list [::brT] [catch {tjit::compile ::br2} m] [string match "*put it in the same module*" $m]
+} -result {{2 2} 1 1}
+
+test byref-1.3 {the caller's local is a slot: no Tcl variable, no mirrors in the generated C} -body {
+    namespace eval ::br3 {
+        tjit::proc bump {v} { upvar 1 $v x; incr x }
+        tjit::proc loop {n:int} { set c 0; for {set i 0} {$i < $n} {incr i} { bump c }; return $c }
+    }
+    list [::br3::loop 1000] [string match *jt_call_ns* [tjit::dump c ::br3::loop]] \
+        [string match *jt_refs* [tjit::dump c ::br3::loop]]
+} -result {1000 0 1}
+
+test narray-1.1 {native local arrays: element operations, int and string keys, errors, array subcommands, order} -body {
+    difftest na1 {n:int s} - {
+        set r {}
+        for {set i -3} {$i < $n} {incr i} { set a($i) [expr {$i * $i}] }
+        set a(01) x; set a($s) y; set a() empty
+        incr a(0) 5; incr a(new); incr a(new) -3
+        append a(str) ab; append a(str) cd; lappend a(l) 1; lappend a(l) {2 3}; lappend a(l) {*}{4 5}
+        lappend r [array size a] [array names a] [array get a *1*] [array names a -exact 01] \
+            [array names a -regexp {^-}] [lsort [array names a -glob {[0-2]}]]
+        lappend r $a(1) $a(01) $a(-3) [info exists a(99)] [info exists a(01)] [info exists a] [array exists a]
+        lappend r [catch {set a(99)} m] $m [catch {unset a(99)} m] $m [catch {incr a(str)} m] $m
+        set a(q) {a "}; lappend r [catch {lappend a(q) x} m] $m
+        unset a(1) a(-3); unset -nocomplain a(nope)
+        array unset a l*
+        lappend r [array size a] [array get a 0]
+        array set a {k1 v1 k2 v2 k1 v3}
+        lappend r [array get a k*] [catch {array set a {odd}} m] $m
+        set total 0
+        foreach k [array names a] { if {[string is integer -strict $a($k)]} { incr total $a($k) } }
+        lappend r $total
+        unset a
+        lappend r [info exists a] [array exists a] [array size a] [array names a] \
+            [catch {set a(1)} m] $m [catch {unset a(1)} m] $m [catch {unset a} m] $m
+        array set b {}
+        lappend r [array exists b] [array size b] [info exists b]
+        set c(x) 1; array unset c
+        lappend r [array exists c]
+        return $r
+    } {{5 k} {0 1} {12 -3} {3 {}}}
+} -result {}
+
+test narray-1.2 {native local arrays: one per call (recursion), not kept after an error, overflow} -body {
+    namespace eval ::dt::na2 {}
+    namespace eval ::dt::na2::ref {}
+    set body {
+        set a($n) $n
+        if {$n > 0} { set sub [rec [expr {$n - 1}]] } else { set sub {} }
+        list [array names a] $sub
+    }
+    namespace eval ::dt::na2 [list tjit::proc rec {n:int} $body]
+    proc ::dt::na2::ref::rec {n} $body
+    difftest na2 {n:int} - {
+        set r [list [rec $n]]
+        set a(x) 9223372036854775806
+        lappend r [incr a(x)] [catch {incr a(x) zz} m] $m $a(x)
+        return $r
+    } {3 0}
+} -result {}
+
+test narray-1.3 {native when never named; a Tcl array when passed by name or used whole} -body {
+    namespace eval ::na3 {
+        tjit::proc nat {} { set a(1) 2; array set a {3 4}; return [array get a] }
+        tjit::proc byname {} { set a(1) 2; parray_ a; return [array size a] }
+        tjit::proc whole {} { set a(1) 2; unset a; set a 5; return $a }
+        proc parray_ {n} { upvar 1 $n v; set v(z) 1 }
+    }
+    list [::na3::nat] [::na3::byname] [::na3::whole] \
+        [regexp -all {jt_na_\w+\(} [tjit::dump c ::na3::nat]] [regexp -all {jt_larray_new} [tjit::dump c ::na3::nat]]
+} -match glob -result {{1 2 3 4} 2 5 * 2}
+
+test vform-1.4 {value forms set variables that are no locals, read by computed names} -body {
+    difftest vf4 {s} - {
+        regexp {(\w)(\w)} $s -> x y
+        regsub -- {a} $s b z
+        binary scan $s a1 w
+        set r {}
+        foreach n {x y z w} { lappend r [expr {[info exists $n] ? [set $n] : "-"}] }
+        return $r
+    } {ab a {{}}}
+} -result {}
+
 test vptr-1.1 {links through the variable held: traces, unset and set again, relinked in a loop} -body {
     namespace eval ::vp { variable n 0; variable log {}; variable a 1; variable b 2 }
     trace add variable ::vp::n read {apply {args { lappend ::vp::log r }}}
@@ -429,5 +663,166 @@ test upvar-9.1 {upvar $name v, v only passed by name to a command: the command s
     proc ::upn_top {} { set r {}; ::upn::mid r; return $r }
     ::upn_top
 } -result {k1 1 k2 2}
+
+test dict-3.1 {dict unset: nested keys, an unset variable, a missing inner key, not a dict, a shared value} -body {
+    difftest dd31 {d k} - {
+        set e $d
+        dict unset d $k
+        dict unset n x
+        dict unset d b c
+        list $d $e $n
+    } {{{a 1 b {c 2 x 3}} a} {{a 1 b {c 2}} b} {{a 1} a} {{a 1 b {c 2}} zz} {{a 1 b 2} a} {{not a dict x} a} {{a 1 b 2 c} a}}
+} -result {}
+
+test dict-3.2 {dict unset of a missing inner key on an unset variable leaves it unset} -body {
+    difftest dd32 {} - {
+        catch {dict unset u a b} m
+        list $m [info exists u]
+    } {{}}
+} -result {}
+
+test dict-3.3 {dict update: missing keys, unset in the body, error, return and break in the body, the dict variable unset} -body {
+    difftest dd33 {d mode} - {
+        set r {}
+        foreach i {1 2} {
+            dict update d a x b y {
+                lappend r [info exists x] [info exists y]
+                if {[info exists x]} { incr x }
+                set y $i
+                switch -- $mode {
+                    unset { unset x }
+                    err { error "boom $i" }
+                    ret { return [list ret $r] }
+                    brk { break }
+                    kill { unset d }
+                }
+            }
+        }
+        list $r [expr {[info exists d] ? $d : "-"}] [info exists x] [info exists y]
+    } {{{a 1 b 2} -} {{} -} {{a 1} unset} {{a 1} err} {{a 1} ret} {{a 1} brk} {{a 1} kill} {{a 1 b} -} {{} -}}
+} -result {}
+
+test dict-3.4 {dict update: the dict variable unset at the start, a target that is the dict variable itself} -body {
+    difftest dd34 {n} - {
+        if {$n} { set d {a 1 d 2} }
+        set r [catch { dict update d a x d d { incr x } } m]
+        list $r $m [expr {[info exists d] ? $d : "-"}]
+    } {0 1}
+} -result {}
+
+test dict-3.5 {dict with: no path, a path, a missing path, error in the body, keys that are no locals} -body {
+    difftest dd35 {d path} - {
+        set r [catch {
+            dict with d {*}$path {
+                incr a
+                set b [expr {[info exists b] ? "$b+" : "new"}]
+                if {$a > 10} { error big }
+            }
+        } m]
+        list $r $m $d [info exists a] [expr {[info exists c] ? $c : "-"}]
+    } {{{a 1 b 2} {}} {{k {a 1 c 3}} k} {{k {a 1}} zz} {{a 20} {}} {{a 1 b} {}} {{k {a x}} k}}
+} -result {}
+
+test dict-3.6 {dict with without literal path words, nested, return from the body} -body {
+    difftest dd36 {d} - {
+        dict with d {
+            dict with inner {
+                set q [expr {$p * 2}]
+                if {$p == 0} { return zero }
+            }
+        }
+        list $d [info exists inner]
+    } {{{inner {p 1}}} {{inner {p 0}}} {{inner {p 3} z 1}}}
+} -result {}
+
+test dict-3.7 {dict merge, dict filter by key, value and script} -body {
+    difftest dd37 {d lim} - {
+        set m [dict merge $d {z 26}]
+        set k [dict filter $d key a* b]
+        set v [dict filter $d value {[0-2]}]
+        set n 0
+        set s [dict filter $d script {kk vv} { incr n; expr {$vv > $lim} }]
+        list $m $k $v $s $n $kk
+    } {{{a 1 ab 2 b 3} 1} {{} 0} {{a 1 b} 0} {{a x} 0}}
+} -result {}
+
+test dict-3.8 {dict set/unset/incr/lappend/append/update through upvar and global} -body {
+    both {variable g {k 1}} {n} {
+        upvar 1 $n d
+        variable g
+        dict set d x 1
+        dict incr d y 2
+        dict lappend d z q r
+        dict append d w s
+        dict unset d x
+        dict incr g k
+        dict update d y yy { incr yy 10 }
+        list $d $g
+    } {
+        {set ::cv {y 1}; %NS::f ::cv}
+        {unset -nocomplain ::cv; %NS::f ::cv}
+        {set ::cv {a b c}; %NS::f ::cv}
+        {array set ::ca {1 2}; %NS::f ::ca}
+        {set ::cv {y notint}; %NS::f ::cv}
+    }
+} -result {}
+
+test dict-3.9 {dict set through upvar keeps the value unshared: in place, and traces see each write} -body {
+    proc ::dt39_top {} {
+        set d {}
+        trace add variable d write {apply {{a b c} { incr ::dt39_n }}}
+        set ::dt39_n 0
+        ::dt39::f d 1000
+        list [dict size $d] $::dt39_n
+    }
+    namespace eval ::dt39 { tjit::proc f {n m} { upvar 1 $n d; for {set i 0} {$i < $m} {incr i} { dict set d k$i $i } } }
+    ::dt39_top
+} -result {1000 1000}
+
+test dict-3.10 {dict with: a key naming a linked variable, a qualified key, a key read by a computed name, an array} -body {
+    both {variable g 0; variable q 0} {d n} {
+        variable g
+        set r {}
+        if {[dict exists $d arr]} { set arr(1) 1 }
+        dict with d {
+            lappend r $g
+            if {[info exists x]} { lappend r [set $n] }
+            set g [expr {$g + 1}]
+        }
+        lappend r [catch { dict with d { } } m] $m
+        list $r $d $g [expr {[info exists ::dt310q] ? $::dt310q : "-"}] [unset -nocomplain ::dt310q]
+    } {
+        {%NS::f {g 5 x 7} x}
+        {%NS::f {g 1 x 2 y 3} y}
+        {%NS::f {g 1 ::dt310q 9} g}
+        {%NS::f {g 1 arr 2} g}
+        {%NS::f {g notint} g}
+    }
+} -result {}
+
+test dict-3.11 {dict with on a linked variable and on a qualified name} -body {
+    both {variable s {a 1 b 2}} {n} {
+        upvar 1 $n d
+        dict with d { incr a; set c new }
+        dict with %NS::s { incr b 10 }
+        list $d [set %NS::s]
+    } {
+        {set ::dv {a 1}; %NS::f ::dv}
+        {unset -nocomplain ::dv; %NS::f ::dv}
+    }
+} -result {}
+
+test incr-9.1 {incr of a string-kind local in place only when unshared: copies, stack values and dict values keep theirs} -body {
+    difftest in91 {s} - {
+        set d [dict create k $s]
+        dict with d {}
+        set a $k
+        set b $a
+        incr a
+        set l [list $a [incr a] $b]
+        incr k 10
+        lappend l $k $d [incr a -1] $a
+    } {5 -3 x}
+} -result {}
 
 cleanupTests

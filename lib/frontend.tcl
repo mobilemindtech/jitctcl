@@ -34,6 +34,8 @@ namespace eval ::tjit::frontend {
         expandStart expandStkTop invokeExpanded lmap_collect regexp strmap
         isEmpty jumpTableNum errorPrefixEq uplevel
         dictFirst dictNext dictIncrImm dictLappend dictAppend tailcall tailcallList
+        lappendListArray lappendListStk lappendListArrayStk
+        dictUnset verifyDict dictUpdateStart dictUpdateEnd dictExpand dictRecombineImm dictRecombineStk
     }
 }
 

@@ -288,7 +288,7 @@ as Tcl, or it fails loudly.**
   string map, lsort) runs at about interpreter speed, sometimes a little
   slower when it passes variables by name in a loop.
 - **Missing pieces.** These include integers beyond 64 bits (an overflow
-  error instead of Tcl's bignums), `dict update`/`dict with`, `vwait` and
+  error instead of Tcl's bignums), `vwait` and
   `trace` on locals, source-level debugging of compiled code (gdb sees no
   line information; `errorInfo` and `perf` profiles do name the Tcl
   commands and procedures), and an MSVC build on Windows (MinGW-w64 works).
