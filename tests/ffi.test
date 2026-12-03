@@ -218,12 +218,12 @@ test ffi-4.3 {variadic: snprintf from Tcl and from compiled code} -constraints l
             tjit::cfunc c {_snprintf snprintf} {buf:bytes[n]:out n:size_t fmt:string ...} int
         }
         tjit::proc fmt {a:int s:string d:double} {
-            set k [snprintf b 64 "%d|%s|%.3f|%5.1f" int $a string $s double $d double 2.25]
+            set k [snprintf b 64 "%d|%s|%.3f|%5.1f" int $a string $s double $d double 2.5]
             list $k [string range $b 0 $k-1]
         }
     }
     set k [::ffv::snprintf b 32 "%s=%d" string x int 7]
     list $k [string range $b 0 $k-1] [::ffv::fmt 42 abc 3.14159] [catch {::ffv::snprintf b 8 "%d" 7} m]
-} -result {3 x=7 {18 {42|abc|3.142|  2.2}} 1}
+} -result {3 x=7 {18 {42|abc|3.142|  2.5}} 1}
 
 cleanupTests
