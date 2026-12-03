@@ -199,8 +199,8 @@ package (a C extension):
 
 | | tjit + `tjit::cfunc` | sqlite3 package | speedup |
 |---|---:|---:|---:|
-| insert | 209 ms | 528 ms | **2.5x** |
-| select and sum | 66 ms | 284 ms | **4.3x** |
+| insert | 207 ms | 505 ms | **2.4x** |
+| select and sum | 67 ms | 259 ms | **3.9x** |
 
 The time left is SQLite's own: the loop around it is native code, the
 values go to SQLite without being converted to Tcl objects, and a pointer
