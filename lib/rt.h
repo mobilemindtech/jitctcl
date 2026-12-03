@@ -363,6 +363,11 @@ JT_FN int jt_tail_eval(Tcl_Interp *interp, Tcl_Obj *cmd, int nr);
 JT_FN int jt_logcmd(Tcl_Interp *interp, const char *cmd, Tcl_Size len, int line);
 JT_FN int jt_tailcall_list(Tcl_Interp *interp, Tcl_Obj **pend, Tcl_Obj *l);
 JT_FN void *jt_cmd_proc(Tcl_Interp *interp, Tcl_Obj *name);
+/* FFI (tjit::cfunc, design.md §44) */
+JT_FN Tcl_Obj *jt_ffi_ptrobj(void *p, const char *tag);
+JT_FN int jt_ffi_ptr(Tcl_Interp *interp, Tcl_Obj *o, const char *tag, void **p);
+JT_FN int jt_ffi_range(Tcl_Interp *interp, Tcl_WideInt v, const char *ctype);
+JT_FN Tcl_Obj *jt_ffi_str(const char *s);
 /* local arrays: a private Tcl array per call */
 JT_FN Tcl_Obj *jt_larray_new(const char *name);
 JT_FN void jt_larray_free(Tcl_Interp *interp, Tcl_Obj *n);

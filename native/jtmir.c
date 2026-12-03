@@ -11,6 +11,8 @@
  *   jtmir::info                      {units N peepholes N}
  *   jtmir::memtime script ?count?    time plus allocations (tjit::memtime)
  *   jtmir::perfmap ?bool?            write /tmp/perf-PID.map (Linux perf)
+ *   jtmir::dlopen path               load a shared library -> handle (FFI)
+ *   jtmir::dlsym handle name         address of a symbol in it (FFI)
  *
  * A unit is one MIR context: the compiled module and its machine code. It
  * lives while its handle or any command bound to it exists; the last
@@ -36,6 +38,8 @@
 #if !defined(_WIN32)
 #include <dlfcn.h>
 #include <unistd.h>
+#else
+#include <windows.h>
 #endif
 
 /* a FILE whose output ends up in a malloc'd buffer: open_memstream, or a
@@ -111,6 +115,7 @@ typedef struct {
     size_t wn, wcap;
     const unsigned char *rb;    /* binary MIR being read (-mir) */
     size_t rn, rpos;
+    Tcl_Obj *externs;           /* name -> address of the current link (-externs) */
 } ThreadState;
 static Tcl_ThreadDataKey stateKey;
 static ThreadState *State(void) {
@@ -130,6 +135,15 @@ static MIR_NO_RETURN void OnMirError(MIR_error_type_t type, const char *fmt, ...
 static void *Resolve(const char *name) {
     Tcl_HashEntry *e = Tcl_FindHashEntry(&syms, name);
     if (e) return Tcl_GetHashValue(e);
+    if (State()->externs) {
+        /* C functions of other libraries (tjit::cfunc): addresses from dlsym */
+        Tcl_Obj *k = Tcl_NewStringObj(name, -1), *v = NULL;
+        Tcl_WideInt a;
+        Tcl_IncrRefCount(k);
+        Tcl_DictObjGet(NULL, State()->externs, k, &v);
+        Tcl_DecrRefCount(k);
+        if (v && Tcl_GetWideIntFromObj(NULL, v, &a) == TCL_OK) return (void *)(intptr_t)a;
+    }
     if (State()->missing) Tcl_ListObjAppendElement(NULL, State()->missing, Tcl_NewStringObj(name, -1));
     return NULL;
 }
@@ -394,7 +408,8 @@ static int MirReader(MIR_context_t ctx) {
  * mirOut, the binary MIR of the compiled C (after the peephole) is returned
  * there, for a cache */
 static MIR_context_t Compile(Tcl_Interp *interp, const char *code, Tcl_Size mirLen, Tcl_Obj **mirOut,
-                             int level, int lazy, int peephole, int big, long *peepholes, Tcl_Obj *names) {
+                             int level, int lazy, int peephole, int big, long *peepholes, Tcl_Obj *names,
+                             Tcl_Obj *externs) {
     ThreadState *ts = State();
     jmp_buf saved;
     MIR_context_t ctx;
@@ -476,7 +491,9 @@ loaded:
     phase = 1;
     ts->missing = Tcl_NewListObj(0, NULL);
     Tcl_IncrRefCount(ts->missing);
+    ts->externs = externs;
     MIR_link(ctx, lazy ? LazySized : EagerSized, Resolve);
+    ts->externs = NULL;
     Tcl_DecrRefCount(ts->missing);
     ts->missing = NULL;
     memcpy(ts->jmp, saved, sizeof saved);
@@ -495,7 +512,7 @@ static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const obj
     MIR_context_t ctx;
     Unit *u;
     char handle[32];
-    Tcl_Obj *mirVar = NULL, *mirOut = NULL, *names = NULL;
+    Tcl_Obj *mirVar = NULL, *mirOut = NULL, *names = NULL, *externs = NULL;
     const char *code;
     Tcl_Size mirLen = -1;
     if (objc < 2 || objc % 2) {
@@ -509,8 +526,9 @@ static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const obj
                  : strcmp(o, "-mir") == 0 ? &mir : NULL;
         if (strcmp(o, "-mirout") == 0) { mirVar = objv[i+1]; continue; }
         if (strcmp(o, "-names") == 0) { names = objv[i+1]; continue; }
+        if (strcmp(o, "-externs") == 0) { externs = objv[i+1]; continue; }
         if (!dst) {
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad option \"%s\": must be -O, -lazy, -peephole, -big, -mir, -mirout or -names", o));
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad option \"%s\": must be -O, -lazy, -peephole, -big, -mir, -mirout, -names or -externs", o));
             return TCL_ERROR;
         }
         if ((dst == &level || dst == &big ? Tcl_GetIntFromObj(interp, objv[i+1], dst)
@@ -527,7 +545,7 @@ static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const obj
     } else {
         code = Tcl_GetString(objv[1]);
     }
-    ctx = Compile(interp, code, mirLen, mirVar && !mir ? &mirOut : NULL, level, lazy, peephole, big, &d->peepholes, names);
+    ctx = Compile(interp, code, mirLen, mirVar && !mir ? &mirOut : NULL, level, lazy, peephole, big, &d->peepholes, names, externs);
     if (!ctx) return TCL_ERROR;
     if (mirOut && !Tcl_ObjSetVar2(interp, mirVar, NULL, mirOut, TCL_LEAVE_ERR_MSG)) {
         Tcl_DecrRefCount(mirOut);
@@ -636,6 +654,49 @@ static int DumpCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
     free(out);
     MIR_finish(ctx);
     memcpy(ts->jmp, saved, sizeof saved);
+    return TCL_OK;
+}
+
+/* FFI: shared libraries and their symbols.  Handles and addresses are
+ * plain integers; libraries stay loaded for the life of the process */
+static int DlopenCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    void *h;
+    (void)cd;
+    if (objc != 2) { Tcl_WrongNumArgs(interp, 1, objv, "path"); return TCL_ERROR; }
+#if defined(_WIN32)
+    h = (void *)LoadLibraryA(Tcl_GetString(objv[1]));
+    if (!h) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("couldn't load library \"%s\": error %lu",
+                                               Tcl_GetString(objv[1]), (unsigned long)GetLastError()));
+        return TCL_ERROR;
+    }
+#else
+    h = dlopen(Tcl_GetString(objv[1]), RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("couldn't load library \"%s\": %s", Tcl_GetString(objv[1]), dlerror()));
+        return TCL_ERROR;
+    }
+#endif
+    Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)(intptr_t)h));
+    return TCL_OK;
+}
+
+static int DlsymCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    Tcl_WideInt h;
+    void *a;
+    (void)cd;
+    if (objc != 3) { Tcl_WrongNumArgs(interp, 1, objv, "handle name"); return TCL_ERROR; }
+    if (Tcl_GetWideIntFromObj(interp, objv[1], &h) != TCL_OK) return TCL_ERROR;
+#if defined(_WIN32)
+    a = (void *)GetProcAddress((HMODULE)(intptr_t)h, Tcl_GetString(objv[2]));
+#else
+    a = dlsym((void *)(intptr_t)h, Tcl_GetString(objv[2]));
+#endif
+    if (!a) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("symbol \"%s\" not found", Tcl_GetString(objv[2])));
+        return TCL_ERROR;
+    }
+    Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)(intptr_t)a));
     return TCL_OK;
 }
 
@@ -772,5 +833,7 @@ DLLEXPORT int Jtmir_Init(Tcl_Interp *interp) {
 #endif
     Tcl_CreateObjCommand(interp, "::jtmir::memtime", MemTimeCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::perfmap", PerfMapCmd, NULL, NULL);
+    Tcl_CreateObjCommand(interp, "::jtmir::dlopen", DlopenCmd, NULL, NULL);
+    Tcl_CreateObjCommand(interp, "::jtmir::dlsym", DlsymCmd, NULL, NULL);
     return Tcl_PkgProvide(interp, PACKAGE_NAME, PACKAGE_VERSION);
 }

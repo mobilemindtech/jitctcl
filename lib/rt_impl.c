@@ -9,6 +9,7 @@
 #endif
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 /* integer power; status 0 ok, 1 overflow, 2 zero to negative power */
 JT_FN Tcl_WideInt jt_ipow(Tcl_WideInt a, Tcl_WideInt b, int *st) {
@@ -1193,6 +1194,46 @@ JT_FN void *jt_cmd_proc(Tcl_Interp *interp, Tcl_Obj *name) {
     Tcl_CmdInfo info;
     if (!tok || !Tcl_GetCommandInfoFromToken(tok, &info)) return NULL;
     return (void *)info.objProc;
+}
+
+/* FFI.  A C pointer as a Tcl value: "0xADDR^TAG" ("NULL" for none); a
+ * parameter declared pointer.TAG takes NULL or a pointer of that tag,
+ * pointer any pointer.  No registry: a pointer value is trusted (phase 1) */
+JT_FN Tcl_Obj *jt_ffi_ptrobj(void *p, const char *tag) {
+    if (!p) return Tcl_NewStringObj("NULL", 4);
+    return Tcl_ObjPrintf("0x%llx^%s", (unsigned long long)(uintptr_t)p, tag);
+}
+
+JT_FN int jt_ffi_ptr(Tcl_Interp *interp, Tcl_Obj *o, const char *tag, void **p) {
+    const char *s = Tcl_GetString(o), *t;
+    char *end;
+    unsigned long long a;
+    if (strcmp(s, "NULL") == 0 || s[0] == 0) { *p = NULL; return TCL_OK; }
+    if (s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) goto bad;
+    a = strtoull(s + 2, &end, 16);
+    if (end == s + 2 || (*end != 0 && *end != '^')) goto bad;
+    t = *end == '^' ? end + 1 : "";
+    if (tag[0] && strcmp(t, tag) != 0) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("expected pointer to %s, got \"%s\"", tag, s));
+        Tcl_SetErrorCode(interp, "TJIT", "FFI", "POINTERTYPE", (char *)NULL);
+        return TCL_ERROR;
+    }
+    *p = (void *)(uintptr_t)a;
+    return TCL_OK;
+bad:
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("expected pointer but got \"%s\"", s));
+    Tcl_SetErrorCode(interp, "TJIT", "FFI", "POINTER", (char *)NULL);
+    return TCL_ERROR;
+}
+
+JT_FN int jt_ffi_range(Tcl_Interp *interp, Tcl_WideInt v, const char *ctype) {
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("integer value %lld out of range for C type %s", (long long)v, ctype));
+    Tcl_SetErrorCode(interp, "TJIT", "FFI", "RANGE", (char *)NULL);
+    return TCL_ERROR;
+}
+
+JT_FN Tcl_Obj *jt_ffi_str(const char *s) {
+    return Tcl_NewStringObj(s ? s : "", -1);
 }
 
 /* local arrays (larray): a private Tcl array per call, in ::tjit::la */

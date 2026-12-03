@@ -1909,3 +1909,48 @@ Deixados para depois da 0.1, por ordem de impacto:
    no backend jitc (o `bind` dele não é NR).
 6. Expressões regulares compiladas: csv e json gastam o tempo no motor de
    regex do Tcl.
+
+## 44. FFI: funções C de outras bibliotecas (fase 1)
+
+`tjit::clib NOME CAMINHOS` carrega uma biblioteca (`jtmir::dlopen`:
+`dlopen`, ou `LoadLibrary` no Windows; o handle é um inteiro).
+`tjit::cfunc LIB CNOME|{CNOME TCLNOME} PARAMS ?RET?` declara uma função
+(`lib/ffi.tcl`): pega o endereço (`jtmir::dlsym`), dá a ela um id e um
+símbolo `jtf_<id>`, e registra em `byName` o nome qualificado do comando e
+`::tjit::ffi::f<id>`.
+
+- **Chamada direta.** O `resolve` da análise olha `byName` antes do
+  registro de procs: o comando vira `{ffi id}`. A análise tipa os
+  argumentos pela declaração (inteiros: `needNum`, double recusado; string,
+  bytes e ponteiros: `needStr`), põe o resultado na pilha (`int`, `double`,
+  `obj`, ou `obj text ""` para void) e trata as saídas: o argumento tem de
+  ser o nome literal de uma local (não ligada); a local vira `obj`
+  atribuída. O codegen (`FfiC`) converte: inteiros com checagem de faixa
+  portátil (`(Tcl_WideInt)(T)v != v`, e `v < 0` para sem sinal: sem
+  constantes de largura por plataforma), `Tcl_GetStringFromObj`,
+  `Tcl_GetBytesFromObj`, `jt_ffi_ptr`; saídas num temporário do tipo C
+  (`&_fo<j>`), postas na local com `JT_OSET` depois da chamada; um
+  resultado sem sinal acima de `INT64_MAX` é `E_ovf`. O módulo ganha os
+  protótipos `extern RET jtf_<id>(...)` das funções que usa.
+- **O comando Tcl** é um `tjit::proc` gerado, com os parâmetros tipados pela
+  declaração (`int`, `double`, `string`, `bytes`; ponteiros sem tipo) e o
+  corpo `::tjit::ffi::f<id> $a $b ...`: a entrada converte, o corpo é a
+  chamada direta. Saídas: `upvar 1 $nome __out_nome`, a chamada com uma
+  local temporária, depois a atribuição pelo link.
+- **Ligação.** `jtmir::compile -externs {jtf_<id> endereço ...}`: o
+  `Resolve` do MIR procura ali depois da tabela fixa. Os endereços mudam a
+  cada processo: a chave do cache leva as declarações sem eles
+  (`ffi::Signature`), e o MIR do cache é ligado com os endereços atuais.
+- **Ponteiros** são `0xADDR^TAG` (como no pacote cffi): `pointer.TAG`
+  confere a tag; `pointer` aceita qualquer um e `NULL`. Sem registro de
+  ponteiros válidos nesta fase.
+- **jitc**: o módulo que chama funções C é recusado (a ligação dos
+  símbolos é do jtmir).
+
+SQLite (`bench/sqlite.tcl`, 200 mil linhas em memória, transação): insert
+243 ms contra 520 ms do pacote sqlite3 (2,1x), select 115 contra 268 ms
+(2,3x); o que sobra é o próprio SQLite.
+
+Fases seguintes: structs (declaradas em C, layout pelo c2mir), arrays,
+buffers de saída, callbacks (trampolins em C gerados), variádicas,
+registro de ponteiros.

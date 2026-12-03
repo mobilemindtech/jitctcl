@@ -1,6 +1,6 @@
 # Command reference
 
-All commands are in the `::jit` namespace, which exports them.
+All commands are in the `::tjit` namespace, which exports them.
 
 ## tjit::proc
 
@@ -129,6 +129,16 @@ in `allocs`; their strings and list storage are. The allocation keys need
 Tcl's threaded allocator (the default build on Linux and macOS); without
 it, and on Windows, only `us` is returned. `malloc` is glibc only.
 `tjit::memtime` comes with the `mir` backend's library.
+
+## tjit::clib, tjit::cfunc
+
+```
+tjit::clib name paths
+tjit::cfunc lib cname|{cname tclname} params ?result?
+```
+
+Load a shared library and declare its C functions as commands, called
+directly from compiled code. See [Calling C libraries](ffi.md).
 
 ## Environment variables
 

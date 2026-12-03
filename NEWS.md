@@ -16,6 +16,14 @@ changed:
 
 The `jitc` backend (the third-party package) keeps its name.
 
+New: **calling C libraries** without glue code. `tjit::clib` loads a shared
+library; `tjit::cfunc` declares a C function with typed parameters (integers
+range-checked, doubles, strings, byte arrays, tagged pointers, outputs) as a
+command, and `tjit::proc`s call it directly in C. SQLite from compiled code
+runs 2.1–2.3x faster than through Tcl's own sqlite3 package
+(`bench/sqlite.tcl`). Structures, callbacks and variadic functions are not
+supported yet.
+
 ## 0.1 — first release (as jitc::tcl)
 
 tjit compiles a typed subset of Tcl 9 procedures to native code through

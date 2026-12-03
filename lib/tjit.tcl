@@ -41,13 +41,13 @@ namespace eval ::tjit {
     variable cacheStats {hits 0 misses 0}
 }
 
-foreach f {signature frontend analyze codegen} {
+foreach f {signature frontend analyze codegen ffi} {
     source [file join $::tjit::dir $f.tcl]
 }
 
 namespace eval ::tjit::la {}   ;# private arrays of local arrays (§23)
-namespace eval ::jit {
-    namespace export proc compile dump configure report tcl cache
+namespace eval ::tjit {
+    namespace export proc compile dump configure report tcl cache memtime clib cfunc
 }
 
 proc ::tjit::proc {name arglist args} {
@@ -302,6 +302,9 @@ proc ::tjit::CompileModule {module} {
         # kept for inspection (tjit::dump, failed compilations)
         dict set modules $module csrc $csrc
         # compile (and resolve every entry point) before replacing any command
+        if {$backend ne "mir" && [string match {*extern * jtf_*} $csrc]} {
+            return -code error -errorcode {TJIT FFI BACKEND} "module $module calls C functions (tjit::cfunc): needs the mir backend"
+        }
         if {$backend eq "mir"} {
             # names of the C functions, for profilers (tjit::configure -perfmap)
             set names {}
@@ -316,10 +319,10 @@ proc ::tjit::CompileModule {module} {
             set h ""
             if {$entry ne "" && [dict get $entry mir] ne ""} {
                 # binary MIR from the cache: no C compiler
-                catch {set h [jtmir::compile [dict get $entry mir] -mir 1 -O $level -names $names]}
+                catch {set h [jtmir::compile [dict get $entry mir] -mir 1 -O $level -names $names -externs [ffi::Externs]]}
             }
             if {$h eq ""} {
-                set h [jtmir::compile [dict get $cdef code] -O $level -mirout mir -names $names]
+                set h [jtmir::compile [dict get $cdef code] -O $level -mirout mir -names $names -externs [ffi::Externs]]
                 # a new entry, or one whose MIR did not load (rewritten)
                 set deps [expr {$entry eq "" ? $analyze::deps : [dict get $entry deps]}]
                 CachePut $key [dict create deps $deps infos $infos csrc $csrc mir $mir]
@@ -399,7 +402,7 @@ proc ::tjit::CacheKey {module procs} {
         lappend ps $fq [dict get $P sig] [dict get $P bc] [dict get $P ns] [dict get $P idx]
     }
     list tjit-cache 1 [Fingerprint] [info patchlevel] [dict get $config -backend] \
-        [dict get $config -opt] $module $ps
+        [dict get $config -opt] $module $ps [ffi::Signature]
 }
 proc ::tjit::CacheName {key} {
     set k [encoding convertto utf-8 $key]

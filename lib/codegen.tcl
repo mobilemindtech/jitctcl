@@ -1313,6 +1313,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 append c [Hz $pc [lmap av $argv {OE {*}$av}]]
                 switch -- [lindex $res 0] {
                     mathfunc { append c [Mathfunc [lindex $res 1] $argv $base] }
+                    ffi { append c [FfiC $res $argv $base] }
                     call { append c [Call [lindex $res 1] $argv $base $infos $procs] }
                     xcall - escape {
                         if {[lindex $res 0] eq "escape" && [lindex $res 2 0] eq "cmd"} {
@@ -1327,7 +1328,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                         append c [Escape $res $base "" $argv [dict get $P ns] [list $base [lindex $stack $base]]]
                     }
                 }
-                append c [expr {[lindex $res 0] eq "mathfunc" ? [RefreshFor] : [RefreshAll]}]
+                append c [expr {[lindex $res 0] in {mathfunc ffi} ? [RefreshFor] : [RefreshAll]}]
             }
             invokeReplace {
                 # {word0 .. wordN-1 cmd}: the first M words are replaced by cmd
@@ -1652,6 +1653,107 @@ proc ::tjit::codegen::HasTail {info idx procs} {
         return 1
     }
     return 0
+}
+
+# A call of a C function declared with tjit::cfunc (§44): the arguments
+# converted to the C types (integers range-checked), outputs through
+# temporaries put in their locals after the call, the result typed.
+proc ::tjit::codegen::FfiC {res argv base} {
+    variable ffiUsed
+    lassign $res - id outs
+    dict set ffiUsed $id 1
+    set f [dict get $::tjit::ffi::funcs $id]
+    set pre ""; set post ""; set cargs {}; set after ""
+    set j 0; set oi 0
+    foreach av $argv p [dict get $f params] {
+        lassign $av kk v
+        set ct [dict get $p ctype]
+        if {[dict get $p out]} {
+            append pre "$ct _fo$j = 0; "
+            lappend cargs "&_fo$j"
+            set lv [lindex $outs $oi]; incr oi
+            if {$lv >= 0} {
+                set box [switch -- [dict get $p kind] {
+                    int { set _ "Tcl_NewWideIntObj((Tcl_WideInt)_fo$j)" }
+                    double { set _ "Tcl_NewDoubleObj((double)_fo$j)" }
+                    pointer { set _ "jt_ffi_ptrobj(_fo$j, [cstr [dict get $p tag]])" }
+                }]
+                append after " JT_OSET(v$lv, $box);[RefreshVar $lv]"
+            }
+            incr j
+            continue
+        }
+        switch -- [dict get $p kind] {
+            int - double {
+                set dt [expr {[dict get $p kind] eq "int" ? "int" : "double"}]
+                set a _fa$j
+                if {[K $v] in {num obj char}} {
+                    if {[K $v] eq "num"} {
+                        lassign [NumSlot $kk] nt ni nd
+                        if {$dt eq "int"} {
+                            append pre "Tcl_WideInt $a; if (jt_num_int(interp, $nt, $ni, $nd, &$a) != TCL_OK) goto [label E_out]; "
+                        } else {
+                            append pre "double $a = [AsDouble $nt $ni $nd]; "
+                        }
+                    } else {
+                        lassign [Obj $kk $v] p1 o p2
+                        if {$dt eq "int"} {
+                            append pre "${p1}Tcl_WideInt $a; int _r$j = Tcl_GetWideIntFromObj(interp, $o, &$a);$p2 if (_r$j != TCL_OK) goto [label E_out]; "
+                        } else {
+                            append pre "${p1}double $a; int _r$j = Tcl_GetDoubleFromObj(interp, $o, &$a);$p2 if (_r$j != TCL_OK) goto [label E_out]; "
+                        }
+                    }
+                } else {
+                    append pre "[expr {$dt eq "int" ? "Tcl_WideInt" : "double"}] $a = [coerce [E $kk $v] [K $v] $dt]; "
+                }
+                if {$dt eq "int"} {
+                    # the value must fit the C type (unsigned: not negative)
+                    set neg [expr {[string match unsigned* $ct] || $ct eq "size_t" ? "$a < 0 || " : ""}]
+                    append pre "if (${neg}(Tcl_WideInt)($ct)$a != $a) \{ jt_ffi_range(interp, $a, [cstr $ct]); goto [label E_out]; \} "
+                }
+                lappend cargs "($ct)$a"
+            }
+            string {
+                lassign [Obj $kk $v] p1 o p2
+                append pre $p1; append post $p2
+                lappend cargs "Tcl_GetStringFromObj($o, NULL)"
+            }
+            bytes {
+                lassign [Obj $kk $v] p1 o p2
+                append pre "${p1}const unsigned char *_fb$j = Tcl_GetBytesFromObj(interp, $o, NULL); if (!_fb$j) \{$p2 goto [label E_out]; \} "
+                append post $p2
+                lappend cargs "_fb$j"
+            }
+            pointer {
+                lassign [Obj $kk $v] p1 o p2
+                append pre "${p1}void *_fp$j; if (jt_ffi_ptr(interp, $o, [cstr [dict get $p tag]], &_fp$j) != TCL_OK) \{$p2 goto [label E_out]; \} "
+                append post $p2
+                lappend cargs "_fp$j"
+            }
+        }
+        incr j
+    }
+    set call "jtf_$id\([::join $cargs {, }])"
+    set rt [dict get $f ret]
+    set c "  \{ $pre\n"
+    set dl {}
+    foreach av $argv { lappend dl {*}$av }
+    switch -- [dict get $rt kind] {
+        void { append c "    $call;$post$after[Drops $dl]\n" }
+        int {
+            append c "    [dict get $rt ctype] _fr = $call;$post$after[Drops $dl]\n"
+            if {[string match unsigned* [dict get $rt ctype]] || [dict get $rt ctype] eq "size_t"} {
+                # an unsigned 64-bit result above the largest Tcl_WideInt
+                append c "    if ((unsigned long long)_fr > 9223372036854775807ULL) goto [label E_ovf];\n"
+            }
+            append c "    [slot $base int] = (Tcl_WideInt)_fr;\n"
+        }
+        double { append c "    [slot $base double] = (double)$call;$post$after[Drops $dl]\n" }
+        string { append c "    \{ Tcl_Obj *_z = jt_ffi_str($call); Tcl_IncrRefCount(_z);$post$after[Drops $dl] [slot $base obj] = _z; \}\n" }
+        pointer { append c "    \{ Tcl_Obj *_z = jt_ffi_ptrobj($call, [cstr [dict get $rt tag]]); Tcl_IncrRefCount(_z);$post$after[Drops $dl] [slot $base obj] = _z; \}\n" }
+    }
+    append c "  \}\n"
+    return $c
 }
 
 # a code other than ok in rcv, out of any catch: what the procedure
@@ -2858,6 +2960,7 @@ proc ::tjit::codegen::module {procs infos} {
     append c "\n"
     set bodies ""
     variable deferIdx {}
+    variable ffiUsed {}
     dict for {fq P} $procs {
         set i [dict get $P idx]
         append bodies "/* ---- $fq ---- */\n"
@@ -2881,6 +2984,12 @@ proc ::tjit::codegen::module {procs infos} {
         set fwd "static int jt_tramp(Tcl_Interp *interp, int nr);\n"
         foreach i $deferIdx { append fwd "int JTC$i\(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]);\n" }
         set bodies "$fwd$bodies"
+    }
+    # C functions called (tjit::cfunc): their prototypes
+    if {[dict size $ffiUsed]} {
+        set protos ""
+        foreach id [lsort -integer [dict keys $ffiUsed]] { append protos [::tjit::ffi::Proto $id] "\n" }
+        set bodies "$protos\n$bodies"
     }
     # literal table (filled while generating the bodies)
     set nl [dict size $lits]

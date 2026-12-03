@@ -464,6 +464,8 @@ proc ::tjit::analyze::resolve {P pc name registry argv} {
         if {[lindex $cands 0] eq [lindex $cands 1]} { set cands [lrange $cands 0 0] }
     }
     foreach c $cands {
+        # a C function (tjit::cfunc): called directly
+        if {[dict exists $::tjit::ffi::byName $c]} { return [list ffi [dict get $::tjit::ffi::byName $c]] }
         # what the resolution saw, for the compile cache to check later
         variable deps
         dict set deps $c [::tjit::DepState $c]
@@ -1391,6 +1393,50 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                 switch -- [lindex $res 0] {
                     upvarStk - builtin { }
                     mathfunc { lappend stack [mathfunc $P $pc [lindex $res 1] [lrange $words 1 end]] }
+                    ffi {
+                        # a C function: the arguments typed by its declaration;
+                        # outputs are literal local names, set after the call
+                        set ffF [dict get $::tjit::ffi::funcs [lindex $res 1]]
+                        set ffPs [dict get $ffF params]
+                        set ffArgv [lrange $words 1 end]
+                        set ffCn [dict get $ffF cname]
+                        if {[llength $ffArgv] != [llength $ffPs]} {
+                            Err $P $pc "wrong # args in call to C function $ffCn (expected [llength $ffPs], got [llength $ffArgv])"
+                        }
+                        set ffNames [lmap x [dict get $P bc vars] {dict get $x name}]
+                        set ffOuts {}
+                        foreach ffW $ffArgv ffP $ffPs {
+                            set ffWhat "argument \"[dict get $ffP name]\" of C function $ffCn"
+                            if {[dict get $ffP out]} {
+                                if {![HasA $ffW text] || [string match *::* [A $ffW text]] || [string match *(* [A $ffW text]]} {
+                                    Err $P $pc "$ffWhat is an output: give a local variable name"
+                                }
+                                set ffV [lsearch -exact $ffNames [A $ffW text]]
+                                if {$ffV >= 0 && [dict get $localT $ffV] in {link larray}} {
+                                    Err $P $pc "$ffWhat is an output: give a local variable, not a linked one"
+                                }
+                                lappend ffOuts $ffV
+                                if {$ffV >= 0} {
+                                    SetVar $P $pc localT changed $ffV obj
+                                    dict set assigned $ffV 1
+                                    set stack [unalias $stack $ffV]
+                                }
+                                continue
+                            }
+                            switch -- [dict get $ffP kind] {
+                                int { if {[needNum $P $pc $ffW $ffWhat] eq "double"} { Err $P $pc "$ffWhat is an integer, got double" } }
+                                double { needNum $P $pc $ffW $ffWhat }
+                                default { needStr $P $pc $ffW $ffWhat }
+                            }
+                        }
+                        dict set calls $pc [list ffi [lindex $res 1] $ffOuts]
+                        switch -- [dict get $ffF ret kind] {
+                            int { lappend stack [V int] }
+                            double { lappend stack [V double] }
+                            void { lappend stack [V obj text ""] }
+                            default { lappend stack [V obj] }
+                        }
+                    }
                     call {
                         set tgt [Specialize [lindex $res 1] [lrange $words 1 end] $registry]
                         if {$tgt ne [lindex $res 1]} { dict set calls $pc [list call $tgt] }

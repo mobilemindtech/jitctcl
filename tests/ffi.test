@@ -1,0 +1,110 @@
+# ffi.test -- C functions of other libraries: tjit::clib, tjit::cfunc
+source [file join [file dirname [file normalize [info script]]] common.tcl]
+
+testConstraint mirBackend [expr {[dict get $::tjit::config -backend] eq "mir"}]
+# the C library and libm of this platform
+set libc {libc.so.6 libc.so libSystem.B.dylib /usr/lib/libSystem.B.dylib msvcrt.dll}
+set libm {libm.so.6 libm.so libSystem.B.dylib /usr/lib/libSystem.B.dylib msvcrt.dll}
+testConstraint libc [expr {[testConstraint mirBackend] && ![catch {tjit::clib c $libc}]}]
+testConstraint libm [expr {[testConstraint mirBackend] && ![catch {tjit::clib m $libm}]}]
+testConstraint sqlite [expr {[testConstraint mirBackend] && ![catch {
+    tjit::clib sqlite3 {libsqlite3.so.0 libsqlite3.so libsqlite3.dylib /usr/lib/libsqlite3.dylib sqlite3.dll libsqlite3-0.dll}
+}]}]
+
+test ffi-1.1 {integers and strings, from Tcl and from a compiled procedure} -constraints libc -body {
+    namespace eval ::ffc {
+        tjit::cfunc c strlen {s:string} size_t
+        tjit::cfunc c abs {x:int} int
+        tjit::cfunc c {labs labs64} {x:long} long
+        tjit::proc both {s:string n:int} { list [strlen $s] [abs $n] [labs64 [expr {-$n}]] }
+    }
+    list [::ffc::strlen "héllo"] [::ffc::abs -5] [::ffc::both abc -7] \
+        [dict get [tjit::report ::ffc::both] escapes]
+} -result {6 5 {3 7 7} 0}
+
+test ffi-1.2 {integer range of the C type; double where an integer is due} -constraints libc -body {
+    namespace eval ::ffr {
+        tjit::cfunc c abs {x:int} int
+        tjit::proc big {n:int} { abs $n }
+    }
+    list [catch {::ffr::abs 4294967296} m o] $m [dict get $o -errorcode] \
+        [catch {::ffr::big 4294967296} m] $m [catch {::ffr::abs 1.5} m] $m
+} -result {1 {integer value 4294967296 out of range for C type int} {TJIT FFI RANGE} 1 {integer value 4294967296 out of range for C type int} 1 {expected integer but got "1.5"}}
+
+test ffi-1.3 {doubles: libm in a compiled loop, same as expr} -constraints libm -body {
+    namespace eval ::ffm {
+        tjit::cfunc m cos {x:double} double
+        tjit::cfunc m pow {x:double y:double} double
+        tjit::proc sum {n:int} double {
+            set s 0.0
+            for {set i 0} {$i < $n} {incr i} { set s [expr {$s + [cos $i] + [pow $i 0.5]}] }
+            return $s
+        }
+    }
+    set s 0.0
+    for {set i 0} {$i < 1000} {incr i} { set s [expr {$s + cos($i) + pow($i, 0.5)}] }
+    list [expr {$s == [::ffm::sum 1000]}] [::ffm::cos 0]
+} -result {1 1.0}
+
+test ffi-1.4 {declaration errors} -constraints mirBackend -body {
+    list [catch {tjit::cfunc nolib f {} int} m] $m \
+         [catch {tjit::clib nolib {/no/such/lib.so}} m o] [dict get $o -errorcode] \
+         [catch {tjit::cfunc c strlen {s:text} int} m] $m \
+         [catch {tjit::cfunc c strlen {s} int} m] $m \
+         [catch {tjit::cfunc c strlen {s:string:out} int} m] $m \
+         [catch {tjit::cfunc c no_such_function_xyz {} int} m] $m
+} -result {1 {unknown C library "nolib" (tjit::clib)} 1 {TJIT FFI LOAD} 1 {unknown C type "text" for parameter s of strlen} 1 {bad parameter "s" of strlen: name:type or name:type:out} 1 {output parameter s of strlen must be a number or a pointer} 1 {symbol "no_such_function_xyz" not found}}
+
+test ffi-2.1 {sqlite: outputs, tagged pointers, prepared statements from compiled code} -constraints sqlite -body {
+    namespace eval ::ffs {
+        tjit::cfunc sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
+        tjit::cfunc sqlite3 sqlite3_close {db:pointer.sqlite3} int
+        tjit::cfunc sqlite3 sqlite3_errmsg {db:pointer.sqlite3} string
+        tjit::cfunc sqlite3 sqlite3_exec {db:pointer.sqlite3 sql:string cb:pointer arg:pointer err:pointer} int
+        tjit::cfunc sqlite3 sqlite3_prepare_v2 {db:pointer.sqlite3 sql:string n:int stmt:pointer.stmt:out tail:pointer:out} int
+        tjit::cfunc sqlite3 sqlite3_step {stmt:pointer.stmt} int
+        tjit::cfunc sqlite3 sqlite3_reset {stmt:pointer.stmt} int
+        tjit::cfunc sqlite3 sqlite3_finalize {stmt:pointer.stmt} int
+        tjit::cfunc sqlite3 sqlite3_bind_int64 {stmt:pointer.stmt i:int v:int64} int
+        tjit::cfunc sqlite3 sqlite3_bind_text {stmt:pointer.stmt i:int v:string n:int destructor:intptr} int
+        tjit::cfunc sqlite3 sqlite3_column_int64 {stmt:pointer.stmt i:int} int64
+        tjit::cfunc sqlite3 sqlite3_column_text {stmt:pointer.stmt i:int} string
+        tjit::proc fill {db n:int} {
+            sqlite3_exec $db "CREATE TABLE t(a INTEGER, c TEXT)" NULL NULL NULL
+            sqlite3_prepare_v2 $db "INSERT INTO t VALUES (?, ?)" -1 st tail
+            for {set i 0} {$i < $n} {incr i} {
+                sqlite3_bind_int64 $st 1 $i
+                sqlite3_bind_text $st 2 "row $i" -1 -1
+                sqlite3_step $st
+                sqlite3_reset $st
+            }
+            sqlite3_finalize $st
+        }
+        tjit::proc rows {db} {
+            sqlite3_prepare_v2 $db "SELECT a, c FROM t ORDER BY a DESC LIMIT 2" -1 st tail
+            set r {}
+            while {[sqlite3_step $st] == 100} { lappend r [sqlite3_column_int64 $st 0] [sqlite3_column_text $st 1] }
+            sqlite3_finalize $st
+            return $r
+        }
+    }
+    set rc [::ffs::sqlite3_open :memory: db]
+    ::ffs::fill $db 100
+    set r [::ffs::rows $db]
+    # a statement pointer where a database is due
+    ::ffs::sqlite3_prepare_v2 $db "SELECT 1" -1 st tail
+    set bad [list [catch {::ffs::sqlite3_errmsg $st} m] $m]
+    ::ffs::sqlite3_finalize $st
+    list $rc [string match 0x*^sqlite3 $db] $r [lindex $bad 0] [string match "expected pointer to sqlite3, got *" [lindex $bad 1]] \
+        [::ffs::sqlite3_close $db] [dict get [tjit::report ::ffs::fill] escapes]
+} -result {0 1 {99 {row 99} 98 {row 98}} 1 1 0 0}
+
+test ffi-2.2 {an output must be a literal local name} -constraints sqlite -body {
+    namespace eval ::ffo {
+        tjit::cfunc sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
+        tjit::proc bad {f v} { sqlite3_open $f $v }
+    }
+    list [catch {::ffo::bad :memory: x} m] [lindex [split $m \n] 0]
+} -result {1 {tjit::proc ::ffo::bad: argument "db" of C function sqlite3_open is an output: give a local variable name}}
+
+cleanupTests
