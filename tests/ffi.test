@@ -213,7 +213,10 @@ test ffi-4.2 {callbacks: sqlite3_exec rows as string arrays} -constraints sqlite
 
 test ffi-4.3 {variadic: snprintf from Tcl and from compiled code} -constraints libc -body {
     namespace eval ::ffv {
-        tjit::cfunc c snprintf {buf:bytes[n]:out n:size_t fmt:string ...} int
+        # msvcrt.dll has only _snprintf
+        if {[catch {tjit::cfunc c snprintf {buf:bytes[n]:out n:size_t fmt:string ...} int}]} {
+            tjit::cfunc c {_snprintf snprintf} {buf:bytes[n]:out n:size_t fmt:string ...} int
+        }
         tjit::proc fmt {a:int s:string d:double} {
             set k [snprintf b 64 "%d|%s|%.3f|%5.1f" int $a string $s double $d double 2.25]
             list $k [string range $b 0 $k-1]
