@@ -700,6 +700,29 @@ static int DlsymCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[
     return TCL_OK;
 }
 
+/* jtmir::addr handle symbol: the address of an exported function of a unit
+ * (FFI callbacks: the trampoline handed to C) */
+static void *FindFunc(Unit *u, const char *name);
+static int AddrCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    InterpData *d = cd;
+    Tcl_HashEntry *e;
+    void *f;
+    if (objc != 3) { Tcl_WrongNumArgs(interp, 1, objv, "handle symbol"); return TCL_ERROR; }
+    e = Tcl_FindHashEntry(&d->units, Tcl_GetString(objv[1]));
+    if (!e) { Tcl_SetObjResult(interp, Tcl_ObjPrintf("no jtmir unit \"%s\"", Tcl_GetString(objv[1]))); return TCL_ERROR; }
+    f = FindFunc(Tcl_GetHashValue(e), Tcl_GetString(objv[2]));
+    if (!f) { Tcl_SetObjResult(interp, Tcl_ObjPrintf("no exported function \"%s\"", Tcl_GetString(objv[2]))); return TCL_ERROR; }
+    Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)(intptr_t)f));
+    return TCL_OK;
+}
+
+/* jtmir::interp: the address of the interpreter (FFI callbacks call into it) */
+static int InterpCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    (void)cd; (void)objc; (void)objv;
+    Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)(intptr_t)interp));
+    return TCL_OK;
+}
+
 static int PerfMapCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     int on;
     char path[64];
@@ -835,5 +858,8 @@ DLLEXPORT int Jtmir_Init(Tcl_Interp *interp) {
     Tcl_CreateObjCommand(interp, "::jtmir::perfmap", PerfMapCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::dlopen", DlopenCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::dlsym", DlsymCmd, NULL, NULL);
+    Tcl_CreateObjCommand(interp, "::jtmir::addr", AddrCmd, d, NULL);
+    Tcl_CreateObjCommand(interp, "::jtmir::interp", InterpCmd, NULL, NULL);
+    jt_ffi_init(interp);
     return Tcl_PkgProvide(interp, PACKAGE_NAME, PACKAGE_VERSION);
 }

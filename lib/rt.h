@@ -363,11 +363,41 @@ JT_FN int jt_tail_eval(Tcl_Interp *interp, Tcl_Obj *cmd, int nr);
 JT_FN int jt_logcmd(Tcl_Interp *interp, const char *cmd, Tcl_Size len, int line);
 JT_FN int jt_tailcall_list(Tcl_Interp *interp, Tcl_Obj **pend, Tcl_Obj *l);
 JT_FN void *jt_cmd_proc(Tcl_Interp *interp, Tcl_Obj *name);
-/* FFI (tjit::cfunc, design.md §44) */
-JT_FN Tcl_Obj *jt_ffi_ptrobj(void *p, const char *tag);
-JT_FN int jt_ffi_ptr(Tcl_Interp *interp, Tcl_Obj *o, const char *tag, void **p);
+/* FFI (tjit::cfunc, design.md §44-45) */
+/* element codes: arrays, struct fields */
+#define JT_E_I8 1
+#define JT_E_U8 2
+#define JT_E_I16 3
+#define JT_E_U16 4
+#define JT_E_I32 5
+#define JT_E_U32 6
+#define JT_E_I64 7
+#define JT_E_U64 8
+#define JT_E_F32 9
+#define JT_E_F64 10
+#define JT_E_STR 11
+#define JT_E_PTR 12
+#define JT_E_STRUCT 13
+#define JT_E_CHARS 14
+/* jt_ffi_ptr flags */
+#define JT_P_NULLOK 1
+JT_FN Tcl_Obj *jt_ffi_ptrobj(void *p, const char *tag, int reg);
+JT_FN int jt_ffi_ptr(Tcl_Interp *interp, Tcl_Obj *o, const char *tag, int flags, void **p);
+JT_FN void jt_ffi_unreg(void *p);
 JT_FN int jt_ffi_range(Tcl_Interp *interp, Tcl_WideInt v, const char *ctype);
 JT_FN Tcl_Obj *jt_ffi_str(const char *s);
+JT_FN void *jt_ffi_arr_in(Tcl_Interp *interp, Tcl_Obj *list, int code, Tcl_WideInt cap);
+JT_FN Tcl_Obj *jt_ffi_arr_out(const void *a, Tcl_WideInt n, int code);
+JT_FN unsigned char *jt_ffi_buf(Tcl_Interp *interp, Tcl_WideInt n, Tcl_Obj *init);
+JT_FN Tcl_Obj *jt_ffi_bufobj(const unsigned char *b, Tcl_WideInt len, Tcl_WideInt cap);
+JT_FN void jt_ffi_free(void *p);
+JT_FN void *jt_ffi_struct_new(Tcl_Interp *interp, const char *name, Tcl_Obj *dict);
+JT_FN Tcl_Obj *jt_ffi_struct_get(const char *name, const void *mem);
+JT_FN int jt_ffi_cb(Tcl_Interp *interp, const char *type, Tcl_Obj *cmd, void **fn);
+JT_FN int jt_cb_invoke(Tcl_Interp *interp, Tcl_Obj *cmd, int n, Tcl_Obj **args, Tcl_Obj **res);
+JT_FN void jt_cb_fail(Tcl_Interp *interp);
+JT_FN int jt_cb_pending(Tcl_Interp *interp);
+JT_FN void jt_ffi_init(Tcl_Interp *interp);
 /* local arrays: a private Tcl array per call */
 JT_FN Tcl_Obj *jt_larray_new(const char *name);
 JT_FN void jt_larray_free(Tcl_Interp *interp, Tcl_Obj *n);

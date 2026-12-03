@@ -1954,3 +1954,55 @@ SQLite (`bench/sqlite.tcl`, 200 mil linhas em memória, transação): insert
 Fases seguintes: structs (declaradas em C, layout pelo c2mir), arrays,
 buffers de saída, callbacks (trampolins em C gerados), variádicas,
 registro de ponteiros.
+
+## 45. FFI fases 2 e 3: registro de ponteiros, inout, arrays, buffers, structs, callbacks, variádicas
+
+Tudo no mesmo caminho da fase 1: a declaração (`lib/ffi.tcl`) descreve cada
+parâmetro (`kind`, `dir` in/out/inout, `len`/`lenidx`, `elem`, `sname`,
+`cbname`, `dispose`, `nullok`); a análise tipa e exige nomes literais de
+locais para saídas (inout: uma local compilada, que já tem valor); o
+`FfiC` gera a chamada em estágios — valores (boxing, que não falha),
+escalares, depois arrays/buffers/structs (os tamanhos podem ser outros
+argumentos), a chamada, as saídas nas locais, os frees — e toda conversão
+que falha vai a um rótulo da própria chamada (`if (0) { _ffN: frees; goto
+E_out; }`), que libera o que já foi alocado.
+
+- **Registro de ponteiros** (`rt_impl.c`): endereço → tag, com mutex.
+  Ponteiros com tag que funções C devolvem (resultado, saída, campo de
+  struct, argumento de callback) são registrados; `pointer.TAG` exige
+  registrado com a tag (`NULL` só com `:nullok`); `:dispose` desregistra
+  depois da chamada. Custo: um `Tcl_ObjType` próprio (`tjit::pointer`)
+  guarda endereço, tag e a **geração** do registro em que o valor foi
+  validado; a geração só muda quando algo é desregistrado, então o handle
+  de um laço não é procurado de novo. Com isso o SQLite ficou mais rápido
+  que na fase 1 (sem texto formatado/lido por chamada): insert 2,5x e
+  select 4,3x o pacote sqlite3.
+- **Arrays** `T[]`/`T[LEN]` (números, strings, ponteiros) e **buffers**
+  `bytes[LEN]` usam helpers genéricos por código de elemento
+  (`JT_E_I8`…`JT_E_PTR`): `jt_ffi_arr_in/out`, `jt_ffi_buf/bufobj`. O
+  tamanho de saída é o valor do parâmetro de tamanho depois da chamada
+  (`compress(dst, &dlen, ...)`), limitado ao alocado.
+- **Structs**: o layout é calculado em Tcl pelas regras C (alinhamento
+  natural; `long` pelo `wordSize`, ponteiros 8) e registrado no runtime
+  (`::jtmir::ffistruct define`), que converte dict ↔ memória por
+  descritor. O módulo que usa a struct ganha `typedef struct jts_NAME
+  {...}` (para resultado por valor e o protótipo) e uma asserção estática
+  `sizeof == tamanho calculado`: se o layout divergir do compilador C, o
+  módulo não compila.
+- **Callbacks**: `tjit::ccallback` declara o tipo; o valor é um prefixo de
+  comando. `::tjit::ffi::CallbackAddr` compila (uma vez por tipo e
+  comando) uma função C com a assinatura do callback — o endereço do
+  interp e o comando estão no código — que monta os argumentos,
+  `jt_cb_invoke` (`Tcl_EvalObjv` global) e converte o resultado; o
+  endereço vem de `jtmir::addr`. Um erro no comando é guardado na thread
+  (`jt_cb_fail`), o C recebe o valor padrão, e a chamada da função C
+  levanta o erro ao voltar (`jt_cb_pending`).
+- **Variádicas**: `...` no fim. No código compilado, pares `tipo valor`
+  com o tipo literal, passados com as promoções do C. Pelo Tcl, o comando
+  (`VCall`, com `tailcall` para o `upvar` das saídas achar quem chamou)
+  compila um `tjit::proc` por combinação de tipos.
+
+Testes portáveis (`tests/ffi.test`): libc e libm (`div` por valor,
+`frexp`, `memcpy` com arrays e structs, `qsort` com callback e erro no
+callback, `snprintf`), zlib (`compress`/`uncompress` com inout) e SQLite
+(registro, dispose, `sqlite3_exec` com arrays de strings).

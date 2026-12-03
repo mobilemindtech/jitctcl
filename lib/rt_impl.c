@@ -1196,34 +1196,164 @@ JT_FN void *jt_cmd_proc(Tcl_Interp *interp, Tcl_Obj *name) {
     return (void *)info.objProc;
 }
 
-/* FFI.  A C pointer as a Tcl value: "0xADDR^TAG" ("NULL" for none); a
- * parameter declared pointer.TAG takes NULL or a pointer of that tag,
- * pointer any pointer.  No registry: a pointer value is trusted (phase 1) */
-JT_FN Tcl_Obj *jt_ffi_ptrobj(void *p, const char *tag) {
-    if (!p) return Tcl_NewStringObj("NULL", 4);
-    return Tcl_ObjPrintf("0x%llx^%s", (unsigned long long)(uintptr_t)p, tag);
+/* ---------------------------------------------------------------- FFI
+ * (tjit::cfunc, design.md §44-45).  A C pointer as a Tcl value is
+ * "0xADDR^TAG" ("NULL" for none).  Pointers with a tag that C functions
+ * return are registered; a parameter pointer.TAG takes only a registered
+ * pointer of that tag (or NULL with nullok); pointer takes any. */
+static Tcl_HashTable jt_ptrs;            /* address -> tag (Tcl_Alloc'd) */
+static volatile unsigned long jt_ptr_gen = 1;   /* bumped by every unregistration */
+static Tcl_HashTable jt_structs;         /* name -> JtStruct* */
+static int jt_ffi_ready;
+TCL_DECLARE_MUTEX(jt_ffi_lock)
+
+static void jt_ffi_tables(void) {
+    if (!jt_ffi_ready) {
+        Tcl_InitHashTable(&jt_ptrs, TCL_ONE_WORD_KEYS);
+        Tcl_InitHashTable(&jt_structs, TCL_STRING_KEYS);
+        jt_ffi_ready = 1;
+    }
 }
 
-JT_FN int jt_ffi_ptr(Tcl_Interp *interp, Tcl_Obj *o, const char *tag, void **p) {
+static void jt_ffi_reg(void *p, const char *tag) {
+    Tcl_HashEntry *e;
+    int isNew;
+    char *t;
+    Tcl_MutexLock(&jt_ffi_lock);
+    jt_ffi_tables();
+    e = Tcl_CreateHashEntry(&jt_ptrs, (char *)p, &isNew);
+    if (!isNew) Tcl_Free(Tcl_GetHashValue(e));
+    t = Tcl_Alloc(strlen(tag) + 1);
+    strcpy(t, tag);
+    Tcl_SetHashValue(e, t);
+    Tcl_MutexUnlock(&jt_ffi_lock);
+}
+
+JT_FN void jt_ffi_unreg(void *p) {
+    Tcl_HashEntry *e;
+    if (!p) return;
+    Tcl_MutexLock(&jt_ffi_lock);
+    jt_ffi_tables();
+    e = Tcl_FindHashEntry(&jt_ptrs, (char *)p);
+    if (e) { Tcl_Free(Tcl_GetHashValue(e)); Tcl_DeleteHashEntry(e); jt_ptr_gen++; }
+    Tcl_MutexUnlock(&jt_ffi_lock);
+}
+
+/* A pointer value keeps, in its Tcl_Obj, the address, the tag and the
+ * registry generation it was last found registered in: while no pointer
+ * is unregistered, it is not looked up again */
+typedef struct { void *p; unsigned long gen; char tag[1]; } JtPtrRep;
+static void jt_ptr_free(Tcl_Obj *o) { Tcl_Free(o->internalRep.twoPtrValue.ptr1); o->typePtr = NULL; }
+static void jt_ptr_dup(Tcl_Obj *src, Tcl_Obj *dst);
+static void jt_ptr_str(Tcl_Obj *o);
+static const Tcl_ObjType jt_ptr_type = {
+    "tjit::pointer", jt_ptr_free, jt_ptr_dup, jt_ptr_str, NULL, TCL_OBJTYPE_V0
+};
+static JtPtrRep *jt_ptr_rep(void *p, const char *tag, unsigned long gen) {
+    size_t n = strlen(tag);
+    JtPtrRep *r = Tcl_Alloc(sizeof(JtPtrRep) + n);
+    r->p = p; r->gen = gen;
+    memcpy(r->tag, tag, n + 1);
+    return r;
+}
+static void jt_ptr_dup(Tcl_Obj *src, Tcl_Obj *dst) {
+    JtPtrRep *r = src->internalRep.twoPtrValue.ptr1;
+    dst->internalRep.twoPtrValue.ptr1 = jt_ptr_rep(r->p, r->tag, r->gen);
+    dst->typePtr = &jt_ptr_type;
+}
+static void jt_ptr_str(Tcl_Obj *o) {
+    JtPtrRep *r = o->internalRep.twoPtrValue.ptr1;
+    char buf[160];
+    int n = snprintf(buf, sizeof buf, "0x%llx^%s", (unsigned long long)(uintptr_t)r->p, r->tag);
+    o->bytes = Tcl_Alloc((size_t)n + 1);
+    memcpy(o->bytes, buf, (size_t)n + 1);
+    o->length = n;
+}
+static void jt_ptr_set(Tcl_Obj *o, void *p, const char *tag, unsigned long gen) {
+    if (o->typePtr && o->typePtr->freeIntRepProc) o->typePtr->freeIntRepProc(o);
+    o->internalRep.twoPtrValue.ptr1 = jt_ptr_rep(p, tag, gen);
+    o->typePtr = &jt_ptr_type;
+}
+
+/* 1: registered with tag (any tag if tag is NULL) */
+static int jt_ffi_isreg(void *p, const char *tag) {
+    Tcl_HashEntry *e;
+    int r;
+    Tcl_MutexLock(&jt_ffi_lock);
+    jt_ffi_tables();
+    e = Tcl_FindHashEntry(&jt_ptrs, (char *)p);
+    r = e && (!tag || strcmp(Tcl_GetHashValue(e), tag) == 0);
+    Tcl_MutexUnlock(&jt_ffi_lock);
+    return r;
+}
+
+JT_FN Tcl_Obj *jt_ffi_ptrobj(void *p, const char *tag, int reg) {
+    Tcl_Obj *o;
+    if (!p) return Tcl_NewStringObj("NULL", 4);
+    if (reg && tag[0]) jt_ffi_reg(p, tag);
+    if (strlen(tag) >= 128) return Tcl_ObjPrintf("0x%llx^%s", (unsigned long long)(uintptr_t)p, tag);
+    o = Tcl_NewObj();
+    Tcl_InvalidateStringRep(o);
+    jt_ptr_set(o, p, tag, reg && tag[0] ? jt_ptr_gen : 0);
+    return o;
+}
+
+/* parse "0xADDR^TAG" / "NULL": the address and the tag (into tagbuf) */
+static int jt_ffi_parse(Tcl_Interp *interp, Tcl_Obj *o, void **p, char *tagbuf, size_t tagsz) {
     const char *s = Tcl_GetString(o), *t;
     char *end;
     unsigned long long a;
+    tagbuf[0] = 0;
     if (strcmp(s, "NULL") == 0 || s[0] == 0) { *p = NULL; return TCL_OK; }
     if (s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) goto bad;
     a = strtoull(s + 2, &end, 16);
     if (end == s + 2 || (*end != 0 && *end != '^')) goto bad;
     t = *end == '^' ? end + 1 : "";
-    if (tag[0] && strcmp(t, tag) != 0) {
-        Tcl_SetObjResult(interp, Tcl_ObjPrintf("expected pointer to %s, got \"%s\"", tag, s));
-        Tcl_SetErrorCode(interp, "TJIT", "FFI", "POINTERTYPE", (char *)NULL);
-        return TCL_ERROR;
-    }
+    if (strlen(t) >= tagsz) goto bad;
+    strcpy(tagbuf, t);
     *p = (void *)(uintptr_t)a;
     return TCL_OK;
 bad:
-    Tcl_SetObjResult(interp, Tcl_ObjPrintf("expected pointer but got \"%s\"", s));
-    Tcl_SetErrorCode(interp, "TJIT", "FFI", "POINTER", (char *)NULL);
+    if (interp) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("expected pointer but got \"%s\"", s));
+        Tcl_SetErrorCode(interp, "TJIT", "FFI", "POINTER", (char *)NULL);
+    }
     return TCL_ERROR;
+}
+
+JT_FN int jt_ffi_ptr(Tcl_Interp *interp, Tcl_Obj *o, const char *tag, int flags, void **p) {
+    char t[128];
+    if (o->typePtr == &jt_ptr_type) {
+        JtPtrRep *r = o->internalRep.twoPtrValue.ptr1;
+        if (!tag[0]) { *p = r->p; return TCL_OK; }
+        if (r->gen == jt_ptr_gen && strcmp(r->tag, tag) == 0) { *p = r->p; return TCL_OK; }
+    }
+    if (jt_ffi_parse(interp, o, p, t, sizeof t) != TCL_OK) return TCL_ERROR;
+    if (!tag[0]) return TCL_OK;
+    if (!*p) {
+        if (flags & JT_P_NULLOK) return TCL_OK;
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("NULL pointer where a pointer to %s is due", tag));
+        Tcl_SetErrorCode(interp, "TJIT", "FFI", "NULL", (char *)NULL);
+        return TCL_ERROR;
+    }
+    if (strcmp(t, tag) != 0) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("expected pointer to %s, got \"%s\"", tag, Tcl_GetString(o)));
+        Tcl_SetErrorCode(interp, "TJIT", "FFI", "POINTERTYPE", (char *)NULL);
+        return TCL_ERROR;
+    }
+    if (!jt_ffi_isreg(*p, tag)) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("pointer \"%s\" is not registered (freed, or not made by a C function)", Tcl_GetString(o)));
+        Tcl_SetErrorCode(interp, "TJIT", "FFI", "UNREGISTERED", (char *)NULL);
+        return TCL_ERROR;
+    }
+    /* valid in this generation: remembered in the value (if it is no
+     * shared literal of some other type) */
+    {
+        unsigned long gen = jt_ptr_gen;
+        Tcl_GetString(o);
+        if (!o->typePtr || o->typePtr == &jt_ptr_type) jt_ptr_set(o, *p, tag, gen);
+    }
+    return TCL_OK;
 }
 
 JT_FN int jt_ffi_range(Tcl_Interp *interp, Tcl_WideInt v, const char *ctype) {
@@ -1234,6 +1364,394 @@ JT_FN int jt_ffi_range(Tcl_Interp *interp, Tcl_WideInt v, const char *ctype) {
 
 JT_FN Tcl_Obj *jt_ffi_str(const char *s) {
     return Tcl_NewStringObj(s ? s : "", -1);
+}
+
+JT_FN void jt_ffi_free(void *p) { if (p) Tcl_Free(p); }
+
+/* elements: arrays and struct fields */
+static int jt_ffi_esize(int code) {
+    switch (code) {
+    case JT_E_I8: case JT_E_U8: return 1;
+    case JT_E_I16: case JT_E_U16: return 2;
+    case JT_E_I32: case JT_E_U32: case JT_E_F32: return 4;
+    case JT_E_STR: case JT_E_PTR: return (int)sizeof(void *);
+    default: return 8;
+    }
+}
+
+static int jt_ffi_eset(Tcl_Interp *interp, Tcl_Obj *o, int code, void *dst) {
+    Tcl_WideInt w = 0;
+    double d;
+    if (code == JT_E_F32 || code == JT_E_F64) {
+        if (Tcl_GetDoubleFromObj(interp, o, &d) != TCL_OK) return TCL_ERROR;
+        if (code == JT_E_F32) *(float *)dst = (float)d; else *(double *)dst = d;
+        return TCL_OK;
+    }
+    if (code == JT_E_STR) { *(const char **)dst = Tcl_GetString(o); return TCL_OK; }
+    if (code == JT_E_PTR) {
+        char t[128];
+        return jt_ffi_parse(interp, o, (void **)dst, t, sizeof t);
+    }
+    if (Tcl_GetWideIntFromObj(interp, o, &w) != TCL_OK) return TCL_ERROR;
+#define JT_RANGE(T, name, uns) if ((uns && w < 0) || (Tcl_WideInt)(T)w != w) return jt_ffi_range(interp, w, name); *(T *)dst = (T)w; return TCL_OK
+    switch (code) {
+    case JT_E_I8: JT_RANGE(signed char, "int8", 0);
+    case JT_E_U8: JT_RANGE(unsigned char, "uint8", 1);
+    case JT_E_I16: JT_RANGE(short, "int16", 0);
+    case JT_E_U16: JT_RANGE(unsigned short, "uint16", 1);
+    case JT_E_I32: JT_RANGE(int, "int32", 0);
+    case JT_E_U32: JT_RANGE(unsigned int, "uint32", 1);
+    case JT_E_U64: JT_RANGE(unsigned long long, "uint64", 1);
+    default: *(long long *)dst = (long long)w; return TCL_OK;
+    }
+#undef JT_RANGE
+}
+
+static Tcl_Obj *jt_ffi_eget(const void *src, int code) {
+    switch (code) {
+    case JT_E_I8: return Tcl_NewWideIntObj(*(const signed char *)src);
+    case JT_E_U8: return Tcl_NewWideIntObj(*(const unsigned char *)src);
+    case JT_E_I16: return Tcl_NewWideIntObj(*(const short *)src);
+    case JT_E_U16: return Tcl_NewWideIntObj(*(const unsigned short *)src);
+    case JT_E_I32: return Tcl_NewWideIntObj(*(const int *)src);
+    case JT_E_U32: return Tcl_NewWideIntObj(*(const unsigned int *)src);
+    case JT_E_F32: return Tcl_NewDoubleObj(*(const float *)src);
+    case JT_E_F64: return Tcl_NewDoubleObj(*(const double *)src);
+    case JT_E_STR: return jt_ffi_str(*(const char *const *)src);
+    case JT_E_PTR: return jt_ffi_ptrobj(*(void *const *)src, "", 0);
+    case JT_E_U64: {
+        unsigned long long u = *(const unsigned long long *)src;
+        return u > 9223372036854775807ULL ? Tcl_NewWideUIntObj(u) : Tcl_NewWideIntObj((Tcl_WideInt)u);
+    }
+    default: return Tcl_NewWideIntObj(*(const long long *)src);
+    }
+}
+
+/* an array of cap elements (cap < 0: the length of list) from list (NULL:
+ * zeroed), Tcl_Alloc'd; NULL with an error */
+JT_FN void *jt_ffi_arr_in(Tcl_Interp *interp, Tcl_Obj *list, int code, Tcl_WideInt cap) {
+    Tcl_Size n = 0, i;
+    Tcl_Obj **e = NULL;
+    int sz = jt_ffi_esize(code);
+    char *a;
+    if (list && Tcl_ListObjGetElements(interp, list, &n, &e) != TCL_OK) return NULL;
+    if (cap < 0) cap = n;
+    if (n > cap) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("list of %lld elements for an array of %lld", (long long)n, (long long)cap));
+        Tcl_SetErrorCode(interp, "TJIT", "FFI", "LENGTH", (char *)NULL);
+        return NULL;
+    }
+    a = Tcl_Alloc((size_t)(cap > 0 ? cap : 1) * (size_t)sz);
+    memset(a, 0, (size_t)(cap > 0 ? cap : 1) * (size_t)sz);
+    for (i = 0; i < n; i++) {
+        if (jt_ffi_eset(interp, e[i], code, a + i * sz) != TCL_OK) { Tcl_Free(a); return NULL; }
+    }
+    return a;
+}
+
+JT_FN Tcl_Obj *jt_ffi_arr_out(const void *a, Tcl_WideInt n, int code) {
+    Tcl_Obj *l = Tcl_NewListObj(0, NULL);
+    int sz = jt_ffi_esize(code);
+    Tcl_WideInt i;
+    for (i = 0; i < n; i++) Tcl_ListObjAppendElement(NULL, l, jt_ffi_eget((const char *)a + i * sz, code));
+    return l;
+}
+
+/* an output byte buffer of n bytes, initialized from init (inout) */
+JT_FN unsigned char *jt_ffi_buf(Tcl_Interp *interp, Tcl_WideInt n, Tcl_Obj *init) {
+    unsigned char *b;
+    if (n < 0) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("negative buffer size %lld", (long long)n));
+        Tcl_SetErrorCode(interp, "TJIT", "FFI", "LENGTH", (char *)NULL);
+        return NULL;
+    }
+    b = Tcl_Alloc((size_t)(n > 0 ? n : 1));
+    memset(b, 0, (size_t)(n > 0 ? n : 1));
+    if (init) {
+        Tcl_Size m;
+        const unsigned char *src = Tcl_GetBytesFromObj(interp, init, &m);
+        if (!src) { Tcl_Free(b); return NULL; }
+        memcpy(b, src, (size_t)(m < n ? m : n));
+    }
+    return b;
+}
+
+JT_FN Tcl_Obj *jt_ffi_bufobj(const unsigned char *b, Tcl_WideInt len, Tcl_WideInt cap) {
+    if (len < 0) len = 0;
+    if (len > cap) len = cap;
+    return Tcl_NewByteArrayObj(b, (Tcl_Size)len);
+}
+
+/* structs: layouts computed by tjit::cstruct, registered by name */
+typedef struct { char *name; int offset, code, count; char *tag; char *sub; } JtField;
+typedef struct { int size, n; JtField *f; } JtStruct;
+
+static JtStruct *jt_ffi_sfind(const char *name) {
+    Tcl_HashEntry *e;
+    JtStruct *d;
+    Tcl_MutexLock(&jt_ffi_lock);
+    jt_ffi_tables();
+    e = Tcl_FindHashEntry(&jt_structs, name);
+    d = e ? Tcl_GetHashValue(e) : NULL;
+    Tcl_MutexUnlock(&jt_ffi_lock);
+    return d;
+}
+
+static int jt_ffi_sfill(Tcl_Interp *interp, const JtStruct *d, Tcl_Obj *dict, char *mem);
+static Tcl_Obj *jt_ffi_sget(const JtStruct *d, const char *mem);
+
+static int jt_ffi_fset(Tcl_Interp *interp, const JtField *f, Tcl_Obj *v, char *mem) {
+    char *dst = mem + f->offset;
+    if (f->code == JT_E_STRUCT) {
+        JtStruct *sd = jt_ffi_sfind(f->sub);
+        return sd ? jt_ffi_sfill(interp, sd, v, dst) : TCL_ERROR;
+    }
+    if (f->code == JT_E_CHARS) {
+        Tcl_Size n;
+        const char *s = Tcl_GetStringFromObj(v, &n);
+        if (n >= f->count) n = f->count - 1;
+        memset(dst, 0, (size_t)f->count);
+        memcpy(dst, s, (size_t)n);
+        return TCL_OK;
+    }
+    if (f->count > 1) {
+        Tcl_Size n, i;
+        Tcl_Obj **e;
+        int sz = jt_ffi_esize(f->code);
+        if (Tcl_ListObjGetElements(interp, v, &n, &e) != TCL_OK) return TCL_ERROR;
+        if (n > f->count) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("field %s holds %d elements, got %lld", f->name, f->count, (long long)n));
+            Tcl_SetErrorCode(interp, "TJIT", "FFI", "LENGTH", (char *)NULL);
+            return TCL_ERROR;
+        }
+        memset(dst, 0, (size_t)f->count * (size_t)sz);
+        for (i = 0; i < n; i++) if (jt_ffi_eset(interp, e[i], f->code, dst + i * sz) != TCL_OK) return TCL_ERROR;
+        return TCL_OK;
+    }
+    if (f->code == JT_E_PTR && f->tag[0]) return jt_ffi_ptr(interp, v, f->tag, JT_P_NULLOK, (void **)dst);
+    return jt_ffi_eset(interp, v, f->code, dst);
+}
+
+static int jt_ffi_sfill(Tcl_Interp *interp, const JtStruct *d, Tcl_Obj *dict, char *mem) {
+    Tcl_DictSearch s;
+    Tcl_Obj *k, *v;
+    int done, i;
+    if (Tcl_DictObjFirst(interp, dict, &s, &k, &v, &done) != TCL_OK) return TCL_ERROR;
+    for (; !done; Tcl_DictObjNext(&s, &k, &v, &done)) {
+        const char *kn = Tcl_GetString(k);
+        for (i = 0; i < d->n && strcmp(d->f[i].name, kn) != 0; i++) ;
+        if (i == d->n) {
+            Tcl_DictObjDone(&s);
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("unknown struct field \"%s\"", kn));
+            Tcl_SetErrorCode(interp, "TJIT", "FFI", "FIELD", (char *)NULL);
+            return TCL_ERROR;
+        }
+        if (jt_ffi_fset(interp, &d->f[i], v, mem) != TCL_OK) { Tcl_DictObjDone(&s); return TCL_ERROR; }
+    }
+    return TCL_OK;
+}
+
+static Tcl_Obj *jt_ffi_sget(const JtStruct *d, const char *mem) {
+    Tcl_Obj *r = Tcl_NewDictObj();
+    int i;
+    for (i = 0; i < d->n; i++) {
+        const JtField *f = &d->f[i];
+        const char *src = mem + f->offset;
+        Tcl_Obj *v;
+        if (f->code == JT_E_STRUCT) {
+            JtStruct *sd = jt_ffi_sfind(f->sub);
+            v = sd ? jt_ffi_sget(sd, src) : Tcl_NewObj();
+        } else if (f->code == JT_E_CHARS) {
+            size_t n = 0;
+            while ((int)n < f->count && src[n]) n++;
+            v = Tcl_NewStringObj(src, (Tcl_Size)n);
+        } else if (f->count > 1) {
+            v = jt_ffi_arr_out(src, f->count, f->code);
+        } else if (f->code == JT_E_PTR) {
+            v = jt_ffi_ptrobj(*(void *const *)src, f->tag, 1);
+        } else {
+            v = jt_ffi_eget(src, f->code);
+        }
+        Tcl_DictObjPut(NULL, r, Tcl_NewStringObj(f->name, -1), v);
+    }
+    return r;
+}
+
+/* a struct in Tcl_Alloc'd memory, zeroed, filled from dict (NULL: none) */
+JT_FN void *jt_ffi_struct_new(Tcl_Interp *interp, const char *name, Tcl_Obj *dict) {
+    JtStruct *d = jt_ffi_sfind(name);
+    char *m;
+    if (!d) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("unknown struct \"%s\"", name));
+        return NULL;
+    }
+    m = Tcl_Alloc((size_t)(d->size > 0 ? d->size : 1));
+    memset(m, 0, (size_t)(d->size > 0 ? d->size : 1));
+    if (dict && jt_ffi_sfill(interp, d, dict, m) != TCL_OK) { Tcl_Free(m); return NULL; }
+    return m;
+}
+
+JT_FN Tcl_Obj *jt_ffi_struct_get(const char *name, const void *mem) {
+    JtStruct *d = jt_ffi_sfind(name);
+    return d ? jt_ffi_sget(d, mem) : Tcl_NewObj();
+}
+
+/* callbacks: the trampoline of a command (compiled once per callback type
+ * and command by ::tjit::ffi::CallbackAddr); errors in the command wait in
+ * the thread until the C function that called it returns */
+static _Thread_local Tcl_Obj *jt_cb_opts, *jt_cb_res;
+
+JT_FN int jt_ffi_cb(Tcl_Interp *interp, const char *type, Tcl_Obj *cmd, void **fn) {
+    Tcl_Obj *ov[3];
+    Tcl_WideInt a;
+    int rc;
+    const char *s = Tcl_GetString(cmd);
+    if (s[0] == 0 || strcmp(s, "NULL") == 0) { *fn = NULL; return TCL_OK; }
+    ov[0] = Tcl_NewStringObj("::tjit::ffi::CallbackAddr", -1);
+    ov[1] = Tcl_NewStringObj(type, -1);
+    ov[2] = cmd;
+    Tcl_IncrRefCount(ov[0]); Tcl_IncrRefCount(ov[1]);
+    rc = Tcl_EvalObjv(interp, 3, ov, TCL_EVAL_GLOBAL);
+    Tcl_DecrRefCount(ov[0]); Tcl_DecrRefCount(ov[1]);
+    if (rc != TCL_OK) return TCL_ERROR;
+    if (Tcl_GetWideIntFromObj(interp, Tcl_GetObjResult(interp), &a) != TCL_OK) return TCL_ERROR;
+    *fn = (void *)(intptr_t)a;
+    return TCL_OK;
+}
+
+JT_FN void jt_cb_fail(Tcl_Interp *interp) {
+    if (jt_cb_opts) return;          /* the first error wins */
+    jt_cb_opts = Tcl_GetReturnOptions(interp, TCL_ERROR);
+    jt_cb_res = Tcl_GetObjResult(interp);
+    Tcl_IncrRefCount(jt_cb_opts);
+    Tcl_IncrRefCount(jt_cb_res);
+}
+
+JT_FN int jt_cb_invoke(Tcl_Interp *interp, Tcl_Obj *cmd, int n, Tcl_Obj **args, Tcl_Obj **res) {
+    Tcl_Obj *l = Tcl_DuplicateObj(cmd), **ov;
+    Tcl_Size m;
+    int rc, i;
+    Tcl_IncrRefCount(l);
+    for (i = 0; i < n; i++) Tcl_ListObjAppendElement(NULL, l, args[i]);
+    if (Tcl_ListObjGetElements(interp, l, &m, &ov) != TCL_OK) { Tcl_DecrRefCount(l); jt_cb_fail(interp); return TCL_ERROR; }
+    rc = Tcl_EvalObjv(interp, m, ov, TCL_EVAL_GLOBAL);
+    Tcl_DecrRefCount(l);
+    if (rc == TCL_ERROR) { jt_cb_fail(interp); return TCL_ERROR; }
+    *res = Tcl_GetObjResult(interp);
+    Tcl_IncrRefCount(*res);
+    return TCL_OK;
+}
+
+/* after a C function that may have called callbacks: their first error */
+JT_FN int jt_cb_pending(Tcl_Interp *interp) {
+    if (!jt_cb_opts) return 0;
+    Tcl_SetObjResult(interp, jt_cb_res);
+    Tcl_SetReturnOptions(interp, jt_cb_opts);
+    Tcl_DecrRefCount(jt_cb_opts); Tcl_DecrRefCount(jt_cb_res);
+    jt_cb_opts = jt_cb_res = NULL;
+    return 1;
+}
+
+/* Tcl commands of the FFI (registered by the backend):
+ *   ::jtmir::ffistruct define NAME SIZE FIELDS | new NAME ?DICT? | free PTR
+ *                      | get NAME PTR | set NAME PTR DICT
+ *   ::jtmir::ffiptr register PTR ?TAG? | unregister PTR | registered PTR ?TAG? */
+static int jt_ffi_struct_cmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    const char *sub;
+    void *p;
+    char t[128];
+    JtStruct *d;
+    (void)cd;
+    if (objc < 2) { Tcl_WrongNumArgs(interp, 1, objv, "subcommand ..."); return TCL_ERROR; }
+    sub = Tcl_GetString(objv[1]);
+    if (strcmp(sub, "define") == 0 && objc == 5) {
+        Tcl_Size n, i;
+        Tcl_Obj **e;
+        int size, isNew;
+        Tcl_HashEntry *he;
+        if (Tcl_GetIntFromObj(interp, objv[3], &size) != TCL_OK) return TCL_ERROR;
+        if (Tcl_ListObjGetElements(interp, objv[4], &n, &e) != TCL_OK) return TCL_ERROR;
+        if (n % 6) { Tcl_SetObjResult(interp, Tcl_NewStringObj("fields: name offset code count tag sub ...", -1)); return TCL_ERROR; }
+        d = Tcl_Alloc(sizeof *d);
+        d->size = size; d->n = (int)(n / 6);
+        d->f = Tcl_Alloc(sizeof(JtField) * (size_t)(d->n ? d->n : 1));
+        for (i = 0; i < d->n; i++) {
+            JtField *f = &d->f[i];
+            const char *s;
+            s = Tcl_GetString(e[6*i]); f->name = Tcl_Alloc(strlen(s) + 1); strcpy(f->name, s);
+            if (Tcl_GetIntFromObj(interp, e[6*i+1], &f->offset) != TCL_OK
+                    || Tcl_GetIntFromObj(interp, e[6*i+2], &f->code) != TCL_OK
+                    || Tcl_GetIntFromObj(interp, e[6*i+3], &f->count) != TCL_OK) return TCL_ERROR;
+            s = Tcl_GetString(e[6*i+4]); f->tag = Tcl_Alloc(strlen(s) + 1); strcpy(f->tag, s);
+            s = Tcl_GetString(e[6*i+5]); f->sub = Tcl_Alloc(strlen(s) + 1); strcpy(f->sub, s);
+        }
+        Tcl_MutexLock(&jt_ffi_lock);
+        jt_ffi_tables();
+        he = Tcl_CreateHashEntry(&jt_structs, Tcl_GetString(objv[2]), &isNew);
+        Tcl_SetHashValue(he, d);       /* a redefinition leaks the old layout */
+        Tcl_MutexUnlock(&jt_ffi_lock);
+        return TCL_OK;
+    }
+    if (strcmp(sub, "new") == 0 && (objc == 3 || objc == 4)) {
+        p = jt_ffi_struct_new(interp, Tcl_GetString(objv[2]), objc == 4 ? objv[3] : NULL);
+        if (!p) return TCL_ERROR;
+        Tcl_SetObjResult(interp, jt_ffi_ptrobj(p, Tcl_GetString(objv[2]), 1));
+        return TCL_OK;
+    }
+    if (strcmp(sub, "free") == 0 && objc == 3) {
+        if (jt_ffi_parse(interp, objv[2], &p, t, sizeof t) != TCL_OK) return TCL_ERROR;
+        if (p && !jt_ffi_isreg(p, t)) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("pointer \"%s\" is not registered", Tcl_GetString(objv[2])));
+            return TCL_ERROR;
+        }
+        jt_ffi_unreg(p);
+        jt_ffi_free(p);
+        return TCL_OK;
+    }
+    if ((strcmp(sub, "get") == 0 && objc == 4) || (strcmp(sub, "set") == 0 && objc == 5)) {
+        const char *name = Tcl_GetString(objv[2]);
+        if (!(d = jt_ffi_sfind(name))) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("unknown struct \"%s\"", name));
+            return TCL_ERROR;
+        }
+        if (jt_ffi_ptr(interp, objv[3], name, 0, &p) != TCL_OK) return TCL_ERROR;
+        if (objc == 4) { Tcl_SetObjResult(interp, jt_ffi_sget(d, p)); return TCL_OK; }
+        return jt_ffi_sfill(interp, d, objv[4], p);
+    }
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad ffistruct call \"%s\"", sub));
+    return TCL_ERROR;
+}
+
+static int jt_ffi_ptr_cmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    const char *sub;
+    void *p;
+    char t[128];
+    (void)cd;
+    if (objc < 3 || objc > 4) { Tcl_WrongNumArgs(interp, 1, objv, "register|unregister|registered ptr ?tag?"); return TCL_ERROR; }
+    sub = Tcl_GetString(objv[1]);
+    if (jt_ffi_parse(interp, objv[2], &p, t, sizeof t) != TCL_OK) return TCL_ERROR;
+    if (objc == 4) {
+        const char *nt = Tcl_GetString(objv[3]);
+        if (strlen(nt) >= sizeof t) { Tcl_SetObjResult(interp, Tcl_NewStringObj("tag too long", -1)); return TCL_ERROR; }
+        strcpy(t, nt);
+    }
+    if (strcmp(sub, "register") == 0) {
+        if (!p || !t[0]) { Tcl_SetObjResult(interp, Tcl_NewStringObj("a pointer to register needs an address and a tag", -1)); return TCL_ERROR; }
+        Tcl_SetObjResult(interp, jt_ffi_ptrobj(p, t, 1));
+        return TCL_OK;
+    }
+    if (strcmp(sub, "unregister") == 0) { jt_ffi_unreg(p); return TCL_OK; }
+    if (strcmp(sub, "registered") == 0) {
+        Tcl_SetObjResult(interp, Tcl_NewBooleanObj(p && jt_ffi_isreg(p, t[0] ? t : NULL)));
+        return TCL_OK;
+    }
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad ffiptr call \"%s\"", sub));
+    return TCL_ERROR;
+}
+
+JT_FN void jt_ffi_init(Tcl_Interp *interp) {
+    Tcl_CreateObjCommand(interp, "::jtmir::ffistruct", jt_ffi_struct_cmd, NULL, NULL);
+    Tcl_CreateObjCommand(interp, "::jtmir::ffiptr", jt_ffi_ptr_cmd, NULL, NULL);
 }
 
 /* local arrays (larray): a private Tcl array per call, in ::tjit::la */

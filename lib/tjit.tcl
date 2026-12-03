@@ -47,7 +47,7 @@ foreach f {signature frontend analyze codegen ffi} {
 
 namespace eval ::tjit::la {}   ;# private arrays of local arrays (§23)
 namespace eval ::tjit {
-    namespace export proc compile dump configure report tcl cache memtime clib cfunc
+    namespace export proc compile dump configure report tcl cache memtime clib cfunc cstruct ccallback pointer
 }
 
 proc ::tjit::proc {name arglist args} {

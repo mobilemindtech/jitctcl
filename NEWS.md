@@ -20,9 +20,12 @@ New: **calling C libraries** without glue code. `tjit::clib` loads a shared
 library; `tjit::cfunc` declares a C function with typed parameters (integers
 range-checked, doubles, strings, byte arrays, tagged pointers, outputs) as a
 command, and `tjit::proc`s call it directly in C. SQLite from compiled code
-runs 2.1–2.3x faster than through Tcl's own sqlite3 package
-(`bench/sqlite.tcl`). Structures, callbacks and variadic functions are not
-supported yet.
+runs 2.5x (insert) and 4.3x (select) faster than through Tcl's own sqlite3
+package (`bench/sqlite.tcl`). Also: `inout` parameters, arrays and output
+buffers (`T[LEN]`, `bytes[LEN]`), structs (`tjit::cstruct`, layout checked
+against the C compiler), callbacks (`tjit::ccallback`: a C trampoline
+compiled per command), variadic functions, and a registry of tagged
+pointers (`:dispose`, `:nullok`, `tjit::pointer`).
 
 ## 0.1 — first release (as jitc::tcl)
 

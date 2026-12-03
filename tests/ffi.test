@@ -53,7 +53,7 @@ test ffi-1.4 {declaration errors} -constraints mirBackend -body {
          [catch {tjit::cfunc c strlen {s} int} m] $m \
          [catch {tjit::cfunc c strlen {s:string:out} int} m] $m \
          [catch {tjit::cfunc c no_such_function_xyz {} int} m] $m
-} -result {1 {unknown C library "nolib" (tjit::clib)} 1 {TJIT FFI LOAD} 1 {unknown C type "text" for parameter s of strlen} 1 {bad parameter "s" of strlen: name:type or name:type:out} 1 {output parameter s of strlen must be a number or a pointer} 1 {symbol "no_such_function_xyz" not found}}
+} -result {1 {unknown C library "nolib" (tjit::clib)} 1 {TJIT FFI LOAD} 1 {unknown C type "text" for parameter s of strlen} 1 {bad parameter "s" of strlen: name:type, name:type:out ...} 1 {out parameter s of strlen must be a number, pointer, array, buffer or struct} 1 {symbol "no_such_function_xyz" not found}}
 
 test ffi-2.1 {sqlite: outputs, tagged pointers, prepared statements from compiled code} -constraints sqlite -body {
     namespace eval ::ffs {
@@ -106,5 +106,121 @@ test ffi-2.2 {an output must be a literal local name} -constraints sqlite -body 
     }
     list [catch {::ffo::bad :memory: x} m] [lindex [split $m \n] 0]
 } -result {1 {tjit::proc ::ffo::bad: argument "db" of C function sqlite3_open is an output: give a local variable name}}
+
+
+# ---------------------------------------------------------------- phase 2
+testConstraint libz [expr {[testConstraint mirBackend] && ![catch {tjit::clib z {libz.so.1 libz.so libz.dylib /usr/lib/libz.dylib zlib1.dll}}]}]
+
+test ffi-3.1 {pointer registry: unregistered, dispose, nullok, manual registration} -constraints sqlite -body {
+    namespace eval ::ffp {
+        tjit::cfunc sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
+        tjit::cfunc sqlite3 sqlite3_close {db:pointer.sqlite3:dispose} int
+        tjit::cfunc sqlite3 {sqlite3_close closeNull} {db:pointer.sqlite3:nullok} int
+        tjit::cfunc sqlite3 sqlite3_errmsg {db:pointer.sqlite3} string
+    }
+    ::ffp::sqlite3_open :memory: db
+    set a [::ffp::sqlite3_errmsg $db]
+    set fake [string map {0x 0x1} $db]
+    set b [list [catch {::ffp::sqlite3_errmsg $fake} m o] [dict get $o -errorcode]]
+    ::ffp::sqlite3_close $db
+    set c [list [catch {::ffp::sqlite3_errmsg $db} m o] [dict get $o -errorcode] [tjit::pointer registered $db]]
+    set d [list [catch {::ffp::sqlite3_errmsg NULL} m] $m [::ffp::closeNull NULL]]
+    list $a $b $c $d
+} -result {{not an error} {1 {TJIT FFI UNREGISTERED}} {1 {TJIT FFI UNREGISTERED} 0} {1 {NULL pointer where a pointer to sqlite3 is due} 0}}
+
+test ffi-3.2 {scalar output, struct by value, arrays in and out} -constraints {libc libm} -body {
+    namespace eval ::ffa {
+        tjit::cfunc m frexp {x:double exp:int:out} double
+        tjit::cstruct div_t {quot:int rem:int}
+        tjit::cfunc c div {a:int b:int} struct.div_t
+        tjit::cfunc c {memcpy copy3} {dst:double[3]:out src:double[3] n:size_t} pointer
+        tjit::proc split {x:double} { set m [frexp $x e]; list $m $e }
+        tjit::proc both {a:int b:int} { div $a $b }
+        tjit::proc dup {l} { copy3 out $l 24; return $out }
+    }
+    list [::ffa::frexp 8.0 e] $e [::ffa::split 10.0] [::ffa::div 17 5] [::ffa::both -17 5] \
+        [::ffa::copy3 o {1.5 2.5 3.5} 24] $o [::ffa::dup {7 8 9}] [::ffa::div_t size] \
+        [catch {::ffa::copy3 o {1 2 3 4} 24} m] $m
+} -match glob -result {0.5 4 {0.625 4} {quot 3 rem 2} {quot -3 rem -2} 0x*^ {1.5 2.5 3.5} {7.0 8.0 9.0} 8 1 {list of 4 elements for an array of 3}}
+
+test ffi-3.3 {structs: out parameter, nested access, new/get/set/free} -constraints libc -body {
+    namespace eval ::ffs3 {
+        tjit::cstruct pt {x:int32 y:int32}
+        tjit::cstruct box {name:char[8] tl:struct.pt br:struct.pt flags:uint8[4] scale:double}
+        tjit::cfunc c {memcpy copybox} {dst:struct.box:out src:struct.box n:size_t} pointer
+        tjit::proc roundtrip {b} { copybox out $b [box size]; return $out }
+    }
+    set b {name abc tl {x 1 y 2} br {x 3 y 4} flags {1 2 3} scale 0.5}
+    set r [::ffs3::roundtrip $b]
+    set p [::ffs3::box new $b]
+    ::ffs3::box set $p {scale 2.0 name toolongname}
+    set g [::ffs3::box get $p]
+    ::ffs3::box free $p
+    list $r $g [::ffs3::box size] [::ffs3::box fields] [catch {::ffs3::box get $p} m] [catch {::ffs3::box new {nope 1}} m] $m
+} -result {{name abc tl {x 1 y 2} br {x 3 y 4} flags {1 2 3 0} scale 0.5} {name toolong tl {x 1 y 2} br {x 3 y 4} flags {1 2 3 0} scale 2.0} 40 {name tl br flags scale} 1 1 {unknown struct field "nope"}}
+
+test ffi-3.4 {zlib: an output buffer sized by an inout length} -constraints libz -body {
+    namespace eval ::ffz {
+        tjit::cfunc z compressBound {n:ulong} ulong
+        tjit::cfunc z compress {dst:bytes[dlen]:out dlen:ulong:inout src:bytes slen:ulong} int
+        tjit::cfunc z uncompress {dst:bytes[dlen]:out dlen:ulong:inout src:bytes slen:ulong} int
+        tjit::proc roundtrip {data:bytes} {
+            set n [string length $data]
+            set clen [compressBound $n]
+            set rc [compress c clen $data $n]
+            set ulen $n
+            set rc2 [uncompress u ulen $c [string length $c]]
+            list $rc $rc2 [expr {[string length $c] == $clen}] [expr {$u eq $data}]
+        }
+    }
+    set data [string repeat "hello tjit " 1000]
+    set r [::ffz::roundtrip $data]
+    set clen [::ffz::compressBound [string length $data]]
+    ::ffz::compress c clen $data [string length $data]
+    list $r [expr {$clen < 200}] [string equal [zlib decompress $c] $data]
+} -result {{0 0 1 1} 1 1}
+
+# ---------------------------------------------------------------- phase 3
+test ffi-4.1 {callbacks: qsort with a Tcl comparison; errors in the callback} -constraints libc -body {
+    namespace eval ::ffq {
+        tjit::cstruct ival {v:int32}
+        tjit::ccallback cmp {a:pointer.ival b:pointer.ival} int
+        tjit::cfunc c qsort {base:int32[n]:inout n:size_t size:size_t cmp:callback.cmp}
+        proc desc {a b} { expr {[ival get $b] eq [ival get $a] ? 0 : [dict get [ival get $b] v] - [dict get [ival get $a] v]} }
+        proc boom {a b} { error "no order" }
+        tjit::proc sorted {l} { set n [llength $l]; qsort l $n 4 ::ffq::desc; return $l }
+    }
+    set l {3 1 4 1 5 9 2 6}
+    ::ffq::qsort l 8 4 ::ffq::desc
+    list $l [::ffq::sorted {10 30 20}] [catch {::ffq::qsort l 8 4 ::ffq::boom} m] $m
+} -result {{9 6 5 4 3 2 1 1} {30 20 10} 1 {no order}}
+
+test ffi-4.2 {callbacks: sqlite3_exec rows as string arrays} -constraints sqlite -body {
+    namespace eval ::ffx {
+        tjit::cfunc sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
+        tjit::cfunc sqlite3 sqlite3_close {db:pointer.sqlite3:dispose} int
+        tjit::ccallback row {arg:pointer n:int vals:string[n] cols:string[n]} int
+        tjit::cfunc sqlite3 sqlite3_exec {db:pointer.sqlite3 sql:string cb:callback.row arg:pointer err:pointer} int
+        variable rows {}
+        proc collect {arg n vals cols} { variable rows; lappend rows [dict create {*}[concat {*}[lmap c $cols v $vals {list $c $v}]]]; return 0 }
+    }
+    ::ffx::sqlite3_open :memory: db
+    ::ffx::sqlite3_exec $db "CREATE TABLE t(a, b); INSERT INTO t VALUES (1, 'x'), (2, 'y')" NULL NULL NULL
+    set rc [::ffx::sqlite3_exec $db "SELECT a, b FROM t" ::ffx::collect NULL NULL]
+    ::ffx::sqlite3_close $db
+    list $rc $::ffx::rows
+} -result {0 {{a 1 b x} {a 2 b y}}}
+
+test ffi-4.3 {variadic: snprintf from Tcl and from compiled code} -constraints libc -body {
+    namespace eval ::ffv {
+        tjit::cfunc c snprintf {buf:bytes[n]:out n:size_t fmt:string ...} int
+        tjit::proc fmt {a:int s:string d:double} {
+            set k [snprintf b 64 "%d|%s|%.3f|%5.1f" int $a string $s double $d double 2.25]
+            list $k [string range $b 0 $k-1]
+        }
+    }
+    set k [::ffv::snprintf b 32 "%s=%d" string x int 7]
+    list $k [string range $b 0 $k-1] [::ffv::fmt 42 abc 3.14159] [catch {::ffv::snprintf b 8 "%d" 7} m]
+} -result {3 x=7 {18 {42|abc|3.142|  2.2}} 1}
 
 cleanupTests

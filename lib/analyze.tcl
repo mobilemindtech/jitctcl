@@ -1400,12 +1400,15 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                         set ffPs [dict get $ffF params]
                         set ffArgv [lrange $words 1 end]
                         set ffCn [dict get $ffF cname]
-                        if {[llength $ffArgv] != [llength $ffPs]} {
-                            Err $P $pc "wrong # args in call to C function $ffCn (expected [llength $ffPs], got [llength $ffArgv])"
+                        set ffN [llength $ffPs]
+                        set ffExtra [lrange $ffArgv $ffN end]
+                        if {[llength $ffArgv] < $ffN || (![dict get $ffF variadic] && [llength $ffExtra])
+                                || [llength $ffExtra] % 2} {
+                            Err $P $pc "wrong # args in call to C function $ffCn (expected $ffN[expr {[dict get $ffF variadic] ? " and type value pairs" : ""}], got [llength $ffArgv])"
                         }
                         set ffNames [lmap x [dict get $P bc vars] {dict get $x name}]
                         set ffOuts {}
-                        foreach ffW $ffArgv ffP $ffPs {
+                        foreach ffW [lrange $ffArgv 0 $ffN-1] ffP $ffPs {
                             set ffWhat "argument \"[dict get $ffP name]\" of C function $ffCn"
                             if {[dict get $ffP out]} {
                                 if {![HasA $ffW text] || [string match *::* [A $ffW text]] || [string match *(* [A $ffW text]]} {
@@ -1414,6 +1417,9 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                                 set ffV [lsearch -exact $ffNames [A $ffW text]]
                                 if {$ffV >= 0 && [dict get $localT $ffV] in {link larray}} {
                                     Err $P $pc "$ffWhat is an output: give a local variable, not a linked one"
+                                }
+                                if {$ffV < 0 && [dict get $ffP dir] eq "inout"} {
+                                    Err $P $pc "$ffWhat is read and set: give a local variable that holds its value"
                                 }
                                 lappend ffOuts $ffV
                                 if {$ffV >= 0} {
@@ -1429,7 +1435,20 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                                 default { needStr $P $pc $ffW $ffWhat }
                             }
                         }
-                        dict set calls $pc [list ffi [lindex $res 1] $ffOuts]
+                        # variadic: TYPE VALUE pairs, the type a literal
+                        set ffVt {}
+                        foreach {ffT ffW} $ffExtra {
+                            if {![HasA $ffT text]} { Err $P $pc "a variadic argument of $ffCn needs a literal type before its value" }
+                            if {[catch {::tjit::ffi::Type [A $ffT text] "a variadic argument of $ffCn"} ffD]} { Err $P $pc $ffD }
+                            switch -- [dict get $ffD kind] {
+                                int { if {[needNum $P $pc $ffW "a variadic argument of $ffCn"] eq "double"} { Err $P $pc "a variadic [A $ffT text] argument of $ffCn got a double" } }
+                                double { needNum $P $pc $ffW "a variadic argument of $ffCn" }
+                                string - pointer { needStr $P $pc $ffW "a variadic argument of $ffCn" }
+                                default { Err $P $pc "variadic arguments are numbers, strings or pointers ([A $ffT text], $ffCn)" }
+                            }
+                            lappend ffVt $ffD
+                        }
+                        dict set calls $pc [list ffi [lindex $res 1] $ffOuts $ffVt]
                         switch -- [dict get $ffF ret kind] {
                             int { lappend stack [V int] }
                             double { lappend stack [V double] }

@@ -1655,104 +1655,252 @@ proc ::tjit::codegen::HasTail {info idx procs} {
     return 0
 }
 
-# A call of a C function declared with tjit::cfunc (§44): the arguments
-# converted to the C types (integers range-checked), outputs through
-# temporaries put in their locals after the call, the result typed.
+# A call of a C function declared with tjit::cfunc (§44-45).  Stages: the
+# argument values (boxing, infallible), the scalar conversions, the arrays,
+# buffers and structs (their lengths may be other arguments), the call, the
+# outputs put in their locals, the frees.  A failed conversion goes to the
+# call's own exit, which frees what was allocated.
 proc ::tjit::codegen::FfiC {res argv base} {
-    variable ffiUsed
-    lassign $res - id outs
+    variable ffiUsed; variable ffiSeq
+    lassign $res - id outs vtypes
     dict set ffiUsed $id 1
     set f [dict get $::tjit::ffi::funcs $id]
-    set pre ""; set post ""; set cargs {}; set after ""
+    set ps [dict get $f params]
+    set fl _ff[incr ffiSeq]
+    set E [label E_out]
+    set decls ""; set box ""; set conv1 ""; set conv2 ""; set after ""; set frees ""; set post ""
+    set cargs {}; set hascb 0
+    set nfix [llength $ps]
+    # the C value of an integer argument (a length), before and after the call
+    set lenIn {}; set lenOut {}
     set j 0; set oi 0
-    foreach av $argv p [dict get $f params] {
+    foreach p $ps {
+        if {[dict get $p kind] eq "int"} {
+            if {[dict get $p out]} {
+                dict set lenIn $j "(Tcl_WideInt)_fo$j"; dict set lenOut $j "(Tcl_WideInt)_fo$j"
+            } else {
+                dict set lenIn $j "_fa$j"; dict set lenOut $j "_fa$j"
+            }
+        }
+        incr j
+    }
+    proc LenOf {p which} {
+        upvar 1 lenIn lenIn lenOut lenOut
+        if {[dict get $p lenidx] >= 0} { return [dict get [set $which] [dict get $p lenidx]] }
+        return [dict get $p len]
+    }
+    set j 0
+    foreach av [lrange $argv 0 $nfix-1] p $ps {
         lassign $av kk v
         set ct [dict get $p ctype]
+        set k [dict get $p kind]
         if {[dict get $p out]} {
-            append pre "$ct _fo$j = 0; "
-            lappend cargs "&_fo$j"
             set lv [lindex $outs $oi]; incr oi
-            if {$lv >= 0} {
-                set box [switch -- [dict get $p kind] {
-                    int { set _ "Tcl_NewWideIntObj((Tcl_WideInt)_fo$j)" }
-                    double { set _ "Tcl_NewDoubleObj((double)_fo$j)" }
-                    pointer { set _ "jt_ffi_ptrobj(_fo$j, [cstr [dict get $p tag]])" }
-                }]
-                append after " JT_OSET(v$lv, $box);[RefreshVar $lv]"
+            set io [expr {[dict get $p dir] eq "inout"}]
+            if {$io} {
+                append decls "Tcl_Obj *_fi$j = v$lv; "
+                append conv1 "if (!_fi$j) \{ jt_err_novar(interp, [cstr [dict get $p name]], 0); goto $fl; \} "
             }
+            set set ""
+            switch -- $k {
+                int - double {
+                    append decls "$ct _fo$j = 0; "
+                    if {$io} {
+                        if {$k eq "int"} {
+                            set neg [expr {[string match unsigned* $ct] || $ct eq "size_t" ? "_w$j < 0 || " : ""}]
+                            append conv1 "\{ Tcl_WideInt _w$j; if (Tcl_GetWideIntFromObj(interp, _fi$j, &_w$j) != TCL_OK) goto $fl; if (${neg}(Tcl_WideInt)($ct)_w$j != _w$j) \{ jt_ffi_range(interp, _w$j, [cstr $ct]); goto $fl; \} _fo$j = ($ct)_w$j; \} "
+                        } else {
+                            append conv1 "\{ double _d$j; if (Tcl_GetDoubleFromObj(interp, _fi$j, &_d$j) != TCL_OK) goto $fl; _fo$j = ($ct)_d$j; \} "
+                        }
+                    }
+                    lappend cargs "&_fo$j"
+                    set set [expr {$k eq "int" ? "Tcl_NewWideIntObj((Tcl_WideInt)_fo$j)" : "Tcl_NewDoubleObj((double)_fo$j)"}]
+                }
+                pointer {
+                    append decls "void *_fo$j = NULL; "
+                    if {$io} {
+                        append conv1 "if (jt_ffi_ptr(interp, _fi$j, [cstr [dict get $p tag]], JT_P_NULLOK, &_fo$j) != TCL_OK) goto $fl; "
+                    }
+                    lappend cargs "&_fo$j"
+                    set set "jt_ffi_ptrobj(_fo$j, [cstr [dict get $p tag]], 1)"
+                }
+                array {
+                    set code [dict get $p elem code]
+                    append decls "void *_fA$j = NULL; Tcl_WideInt _fn$j = 0; "
+                    append conv2 "_fn$j = [LenOf $p lenIn]; if (!(_fA$j = jt_ffi_arr_in(interp, [expr {$io ? "_fi$j" : "NULL"}], $code, _fn$j))) goto $fl; "
+                    lappend cargs "($ct)_fA$j"
+                    append frees " jt_ffi_free(_fA$j);"
+                    set set "jt_ffi_arr_out(_fA$j, [LenOf $p lenOut] < _fn$j ? [LenOf $p lenOut] : _fn$j, $code)"
+                }
+                buf {
+                    append decls "unsigned char *_fB$j = NULL; Tcl_WideInt _fn$j = 0; "
+                    append conv2 "_fn$j = [LenOf $p lenIn]; if (!(_fB$j = jt_ffi_buf(interp, _fn$j, [expr {$io ? "_fi$j" : "NULL"}]))) goto $fl; "
+                    lappend cargs "_fB$j"
+                    append frees " jt_ffi_free(_fB$j);"
+                    set set "jt_ffi_bufobj(_fB$j, [LenOf $p lenOut], _fn$j)"
+                }
+                struct {
+                    set sn [dict get $p sname]
+                    append decls "void *_fS$j = NULL; "
+                    append conv2 "if (!(_fS$j = jt_ffi_struct_new(interp, [cstr $sn], [expr {$io ? "_fi$j" : "NULL"}]))) goto $fl; "
+                    lappend cargs "(jts_$sn *)_fS$j"
+                    append frees " jt_ffi_free(_fS$j);"
+                    set set "jt_ffi_struct_get([cstr $sn], _fS$j)"
+                }
+            }
+            if {$lv >= 0} { append after " JT_OSET(v$lv, $set);[RefreshVar $lv]" }
             incr j
             continue
         }
-        switch -- [dict get $p kind] {
+        switch -- $k {
             int - double {
-                set dt [expr {[dict get $p kind] eq "int" ? "int" : "double"}]
-                set a _fa$j
-                if {[K $v] in {num obj char}} {
-                    if {[K $v] eq "num"} {
-                        lassign [NumSlot $kk] nt ni nd
-                        if {$dt eq "int"} {
-                            append pre "Tcl_WideInt $a; if (jt_num_int(interp, $nt, $ni, $nd, &$a) != TCL_OK) goto [label E_out]; "
-                        } else {
-                            append pre "double $a = [AsDouble $nt $ni $nd]; "
-                        }
+                set dt [expr {$k eq "int" ? "int" : "double"}]
+                set a [expr {$k eq "int" ? "_fa$j" : "_fd$j"}]
+                append decls "[expr {$dt eq "int" ? "Tcl_WideInt" : "double"}] $a = 0; "
+                if {[K $v] eq "num"} {
+                    lassign [NumSlot $kk] nt ni nd
+                    if {$dt eq "int"} {
+                        append conv1 "if (jt_num_int(interp, $nt, $ni, $nd, &$a) != TCL_OK) goto $fl; "
                     } else {
-                        lassign [Obj $kk $v] p1 o p2
-                        if {$dt eq "int"} {
-                            append pre "${p1}Tcl_WideInt $a; int _r$j = Tcl_GetWideIntFromObj(interp, $o, &$a);$p2 if (_r$j != TCL_OK) goto [label E_out]; "
-                        } else {
-                            append pre "${p1}double $a; int _r$j = Tcl_GetDoubleFromObj(interp, $o, &$a);$p2 if (_r$j != TCL_OK) goto [label E_out]; "
-                        }
+                        append conv1 "$a = [AsDouble $nt $ni $nd]; "
                     }
+                } elseif {[K $v] in {obj char}} {
+                    lassign [Obj $kk $v] p1 o p2
+                    append box $p1; append post $p2
+                    set get [expr {$dt eq "int" ? "Tcl_GetWideIntFromObj" : "Tcl_GetDoubleFromObj"}]
+                    append conv1 "if ($get\(interp, $o, &$a) != TCL_OK) goto $fl; "
                 } else {
-                    append pre "[expr {$dt eq "int" ? "Tcl_WideInt" : "double"}] $a = [coerce [E $kk $v] [K $v] $dt]; "
+                    append conv1 "$a = [coerce [E $kk $v] [K $v] $dt]; "
                 }
                 if {$dt eq "int"} {
-                    # the value must fit the C type (unsigned: not negative)
                     set neg [expr {[string match unsigned* $ct] || $ct eq "size_t" ? "$a < 0 || " : ""}]
-                    append pre "if (${neg}(Tcl_WideInt)($ct)$a != $a) \{ jt_ffi_range(interp, $a, [cstr $ct]); goto [label E_out]; \} "
+                    append conv1 "if (${neg}(Tcl_WideInt)($ct)$a != $a) \{ jt_ffi_range(interp, $a, [cstr $ct]); goto $fl; \} "
                 }
                 lappend cargs "($ct)$a"
             }
             string {
                 lassign [Obj $kk $v] p1 o p2
-                append pre $p1; append post $p2
+                append box $p1; append post $p2
                 lappend cargs "Tcl_GetStringFromObj($o, NULL)"
             }
             bytes {
                 lassign [Obj $kk $v] p1 o p2
-                append pre "${p1}const unsigned char *_fb$j = Tcl_GetBytesFromObj(interp, $o, NULL); if (!_fb$j) \{$p2 goto [label E_out]; \} "
-                append post $p2
+                append box $p1; append post $p2
+                append decls "const unsigned char *_fb$j = NULL; "
+                append conv1 "if (!(_fb$j = Tcl_GetBytesFromObj(interp, $o, NULL))) goto $fl; "
                 lappend cargs "_fb$j"
             }
             pointer {
                 lassign [Obj $kk $v] p1 o p2
-                append pre "${p1}void *_fp$j; if (jt_ffi_ptr(interp, $o, [cstr [dict get $p tag]], &_fp$j) != TCL_OK) \{$p2 goto [label E_out]; \} "
-                append post $p2
+                append box $p1; append post $p2
+                append decls "void *_fp$j = NULL; "
+                set flags [expr {[dict get $p nullok] ? "JT_P_NULLOK" : "0"}]
+                append conv1 "if (jt_ffi_ptr(interp, $o, [cstr [dict get $p tag]], $flags, &_fp$j) != TCL_OK) goto $fl; "
                 lappend cargs "_fp$j"
+                if {[dict get $p dispose]} { append after " jt_ffi_unreg(_fp$j);" }
+            }
+            callback {
+                lassign [Obj $kk $v] p1 o p2
+                append box $p1; append post $p2
+                append decls "void *_fc$j = NULL; "
+                append conv1 "if (jt_ffi_cb(interp, [cstr [dict get $p cbname]], $o, &_fc$j) != TCL_OK) goto $fl; "
+                lappend cargs "_fc$j"
+                set hascb 1
+            }
+            array {
+                lassign [Obj $kk $v] p1 o p2
+                append box $p1; append post $p2
+                append decls "void *_fA$j = NULL; "
+                # a declared length bounds the list
+                set cap [expr {[dict get $p len] eq "" ? -1 : [LenOf $p lenIn]}]
+                append conv2 "if (!(_fA$j = jt_ffi_arr_in(interp, $o, [dict get $p elem code], $cap))) goto $fl; "
+                lappend cargs "($ct)_fA$j"
+                append frees " jt_ffi_free(_fA$j);"
+            }
+            struct {
+                lassign [Obj $kk $v] p1 o p2
+                append box $p1; append post $p2
+                set sn [dict get $p sname]
+                append decls "void *_fS$j = NULL; "
+                append conv2 "if (!(_fS$j = jt_ffi_struct_new(interp, [cstr $sn], $o))) goto $fl; "
+                lappend cargs "(jts_$sn *)_fS$j"
+                append frees " jt_ffi_free(_fS$j);"
             }
         }
         incr j
     }
+    # variadic arguments: TYPE VALUE pairs (the C default promotions)
+    set x 0
+    foreach {tw av} [lrange $argv $nfix end] d $vtypes {
+        lassign $av kk v
+        set k [dict get $d kind]; set ct [dict get $d ctype]
+        switch -- $k {
+            int - double {
+                set dt [expr {$k eq "int" ? "int" : "double"}]
+                set a _fv$x
+                append decls "[expr {$dt eq "int" ? "Tcl_WideInt" : "double"}] $a = 0; "
+                if {[K $v] eq "num"} {
+                    lassign [NumSlot $kk] nt ni nd
+                    append conv1 [expr {$dt eq "int" ? "if (jt_num_int(interp, $nt, $ni, $nd, &$a) != TCL_OK) goto $fl; " : "$a = [AsDouble $nt $ni $nd]; "}]
+                } elseif {[K $v] in {obj char}} {
+                    lassign [Obj $kk $v] p1 o p2
+                    append box $p1; append post $p2
+                    append conv1 "if ([expr {$dt eq "int" ? "Tcl_GetWideIntFromObj" : "Tcl_GetDoubleFromObj"}](interp, $o, &$a) != TCL_OK) goto $fl; "
+                } else {
+                    append conv1 "$a = [coerce [E $kk $v] [K $v] $dt]; "
+                }
+                if {$dt eq "int"} {
+                    set neg [expr {[string match unsigned* $ct] || $ct eq "size_t" ? "$a < 0 || " : ""}]
+                    append conv1 "if (${neg}(Tcl_WideInt)($ct)$a != $a) \{ jt_ffi_range(interp, $a, [cstr $ct]); goto $fl; \} "
+                    # narrower than int: passed as int
+                    lappend cargs [expr {[dict get $d code] in {1 2 3 4} ? "(int)$a" : "($ct)$a"}]
+                } else {
+                    lappend cargs "(double)$a"
+                }
+            }
+            string {
+                lassign [Obj $kk $v] p1 o p2
+                append box $p1; append post $p2
+                lappend cargs "Tcl_GetStringFromObj($o, NULL)"
+            }
+            pointer {
+                lassign [Obj $kk $v] p1 o p2
+                append box $p1; append post $p2
+                append decls "void *_fv$x = NULL; "
+                append conv1 "if (jt_ffi_ptr(interp, $o, \"\", 0, &_fv$x) != TCL_OK) goto $fl; "
+                lappend cargs "_fv$x"
+            }
+        }
+        incr x
+    }
     set call "jtf_$id\([::join $cargs {, }])"
     set rt [dict get $f ret]
-    set c "  \{ $pre\n"
     set dl {}
     foreach av $argv { lappend dl {*}$av }
-    switch -- [dict get $rt kind] {
-        void { append c "    $call;$post$after[Drops $dl]\n" }
+    set c "  \{ $decls\n    $box\n    $conv1\n    $conv2\n"
+    set rk [dict get $rt kind]
+    switch -- $rk {
+        void { append c "    $call;\n" }
+        struct { append c "    jts_[dict get $rt sname] _fr = $call;\n" }
+        default { append c "    [dict get $rt ctype] _fr = $call;\n" }
+    }
+    append c "   $after$frees$post\n"
+    if {$hascb} { append c "    if (jt_cb_pending(interp)) goto $E;\n" }
+    switch -- $rk {
+        void { append c "   [Drops $dl]\n" }
         int {
-            append c "    [dict get $rt ctype] _fr = $call;$post$after[Drops $dl]\n"
             if {[string match unsigned* [dict get $rt ctype]] || [dict get $rt ctype] eq "size_t"} {
                 # an unsigned 64-bit result above the largest Tcl_WideInt
                 append c "    if ((unsigned long long)_fr > 9223372036854775807ULL) goto [label E_ovf];\n"
             }
-            append c "    [slot $base int] = (Tcl_WideInt)_fr;\n"
+            append c "   [Drops $dl] [slot $base int] = (Tcl_WideInt)_fr;\n"
         }
-        double { append c "    [slot $base double] = (double)$call;$post$after[Drops $dl]\n" }
-        string { append c "    \{ Tcl_Obj *_z = jt_ffi_str($call); Tcl_IncrRefCount(_z);$post$after[Drops $dl] [slot $base obj] = _z; \}\n" }
-        pointer { append c "    \{ Tcl_Obj *_z = jt_ffi_ptrobj($call, [cstr [dict get $rt tag]]); Tcl_IncrRefCount(_z);$post$after[Drops $dl] [slot $base obj] = _z; \}\n" }
+        double { append c "   [Drops $dl] [slot $base double] = (double)_fr;\n" }
+        string { append c "    \{ Tcl_Obj *_z = jt_ffi_str(_fr); Tcl_IncrRefCount(_z);[Drops $dl] [slot $base obj] = _z; \}\n" }
+        pointer { append c "    \{ Tcl_Obj *_z = jt_ffi_ptrobj(_fr, [cstr [dict get $rt tag]], 1); Tcl_IncrRefCount(_z);[Drops $dl] [slot $base obj] = _z; \}\n" }
+        struct { append c "    \{ Tcl_Obj *_z = jt_ffi_struct_get([cstr [dict get $rt sname]], &_fr); Tcl_IncrRefCount(_z);[Drops $dl] [slot $base obj] = _z; \}\n" }
     }
-    append c "  \}\n"
+    append c "    if (0) \{ $fl:$frees$post goto $E; \}\n  \}\n"
     return $c
 }
 
@@ -2961,6 +3109,7 @@ proc ::tjit::codegen::module {procs infos} {
     set bodies ""
     variable deferIdx {}
     variable ffiUsed {}
+    variable ffiSeq 0
     dict for {fq P} $procs {
         set i [dict get $P idx]
         append bodies "/* ---- $fq ---- */\n"
@@ -2988,6 +3137,14 @@ proc ::tjit::codegen::module {procs infos} {
     # C functions called (tjit::cfunc): their prototypes
     if {[dict size $ffiUsed]} {
         set protos ""
+        set sns {}
+        foreach id [dict keys $ffiUsed] {
+            set fd [dict get $::tjit::ffi::funcs $id]
+            foreach p [list {*}[dict get $fd params] [dict get $fd ret]] {
+                if {[dict get $p kind] eq "struct"} { lappend sns [dict get $p sname] }
+            }
+        }
+        append protos [::tjit::ffi::StructDecls [lsort -unique $sns]]
         foreach id [lsort -integer [dict keys $ffiUsed]] { append protos [::tjit::ffi::Proto $id] "\n" }
         set bodies "$protos\n$bodies"
     }
