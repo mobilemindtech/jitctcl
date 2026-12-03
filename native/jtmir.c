@@ -716,6 +716,41 @@ static int AddrCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]
     return TCL_OK;
 }
 
+/* jtmir::cmdsym cmdName ?symbol?: for a command bound by jtmir::bind, the
+ * address of its proc, of its client data and of the exported function
+ * symbol of its unit, which stays loaded from then on (an FFI callback calls
+ * the function while the command still has that proc and client data) */
+static int CmdSymCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    Tcl_CmdInfo info;
+    Unit *u;
+    void *f;
+    Tcl_Obj *r;
+    (void)cd;
+    if (objc != 2 && objc != 3) { Tcl_WrongNumArgs(interp, 1, objv, "cmdName ?symbol?"); return TCL_ERROR; }
+    if (!Tcl_GetCommandInfo(interp, Tcl_GetString(objv[1]), &info) || info.deleteProc != CmdDeleted) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("\"%s\" is not a command of jtmir code", Tcl_GetString(objv[1])));
+        return TCL_ERROR;
+    }
+    u = info.deleteData;
+    if (objc == 2) {
+        /* only the proc and client data: is it still the same code? */
+        r = Tcl_NewListObj(0, NULL);
+        Tcl_ListObjAppendElement(NULL, r, Tcl_NewWideIntObj((Tcl_WideInt)(intptr_t)info.objProc));
+        Tcl_ListObjAppendElement(NULL, r, Tcl_NewWideIntObj((Tcl_WideInt)(intptr_t)info.objClientData));
+        Tcl_SetObjResult(interp, r);
+        return TCL_OK;
+    }
+    f = FindFunc(u, Tcl_GetString(objv[2]));
+    if (!f) { Tcl_SetObjResult(interp, Tcl_ObjPrintf("no exported function \"%s\"", Tcl_GetString(objv[2]))); return TCL_ERROR; }
+    u->refs++;
+    r = Tcl_NewListObj(0, NULL);
+    Tcl_ListObjAppendElement(NULL, r, Tcl_NewWideIntObj((Tcl_WideInt)(intptr_t)info.objProc));
+    Tcl_ListObjAppendElement(NULL, r, Tcl_NewWideIntObj((Tcl_WideInt)(intptr_t)info.objClientData));
+    Tcl_ListObjAppendElement(NULL, r, Tcl_NewWideIntObj((Tcl_WideInt)(intptr_t)f));
+    Tcl_SetObjResult(interp, r);
+    return TCL_OK;
+}
+
 /* jtmir::interp: the address of the interpreter (FFI callbacks call into it) */
 static int InterpCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     (void)cd; (void)objc; (void)objv;
@@ -859,6 +894,7 @@ DLLEXPORT int Jtmir_Init(Tcl_Interp *interp) {
     Tcl_CreateObjCommand(interp, "::jtmir::dlopen", DlopenCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::dlsym", DlsymCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::addr", AddrCmd, d, NULL);
+    Tcl_CreateObjCommand(interp, "::jtmir::cmdsym", CmdSymCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::interp", InterpCmd, NULL, NULL);
     jt_ffi_init(interp);
     return Tcl_PkgProvide(interp, PACKAGE_NAME, PACKAGE_VERSION);

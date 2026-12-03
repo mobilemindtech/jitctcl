@@ -10,6 +10,7 @@
 #                                    tjit::procs
 #   tjit::cstruct NAME FIELDS        declare a C struct: a command NAME
 #                                    (new, free, get, set, size)
+#   tjit::cunion NAME FIELDS         declare a C union (the same command)
 #   tjit::ccallback NAME PARAMS ?RET? ?DEFAULT?
 #                                    declare a callback type: a parameter
 #                                    callback.NAME takes a command prefix
@@ -20,6 +21,7 @@
 #   inout   the same, and the variable's value goes in
 #   dispose (pointer) the pointer is unregistered after the call
 #   nullok  (pointer.TAG) NULL is accepted
+#   byval   (struct.NAME) the struct is passed by value
 # The last parameter may be "...": a variadic function; the extra arguments
 # are pairs TYPE VALUE.
 #
@@ -27,8 +29,10 @@
 # uint64 size_t intptr (integers, range-checked), float double, string
 # (const char *), bytes (a byte array, in), bytes[LEN] (a byte buffer,
 # out/inout), T[] T[LEN] (arrays of numbers, strings or pointers, as lists),
-# pointer, pointer.TAG ("0xADDR^TAG"), struct.NAME (a pointer to a struct,
-# as a dict; a struct by value as a result), callback.NAME, void (result).
+# pointer, pointer.TAG ("0xADDR^TAG"), struct.NAME and union.NAME (a pointer
+# to a struct, as a dict; by value with byval, and as a result),
+# struct.NAME[] (an array of structs, as a list of dicts), callback.NAME,
+# void (result).  Struct fields: name:type, name:type:BITS (a bit field).
 # LEN: a number or the name of another (integer) parameter.
 
 namespace eval ::tjit::ffi {
@@ -70,14 +74,16 @@ proc ::tjit::ffi::Type {t what} {
             return [dict merge $d [dict create kind buf ctype {unsigned char *} len $len]]
         }
         set e [Type $et "an element of $what"]
-        if {[dict get $e kind] ni {int double string pointer}} { Fail TYPE "arrays of $et are not supported ($what)" }
+        if {[dict get $e kind] ni {int double string pointer struct}} { Fail TYPE "arrays of $et are not supported ($what)" }
         return [dict merge $d [dict create kind array ctype "[dict get $e ctype] *" len $len elem $e]]
     }
     if {[regexp {^pointer\.(\w+)$} $t -> tag]} {
         return [dict merge $d [dict create kind pointer ctype {void *} code [dict get $codes PTR] tag $tag]]
     }
-    if {[regexp {^struct\.(\w+)$} $t -> sn]} {
-        if {![dict exists $structs $sn]} { Fail TYPE "unknown struct \"$sn\" for $what (tjit::cstruct)" }
+    if {[regexp {^(struct|union)\.(\w+)$} $t -> sk sn]} {
+        if {![dict exists $structs $sn] || [dict get $structs $sn union] != ($sk eq "union")} {
+            Fail TYPE "unknown $sk \"$sn\" for $what (tjit::c$sk)"
+        }
         return [dict merge $d [dict create kind struct ctype "jts_$sn" sname $sn]]
     }
     if {[regexp {^callback\.(\w+)$} $t -> cn]} {
@@ -113,10 +119,11 @@ proc ::tjit::ffi::Params {params what {callback 0}} {
         }
         set d [Type $pt "parameter $pn of $what"]
         set dir in
-        dict set d dispose 0; dict set d nullok 0
+        dict set d dispose 0; dict set d nullok 0; dict set d byval 0
         foreach a $anns {
             switch -- $a {
                 out - inout { set dir $a }
+                byval { dict set d byval 1 }
                 dispose { dict set d dispose 1 }
                 nullok { dict set d nullok 1 }
                 default { Fail PARAM "unknown annotation \"$a\" of parameter $pn of $what" }
@@ -133,6 +140,7 @@ proc ::tjit::ffi::Params {params what {callback 0}} {
         if {([dict get $d dispose] || [dict get $d nullok]) && $k ne "pointer"} { Fail PARAM "dispose and nullok are for pointers ($pn of $what)" }
         if {$k eq "callback" && $callback} { Fail TYPE "callbacks cannot take callbacks ($pn of $what)" }
         if {$k eq "struct" && $callback} { Fail TYPE "callbacks cannot take structs ($pn of $what)" }
+        if {[dict get $d byval] && ($k ne "struct" || $dir ne "in")} { Fail PARAM "byval is for struct inputs ($pn of $what)" }
         dict set d name $pn
         dict set d dir $dir
         dict set d out [expr {$dir ne "in"}]
@@ -272,32 +280,97 @@ proc ::tjit::ffi::VCall {id fq args} {
 }
 
 # structs: the layout by the C rules (natural alignment), checked against
-# the C compiler's in generated code (static assertion)
+# the C compiler's in generated code (static assertion).  Bit fields follow
+# the platform's rules: those of the System V ABI (gcc, clang), or of MSVC
+# on Windows (where mingw's gcc follows them too).
 proc ::tjit::cstruct {name fields} {
-    variable ::tjit::ffi::structs; variable ::tjit::ffi::codes
-    if {![regexp {^\w+$} $name]} { return -code error -errorcode {TJIT FFI STRUCT} "bad struct name \"$name\"" }
-    set off 0; set align 1; set desc {}; set cdecl {}; set fl {}
-    set ptr $::tcl_platform(pointerSize)
+    ::tjit::ffi::Layout $name $fields 0 [uplevel 1 {namespace current}]
+}
+
+# a union: every field at offset 0
+proc ::tjit::cunion {name fields} {
+    ::tjit::ffi::Layout $name $fields 1 [uplevel 1 {namespace current}]
+}
+
+proc ::tjit::ffi::Layout {name fields isunion ns} {
+    variable structs; variable codes
+    set what [expr {$isunion ? "union" : "struct"}]
+    if {![regexp {^\w+$} $name]} { Fail STRUCT "bad $what name \"$name\"" }
+    set ms [expr {$::tcl_platform(platform) eq "windows"}]
+    # bpos: the next free bit; run: the bit field unit being filled (MSVC)
+    set bpos 0; set size 0; set align 1; set desc {}; set cdecl {}; set fl {}
+    set run {}
+    # for the C declaration of a struct with bit fields: members {off size
+    # align decl kind} and the bytes of the bit fields
+    set mem {}; set bitbytes {}
     foreach fd $fields {
-        lassign [split $fd :] fn ft
-        if {$fn eq "" || $ft eq ""} { return -code error -errorcode {TJIT FFI FIELD} "bad field \"$fd\" of struct $name: name:type" }
+        set parts [split $fd :]
+        lassign $parts fn ft bits
+        if {$fn eq "" || $ft eq "" || [llength $parts] > 3} { Fail FIELD "bad field \"$fd\" of $what $name: name:type or name:type:BITS" }
+        if {$fn in $fl} { Fail FIELD "duplicate field $fn of $what $name" }
+        if {$isunion} { set bpos 0; set run {} }
         set count 1; set tag ""; set sub ""
-        if {[regexp {^(\w+)\[(\d+)\]$} $ft -> et count]} {
+        if {$bits ne ""} {
+            # a bit field
+            if {![string is integer -strict $bits] || $bits < 0} { Fail FIELD "bad width \"$bits\" of bit field $fn of $what $name" }
+            set d [Type $ft "bit field $fn of $what $name"]
+            if {[dict get $d kind] ne "int" || $ft in {size_t intptr}} { Fail FIELD "bit field $fn of $what $name: an integer type (int, uint, int8 ... uint64)" }
+            set code [dict get $d code]; set sz [Size $code]
+            if {$bits > $sz * 8} { Fail FIELD "bit field $fn of $what $name: $bits bits in a $ft" }
+            if {$ms} {
+                if {$bits == 0} {
+                    if {[llength $run]} { set bpos [expr {([lindex $run 0] + [lindex $run 1]) * 8}]; set run {} }
+                    continue
+                }
+                if {[llength $run] && [lindex $run 1] == $sz && [lindex $run 2] + $bits <= $sz * 8} {
+                    lassign $run o - used
+                    set shift $used
+                    lset run 2 [expr {$used + $bits}]
+                } else {
+                    set start [expr {[llength $run] ? [lindex $run 0] + [lindex $run 1] : ($bpos + 7) / 8}]
+                    set o [Align $start $sz]
+                    set shift 0
+                    set run [list $o $sz $bits]
+                }
+                set bpos [expr {([lindex $run 0] + [lindex $run 1]) * 8}]
+            } else {
+                set ub [expr {$sz * 8}]
+                if {$bits == 0} { set bpos [expr {($bpos + $ub - 1) / $ub * $ub}]; continue }
+                if {$bpos / $ub != ($bpos + $bits - 1) / $ub} { set bpos [expr {($bpos + $ub - 1) / $ub * $ub}] }
+                set o [expr {$bpos / $ub * $sz}]
+                set shift [expr {$bpos - $o * 8}]
+                incr bpos $bits
+            }
+            set align [expr {max($align, $sz)}]
+            set size [expr {max($size, ($bpos + 7) / 8)}]
+            lappend desc $fn $o $code 1 "" "" $shift $bits
+            lappend cdecl "[dict get $d ctype] $fn : $bits;"
+            for {set k [expr {$o + $shift / 8}]} {$k <= $o + ($shift + $bits - 1) / 8} {incr k} { dict set bitbytes $k 1 }
+            lappend fl $fn
+            continue
+        }
+        if {[llength $run]} { set bpos [expr {([lindex $run 0] + [lindex $run 1]) * 8}]; set run {} }
+        set off [expr {($bpos + 7) / 8}]
+        if {[regexp {^([\w.]+)\[(\d+)\]$} $ft -> et count]} {
+            if {$count < 1} { Fail FIELD "field $fn of $what $name: an array of at least one element" }
             if {$et eq "char"} {
-                set code [dict get $codes CHARS]; set sz 1; set al 1
+                set o [Align $off 1]
+                lappend desc $fn $o [dict get $codes CHARS] $count "" "" 0 0
                 lappend cdecl "char $fn\[$count\];"
-                lappend desc $fn [set o [::tjit::ffi::Align $off $al]] $code $count "" ""
-                set off [expr {$o + $count}]; set align [expr {max($align, $al)}]
+                lappend mem [list $o $count 1 [lindex $cdecl end] int]
+                set bpos [expr {($o + $count) * 8}]
+                set size [expr {max($size, $o + $count)}]
                 lappend fl $fn
                 continue
             }
             set ft $et
         }
-        set d [::tjit::ffi::Type $ft "field $fn of struct $name"]
+        set d [Type $ft "field $fn of $what $name"]
         switch -- [dict get $d kind] {
             int - double - string - pointer {
+                if {$isunion && [dict get $d kind] eq "string"} { Fail FIELD "field $fn of union $name: a string in a union could be read as any other member; use pointer or char\[N\]" }
                 set code [dict get $d code]
-                set sz [::tjit::ffi::Size $code]; set al $sz
+                set sz [Size $code]; set al $sz
                 set tag [dict get $d tag]
                 set ct [dict get $d ctype]
             }
@@ -306,23 +379,29 @@ proc ::tjit::cstruct {name fields} {
                 set code [dict get $codes STRUCT]
                 set sz [dict get $structs $sub size]; set al [dict get $structs $sub align]
                 set ct "jts_$sub"
-                if {$count != 1} { return -code error -errorcode {TJIT FFI FIELD} "arrays of structs are not supported (field $fn of $name)" }
             }
-            default { return -code error -errorcode {TJIT FFI FIELD} "field $fn of struct $name: type $ft is not supported in a struct" }
+            default { Fail FIELD "field $fn of $what $name: type $ft is not supported in a $what" }
         }
-        set o [::tjit::ffi::Align $off $al]
-        lappend desc $fn $o $code $count $tag $sub
+        set o [Align $off $al]
+        lappend desc $fn $o $code $count $tag $sub 0 0
         lappend cdecl [expr {$count > 1 ? "$ct $fn\[$count\];" : "$ct $fn;"}]
-        set off [expr {$o + $sz * $count}]
+        lappend mem [list $o [expr {$sz * $count}] $al [lindex $cdecl end] [expr {$code in {9 10} ? "float" : "int"}]]
+        set bpos [expr {($o + $sz * $count) * 8}]
+        set size [expr {max($size, $o + $sz * $count)}]
         set align [expr {max($align, $al)}]
         lappend fl $fn
     }
-    set size [::tjit::ffi::Align $off $align]
-    ::jtmir::ffistruct define $name $size $desc
-    dict set structs $name [dict create size $size align $align fields $fl \
-        cdecl "typedef struct jts_$name \{ [join $cdecl { }] \} jts_$name;\ntypedef char jts_${name}_size\[(sizeof(jts_$name) == $size) ? 1 : -1\];"]
+    set size [Align $size $align]
+    if {[dict size $bitbytes]} {
+        # C compilers differ on bit fields (c2mir among them): the C type
+        # has their bytes as byte arrays, at the offsets computed here
+        set cdecl [BitDecl $mem [lsort -integer [dict keys $bitbytes]] $isunion $size $align]
+        set what [lindex $cdecl 0]; set cdecl [lindex $cdecl 1]
+    }
+    ::jtmir::ffistruct define $name $size $desc $isunion
+    dict set structs $name [dict create size $size align $align fields $fl union $isunion \
+        cdecl "typedef $what jts_$name \{ [join $cdecl { }] \} jts_$name;\ntypedef char jts_${name}_size\[(sizeof(jts_$name) == $size) ? 1 : -1\];"]
     # the command NAME: new ?dict?, free ptr, get ptr, set ptr dict, size
-    set ns [uplevel 1 {namespace current}]
     set fq [expr {$ns eq "::" ? "::$name" : "${ns}::$name"}]
     ::proc $fq {sub args} [string map [list %N $name %S $size] {
         switch -- $sub {
@@ -334,6 +413,46 @@ proc ::tjit::cstruct {name fields} {
         }
     }]
     return $fq
+}
+
+# the members of the C type of a struct or union with bit fields: the other
+# members, and the bit fields' bytes as byte arrays -> {struct|union decls}.
+# A union with an integer (or floating, when the first bytes are floating)
+# member gives the alignment of the bit fields' types.
+proc ::tjit::ffi::BitDecl {mem bytes isunion size align} {
+    set out {}; set ma 1; set k 0
+    if {$isunion} {
+        foreach m $mem { lappend out [lindex $m 3]; set ma [expr {max($ma, [lindex $m 2])}] }
+        lappend out "unsigned char _bf\[[expr {[lindex $bytes end] + 1}]\];"
+    } else {
+        # the bit field bytes as runs [start, end)
+        set runs {}
+        foreach b $bytes {
+            if {[llength $runs] && [lindex $runs end 1] == $b} { lset runs end 1 [expr {$b + 1}] } else { lappend runs [list $b [expr {$b + 1}]] }
+        }
+        set items {}
+        foreach m $mem { lappend items [list [lindex $m 0] [lindex $m 1] [lindex $m 2] [lindex $m 3]] }
+        foreach r $runs { lappend items [list [lindex $r 0] [expr {[lindex $r 1] - [lindex $r 0]}] 1 ""] }
+        set cur 0
+        foreach it [lsort -integer -index 0 $items] {
+            lassign $it o sz al decl
+            if {$o > $cur} { lappend out "unsigned char _p$k\[[expr {$o - $cur}]\];"; incr k }
+            lappend out [expr {$decl eq "" ? "unsigned char _bf$k\[$sz\];" : $decl}]
+            if {$decl eq ""} { incr k }
+            set ma [expr {max($ma, $al)}]
+            set cur [expr {$o + $sz}]
+        }
+    }
+    if {$align > $ma} {
+        set fl 1
+        foreach m $mem { if {[lindex $m 0] < $align && [lindex $m 4] ne "float"} { set fl 0 } }
+        if {![llength $mem] || [lindex [lsort -integer -index 0 $mem] 0 0] != 0 || [lindex $bytes 0] < $align} { set fl 0 }
+        set at [dict get {1 {unsigned char} 2 short 4 int 8 {long long}} $align]
+        if {$fl} { set at [dict get {4 float 8 double} $align] }
+        if {$isunion} { return [list union [linsert $out end "$at _al;"]] }
+        return [list union [list "struct \{ [join $out { }] \} _m;" "$at _al;"]]
+    }
+    list [expr {$isunion ? "union" : "struct"}] $out
 }
 
 proc ::tjit::ffi::Align {o a} { expr {($o + $a - 1) / $a * $a} }
@@ -354,14 +473,21 @@ proc ::tjit::ccallback {name params {ret void} {default ""}} {
 }
 
 # the C function pointer for command cmd as a callback of type type:
-# a trampoline compiled once per type and command
+# a trampoline compiled once per type and command.  A command that is a
+# compiled tjit::proc whose parameters take the callback's arguments is
+# called directly, without Tcl objects for its numbers (Direct).
 proc ::tjit::ffi::CallbackAddr {type cmd} {
     variable callbacks; variable cbcache
     set key [list $type $cmd]
-    if {[dict exists $cbcache $key]} { return [dict get $cbcache $key] }
+    if {[dict exists $cbcache $key]} {
+        lassign [dict get $cbcache $key] a fq proc cd
+        # a direct trampoline whose procedure was recompiled: a new one
+        if {$fq eq "" || [catch {::jtmir::cmdsym $fq} cur] || $cur eq [list $proc $cd]} { return $a }
+    }
     if {![dict exists $callbacks $type]} { return -code error "unknown callback type \"$type\"" }
     set cb [dict get $callbacks $type]
     set ps [dict get $cb params]; set rd [dict get $cb ret]
+    set direct [Direct $cmd $ps $rd]
     set cparams {}; set box {}; set i 0
     foreach p $ps {
         lappend cparams "[dict get $p ctype] a$i"
@@ -374,7 +500,8 @@ proc ::tjit::ffi::CallbackAddr {type cmd} {
                 set li [dict get $p lenidx]
                 set n [expr {$li >= 0 ? "(Tcl_WideInt)a$li" : [dict get $p len]}]
                 if {$n eq ""} { return -code error "array parameter [dict get $p name] of callback $type needs a length" }
-                lappend box "jt_ffi_arr_out(a$i, $n, [dict get $p elem code])"
+                set es [dict get $p elem sname]
+                lappend box [expr {$es eq "" ? "jt_ffi_arr_out(a$i, $n, [dict get $p elem code])" : "jt_ffi_sarr_out(a$i, $n, [CStr $es])"}]
             }
         }
         incr i
@@ -383,15 +510,59 @@ proc ::tjit::ffi::CallbackAddr {type cmd} {
     set rk [dict get $rd kind]; set rct [dict get $rd ctype]
     set def [dict get $cb default]
     set defc [expr {$rk eq "pointer" ? "NULL" : $def}]
+    set ret [expr {$rk eq "void" ? "return;" : "return ($rct)$defc;"}]
     set c "[::tjit::RuntimeText mir]\n"
     append c "static Tcl_Obj *jcb_cmd;\n"
     append c "$rct jcb([expr {[llength $cparams] ? [join $cparams {, }] : "void"}]) \{\n"
     append c "  Tcl_Interp *interp = (Tcl_Interp *)(ptrdiff_t)[::jtmir::interp]LL;\n"
     append c "  Tcl_Obj *_a\[[expr {max($n,1)}]\], *_r = NULL;\n"
-    append c "  if (!jcb_cmd) \{ jcb_cmd = Tcl_NewStringObj([CStr $cmd], -1); Tcl_IncrRefCount(jcb_cmd); \}\n"
+    set name [expr {[llength $direct] ? [lindex $direct 0] : $cmd}]
+    append c "  if (!jcb_cmd) \{ jcb_cmd = Tcl_NewStringObj([CStr $name], -1); Tcl_IncrRefCount(jcb_cmd); \}\n"
+    if {[llength $direct]} {
+        lassign $direct fq proc cd sym pts prt
+        # the typed function: int f(interp, ?RT *rv?, PT p0, ...)
+        set ft [list "Tcl_Interp *"]
+        set rt [::tjit::analyze::vtype $prt]
+        if {$prt ne "void"} { lappend ft "[::tjit::codegen::ctype $rt] *" }
+        set args [list interp]
+        if {$prt ne "void"} { lappend args &_x }
+        set pre ""; set drop ""; set i 0
+        foreach p $ps pt $pts {
+            switch -- [::tjit::analyze::vtype $pt] {
+                int { lappend ft Tcl_WideInt; lappend args "(Tcl_WideInt)a$i" }
+                double { lappend ft double; lappend args "(double)a$i" }
+                default {
+                    lappend ft "Tcl_Obj *"; lappend args "_a\[$i\]"
+                    append pre "    _a\[$i\] = [lindex $box $i]; Tcl_IncrRefCount(_a\[$i\]);\n"
+                    append drop " Tcl_DecrRefCount(_a\[$i\]);"
+                }
+            }
+            incr i
+        }
+        append c "  if (jt_cb_direct(interp, jcb_cmd, (void *)(ptrdiff_t)${proc}LL, (void *)(ptrdiff_t)${cd}LL)) \{\n"
+        append c "    int (*_f)([join $ft {, }]) = (int (*)([join $ft {, }]))(ptrdiff_t)${sym}LL;\n"
+        if {$prt ne "void"} { append c "    [::tjit::codegen::ctype $rt] _x[expr {$rt eq "obj" ? " = NULL" : ""}];\n" }
+        append c "    int _rc;\n$pre"
+        append c "    _rc = _f([join $args {, }]);$drop\n"
+        append c "    if (_rc == TCL_ERROR) \{ jt_cb_fail(interp); $ret \}\n"
+        # the result: the number itself, or as Tcl would give it
+        set fast [expr {($rk eq "int" && $prt in {int bool}) || ($rk eq "double" && $prt in {int double})}]
+        append c "    if (_rc == TCL_OK) \{\n"
+        if {$rk eq "void"} {
+            append c "      [expr {$rt eq "obj" ? "if (_x) Tcl_DecrRefCount(_x); " : ""}]return;\n"
+        } elseif {$fast} {
+            append c "      return ($rct)_x;\n"
+        } else {
+            append c "      _r = [dict get {int Tcl_NewWideIntObj(_x) double Tcl_NewDoubleObj(_x) obj _x void Tcl_NewObj()} [expr {$prt eq "void" ? "void" : $rt}]];\n"
+            if {$rt ne "obj" || $prt eq "void"} { append c "      Tcl_IncrRefCount(_r);\n" }
+        }
+        append c "    \} else \{ _r = Tcl_GetObjResult(interp); Tcl_IncrRefCount(_r); \}\n"
+        append c "    goto conv;\n  \}\n"
+    }
     set j 0
     foreach b $box { append c "  _a\[$j\] = $b;\n"; incr j }
-    append c "  if (jt_cb_invoke(interp, jcb_cmd, $n, _a, &_r) != TCL_OK) return[expr {$rk eq "void" ? "" : " ($rct)$defc"}];\n"
+    append c "  if (jt_cb_invoke(interp, jcb_cmd, $n, _a, &_r) != TCL_OK) $ret\n"
+    if {[llength $direct]} { append c " conv:\n" }
     switch -- $rk {
         void { append c "  Tcl_DecrRefCount(_r);\n  return;\n" }
         int {
@@ -407,8 +578,39 @@ proc ::tjit::ffi::CallbackAddr {type cmd} {
     append c "\}\n"
     set h [::jtmir::compile $c -lazy 0]
     set a [::jtmir::addr $h jcb]
-    dict set cbcache $key $a
+    dict set cbcache $key [list $a {*}[lrange $direct 0 2]]
     return $a
+}
+
+# a callback command that is a compiled tjit::proc, called directly:
+# {fq proc clientdata typedfn paramtypes rettype}, or {} through Tcl.  Its
+# parameters must take the callback's arguments as Tcl would: an integer
+# for an int parameter, a number for a double one, any for the others (the
+# value as Tcl would pass it); bool and char parameters go through Tcl.
+proc ::tjit::ffi::Direct {cmd ps rd} {
+    if {[catch {llength $cmd} n] || $n != 1} { return {} }
+    set fq [namespace eval :: [list ::namespace which -command [lindex $cmd 0]]]
+    if {$fq eq "" || ![dict exists $::tjit::registry $fq]} { return {} }
+    set R [dict get $::tjit::registry $fq]
+    set m [dict get $R module]
+    if {[dict get $::tjit::modules $m state] ne "compiled" && [catch {::tjit::CompileModule $m}]} { return {} }
+    if {[dict get $::tjit::modules $m state] ne "compiled"} { return {} }
+    set sps [dict get $R sig params]
+    if {[llength $sps] != [llength $ps] || [dict get $R sig variadic]} { return {} }
+    set pts {}
+    foreach p $ps sp $sps {
+        set t [dict get $sp type]
+        set k [dict get $p kind]
+        if {$t in {bool char}} { return {} }
+        if {[::tjit::analyze::vtype $t] eq "int" && $k ne "int"} { return {} }
+        if {[::tjit::analyze::vtype $t] eq "double" && $k ni {int double}} { return {} }
+        lappend pts $t
+    }
+    set idx [dict get $::tjit::modules $m procs_ir $fq idx]
+    set prt [dict get $::tjit::modules $m infos $fq ret]
+    if {$prt eq "char" || [::tjit::analyze::vtype $prt] ni {int double obj void}} { return {} }
+    if {[catch {::jtmir::cmdsym $fq JTX$idx} r]} { return {} }
+    list $fq {*}$r $pts $prt
 }
 
 proc ::tjit::ffi::CStr {s} { ::tjit::codegen::cstr $s }
@@ -448,7 +650,7 @@ proc ::tjit::ffi::Proto {id} {
     set f [dict get $funcs $id]
     set args [lmap p [dict get $f params] {
         set k [dict get $p kind]
-        expr {$k eq "struct" ? "jts_[dict get $p sname] *"
+        expr {$k eq "struct" ? ([dict get $p byval] ? "jts_[dict get $p sname]" : "jts_[dict get $p sname] *")
               : $k in {array buf} ? [dict get $p ctype]
               : [dict get $p out] ? "[dict get $p ctype] *" : [dict get $p ctype]}
     }]
@@ -466,7 +668,7 @@ proc ::tjit::ffi::StructDecls {names} {
         variable structs
         if {[dict exists $done $n]} return
         dict set done $n 1
-        foreach sub [regexp -all -inline {jts_(\w+) \w+;} [dict get $structs $n cdecl]] {
+        foreach sub [regexp -all -inline {jts_(\w+) \w+[\[;]} [dict get $structs $n cdecl]] {
             if {![string match jts_* $sub] && [dict exists $structs $sub]} { _Emit $sub }
         }
         append out [dict get $structs $n cdecl] "\n"

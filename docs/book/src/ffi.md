@@ -66,9 +66,9 @@ last parameter `...` makes the function variadic.
 | `string` | `const char *` (UTF-8) | string; a result is copied |
 | `bytes` | `const unsigned char *` | byte array (`binary`, `encoding convertto`) |
 | `bytes[LEN]` | `unsigned char *` | an output byte buffer of `LEN` bytes |
-| `T[]`, `T[LEN]` | `T *` | a list of numbers, strings or pointers |
+| `T[]`, `T[LEN]` | `T *` | a list of numbers, strings, pointers, or (`struct.NAME[]`) dicts |
 | `pointer`, `pointer.TAG` | `void *` | `0xADDR^TAG`, or `NULL` |
-| `struct.NAME` | `struct NAME *` (a result: by value) | a dict of the fields |
+| `struct.NAME`, `union.NAME` | `struct NAME *` (by value: `:byval`, and as a result) | a dict of the fields |
 | `callback.NAME` | a function pointer | a command prefix, or `NULL` |
 | `void` | `void` | result only: the command returns "" |
 
@@ -86,6 +86,7 @@ types refuse negative values.
 | `inout` | the same, and the variable's value goes in |
 | `dispose` | (pointer) the pointer is unregistered after the call, as by a `close` or `free` |
 | `nullok` | (pointer.TAG) `NULL` is accepted |
+| `byval` | (struct.NAME) the struct is passed by value |
 
 Numbers, pointers, arrays, buffers and structs can be outputs. In a
 `tjit::proc` the variable name must be a literal local variable.
@@ -131,24 +132,55 @@ set len [compressBound [string length $data]]
 compress packed len $data [string length $data]     ;# packed: len bytes
 ```
 
-### Structs
+### Structs and unions
 
 ```
 tjit::cstruct NAME fields
+tjit::cunion NAME fields
 ```
 
-Declares a C struct: fields `name:type` of numbers, `string`, pointers,
-nested `struct.OTHER`, and fixed arrays `T[N]` (`char[N]`: a string). The
-layout follows the C rules of the platform, and the generated code checks
-it against the C compiler's. A struct is a dict of its fields; a parameter
-`struct.NAME` passes a pointer to a copy (`:out` and `:inout` bring it
-back), and a result `struct.NAME` is returned by value.
+Declares a C struct (or union): fields `name:type` of numbers, `string`,
+pointers, nested `struct.OTHER` or `union.OTHER`, and fixed arrays `T[N]`
+(`char[N]`: a string; `struct.OTHER[N]`: a list of dicts). The layout follows
+the C rules of the platform, and the generated code checks it against the C
+compiler's. A struct is a dict of its fields; a parameter `struct.NAME`
+passes a pointer to a copy (`:out` and `:inout` bring it back), and a result
+`struct.NAME` is returned by value.
 
 ```tcl
 tjit::cstruct div_t {quot:int rem:int}
 tjit::cfunc c div {a:int b:int} struct.div_t
 div 17 5                     ;# quot 3 rem 2
 ```
+
+A parameter `struct.NAME:byval` passes the struct itself, by value, as
+msvcrt's `double _cabs(struct _complex z)` takes it (libm's `cabs` takes a
+`double complex`, passed the same way):
+
+```tcl
+tjit::cstruct complex {x:double y:double}
+tjit::cfunc m cabs {z:struct.complex:byval} double     ;# {_cabs cabs} on Windows
+cabs {x 3 y 4}               ;# 5.0
+```
+
+An array of structs is a list of dicts: `pts:struct.point[]`, or
+`pts:struct.point[n]:out` for one the function fills.
+
+**Bit fields** are fields `name:type:BITS` of an integer type:
+
+```tcl
+tjit::cstruct flags {kind:uint:3 level:int:5 on:uint8:1 _:int:0 extra:uint16}
+```
+
+A width of 0 starts a new storage unit (its name is not a field). They are
+laid out as the platform's C compiler does: by the System V rules on Linux
+and macOS (gcc, clang), by MSVC's on Windows (MinGW's gcc follows them too).
+Values out of the field's range are an error.
+
+A **union** has all its fields at offset 0. `get` returns every field, read
+from the same bytes; `set` and a dict argument write the fields given. A
+union cannot hold a `string` (any other member could be read as one), and
+its pointers are not registered.
 
 The command `NAME` handles structs in C memory: `NAME new ?dict?` (a
 registered `pointer.NAME`), `NAME get ptr`, `NAME set ptr dict`,
@@ -178,6 +210,23 @@ The command runs at global level. If it raises an error, the C function
 gets `default` (0, or NULL) from the callback, and the error is raised by
 the call to the C function when it returns.
 
+When the command is a `tjit::proc`, the callback calls its compiled code
+**directly**: no command lookup, no Tcl call, and its typed parameters
+(`int`, `double`) take the C numbers as they are. The procedure is called
+this way when it takes the callback's arguments as Tcl would pass them (an
+`int` parameter for an integer, `int` or `double` for a floating value;
+untyped parameters take any), and does not use `upvar`/`uplevel` into its
+caller, `tailcall` or `args`; otherwise, and for a command prefix with
+arguments, the call goes through Tcl. If the procedure is redefined or
+renamed, the callback sees it.
+
+```tcl
+tjit::ccallback binop {a:int64 b:int64} int64
+tjit::cfunc mylib fold {f:callback.binop n:int} int64
+tjit::proc add {a:int b:int} int { expr {$a + $b} }
+fold add 1000000             ;# 1,000,000 calls to add: 16 ms (a Tcl proc: 330 ms)
+```
+
 ### Variadic functions
 
 The extra arguments are pairs `type value`, of numbers, strings and
@@ -206,12 +255,26 @@ The time left is SQLite's own: the loop around it is native code, the
 values go to SQLite without being converted to Tcl objects, and a pointer
 argument already checked is not looked up again.
 
+`bench/sqlfunc.tcl` defines a SQL function, `f(a) = 2a+1`, called by SQLite
+for each of 200,000 rows (`SELECT sum(f(a)) FROM t`):
+
+| `f` | time |
+|---|---:|
+| a `tjit::proc`, called directly by the callback | 87 ms |
+| a Tcl proc, through the callback | 227 ms (2.6x) |
+| `db function` of the sqlite3 package | 211 ms (2.4x) |
+
+The query alone takes 17 ms; most of the rest is the three Tcl objects
+of each call (`ctx`, the `argv` list and its pointer). With numbers only,
+as `fold` above, a direct callback costs about 16 ns.
+
 ## Limits
 
-- Callbacks call their command through Tcl, even when it is a
-  `tjit::proc`.
-- Unions, bit fields, arrays of structs, and structs passed by value as
-  parameters are not supported.
+- Callbacks cannot take structs or return them, and their parameters
+  cannot be outputs.
+- A struct by value can be a parameter (`:byval`) or a result, not a
+  field of a variadic call.
+- Bit fields: little-endian targets only (x86-64, arm64).
 - A `string` result is copied; who frees the C string is up to the
   library's rules (most return strings they own).
 - The `mir` backend only (`tjit::configure -backend mir`).

@@ -226,4 +226,131 @@ test ffi-4.3 {variadic: snprintf from Tcl and from compiled code} -constraints l
     list $k [string range $b 0 $k-1] [::ffv::fmt 42 abc 3.14159] [catch {::ffv::snprintf b 8 "%d" 7} m]
 } -result {3 x=7 {18 {42|abc|3.142|  2.5}} 1}
 
+
+# ffi-5.x: tests/ffitest.c, compiled with the platform's C compiler (its
+# layouts of bit fields, unions and structs by value are the reference)
+proc ::BuildFfiTest {} {
+    foreach cc {cc gcc clang} { if {[auto_execok $cc] ne ""} break; set cc "" }
+    if {$cc eq ""} { return "" }
+    set dir [file tempdir]
+    set so [file join $dir ffitest[info sharedlibextension]]
+    set src [file join [file dirname [file normalize [info script]]] ffitest.c]
+    set fpic [expr {$::tcl_platform(platform) eq "windows" ? "" : "-fPIC"}]
+    if {[catch {exec {*}[auto_execok $cc] -shared {*}$fpic -O1 -o $so $src} m]} { return "" }
+    return $so
+}
+set ::ffitestLib [expr {[testConstraint mirBackend] ? [BuildFfiTest] : ""}]
+testConstraint ffitest [expr {$::ffitestLib ne "" && ![catch {tjit::clib ft [list $::ffitestLib]}]}]
+
+test ffi-5.1 {bit fields: the C compiler's layout, values in and out, range} -constraints ffitest -body {
+    namespace eval ::ffb {
+        tjit::cstruct bits {a:uint:3 b:int:5 c:uint8:2 d:uint64:40 e:int16}
+        tjit::cstruct bits2 {x:int8 d:uint64:40}
+        tjit::cstruct bits3 {a:uint8:3 b:uint:20 c:uint8:7 _:int:0 s:int16:4}
+        tjit::cfunc ft bits_sizeof {k:int} int
+        tjit::cfunc ft bits_fill {p:struct.bits:out}
+        tjit::cfunc ft bits_sum {p:struct.bits} int64
+        tjit::cfunc ft bits2_fill {p:struct.bits2:out}
+        tjit::cfunc ft bits3_fill {p:struct.bits3:out}
+        tjit::cfunc ft bits3_sum {p:struct.bits3} int64
+        tjit::proc roundtrip {} { bits_fill b; list [bits_sum $b] $b }
+    }
+    namespace eval ::ffb {
+        list [list [bits size] [bits2 size] [bits3 size]] [list [bits_sizeof 1] [bits_sizeof 2] [bits_sizeof 3]] \
+            [roundtrip] [bits_sum {a 7 b -16 d 1099511627775}] \
+            [bits2_fill v; set v] [bits3_fill v; set v] [bits3_sum $v] \
+            [catch {bits_sum {a 8}} m] $m [catch {bits_sum {b 16}} m] $m [catch {bits_sum {c -1}} m] $m
+    }
+} -cleanup { namespace delete ::ffb } -match glob -result {{16 8 *} {16 8 *} {4993060872 {a 5 b -7 c 3 d 78187493530 e -2}} 6984065535 {x 113 d 1094624909430} {a 6 b 703710 c 100 s -3} 703813 1 {integer value 8 out of range for bit field a of 3 bits} 1 {integer value 16 out of range for bit field b of 5 bits} 1 {integer value -1 out of range for bit field c of 2 bits}}
+
+test ffi-5.2 {unions} -constraints ffitest -body {
+    namespace eval ::ffu {
+        tjit::cunion num {i:int d:double s:char[12]}
+        tjit::cunion ubits {all:uint lo:uint8:4}
+        tjit::cfunc ft num_d {u:union.num} double
+        tjit::cfunc ft num_set {u:union.num:out}
+        tjit::cfunc ft ubits_lo {u:union.ubits} int
+        tjit::proc d {x:double} double { num_d [dict create d $x] }
+    }
+    namespace eval ::ffu {
+        list [num size] [num_d {d 2.5}] [d -1.25] [num_set u; dict get $u s] [ubits_lo {all 0x1234}] \
+            [catch {tjit::cunion bad {s:string}} m] $m [catch {tjit::cfunc ft num_d {u:struct.num} double} m] $m
+    }
+} -cleanup { namespace delete ::ffu } -result {16 2.5 -1.25 {hi union} 4 1 {field s of union bad: a string in a union could be read as any other member; use pointer or char[N]} 1 {unknown struct "num" for parameter u of num_d (tjit::cstruct)}}
+
+test ffi-5.3 {arrays of structs: parameters (in, out) and fields} -constraints ffitest -body {
+    namespace eval ::ffa {
+        tjit::cstruct pt {x:double y:double}
+        tjit::cstruct tri {v:struct.pt[3] tag:int}
+        tjit::cfunc ft pts_sum {a:struct.pt[] n:int} double
+        tjit::cfunc ft pts_fill {a:struct.pt[n]:out n:int}
+        tjit::cfunc ft tri_sum {t:struct.tri} double
+        tjit::proc go {} { pts_fill ps 2; list $ps [pts_sum $ps 2] }
+    }
+    namespace eval ::ffa {
+        set p [tri new {v {{x 1} {y 2}} tag 3}]
+        set r [list [pts_sum {{x 1 y 2} {x 3 y 4}} 2] [go] \
+            [tri_sum {v {{x 1 y 0} {x 0 y 2} {x 3 y 0}} tag 4}] [tri size] [tri get $p]]
+        tri free $p
+        lappend r [catch {tri_sum {v {{} {} {} {}}}} m] $m
+    }
+} -cleanup { namespace delete ::ffa } -result {46.0 {{{x 0.0 y 0.0} {x 1.0 y -1.0}} 9.0} 10.0 56 {v {{x 1.0 y 0.0} {x 0.0 y 2.0} {x 0.0 y 0.0}} tag 3} 1 {field v holds 3 elements, got 4}}
+
+test ffi-5.4 {structs by value: parameters and results of every ABI class} -constraints ffitest -body {
+    namespace eval ::ffv {
+        tjit::cstruct pt {x:double y:double}
+        tjit::cstruct small {a:int b:int8}
+        tjit::cstruct mixed {n:int f:float d:double}
+        tjit::cstruct big {a:double[3] n:int}
+        tjit::cfunc ft pt_len2 {p:struct.pt:byval} double
+        tjit::cfunc ft small_v {s:struct.small:byval} int
+        tjit::cfunc ft mixed_v {m:struct.mixed:byval k:int} double
+        tjit::cfunc ft big_v {k:int b:struct.big:byval z:double} double
+        tjit::cfunc ft big_make {n:int} struct.big
+        tjit::proc go {n:int} { list [pt_len2 {x 3 y 4}] [small_v {a 7 b 9}] [big_v 2 [big_make $n] 0.5] }
+    }
+    namespace eval ::ffv {
+        list [pt_len2 {x 3 y 4}] [small_v {a 7 b 9}] [mixed_v {n 1 f 0.5 d 2.25} 10] \
+            [big_v 2 {a {1 2 3} n 4} 0.5] [big_make 5] [go 1] \
+            [catch {tjit::cfunc ft pt_len2 {p:struct.pt:out:byval} double} m] $m
+    }
+} -cleanup { namespace delete ::ffv } -result {25.0 709 13.75 329.5 {a {5.0 6.0 7.0} n -5} {25.0 709 319.5} 1 {byval is for struct inputs (p of pt_len2)}}
+
+test ffi-5.5 {callbacks call a compiled tjit::proc directly} -constraints ffitest -body {
+    namespace eval ::ffd {
+        tjit::ccallback binop {a:int64 b:int64} int64
+        tjit::ccallback dfn {acc:double i:int} double
+        tjit::cfunc ft fold {f:callback.binop n:int} int64
+        tjit::cfunc ft dfold {f:callback.dfn n:int} double
+        tjit::proc add {a:int b:int} int { expr {$a + $b} }
+        tjit::proc untyped {a b} { expr {$a + $b} }
+        tjit::proc half {acc:double i:int} double { expr {$acc + $i / 2.0} }
+        tjit::proc bad {a:int b:int} int { if {$b == 7} { error "seven" }; expr {$a + $b} }
+        tjit::proc sumAll {n:int} int { fold ::ffd::add $n }
+        proc tcladd {a b} { expr {$a + $b} }
+    }
+    set direct [lmap {t f c} {binop fold add binop fold untyped dfn dfold half binop fold bad} {
+        ::ffd::$f ::ffd::$c 3
+        llength [dict get $::tjit::ffi::cbcache [list $t ::ffd::$c]]
+    }]
+    set r [list [::ffd::fold ::ffd::add 100] [::ffd::fold ::ffd::untyped 100] [::ffd::dfold ::ffd::half 4] \
+        [::ffd::fold ::ffd::tcladd 100] [::ffd::sumAll 10] $direct \
+        [catch {::ffd::fold ::ffd::bad 10} m] $m]
+    # redefined: the old code is not called
+    tjit::proc ::ffd::add {a:int b:int} int { expr {$a + 2 * $b} }
+    lappend r [::ffd::fold ::ffd::add 100]
+    rename ::ffd::add {}
+    proc ::ffd::add {a b} { expr {$a - $b} }
+    lappend r [::ffd::fold ::ffd::add 100]
+} -cleanup { namespace delete ::ffd } -result {5050 5050 5.0 5050 55 {4 4 4 4} 1 seven 10100 -5050}
+
+test ffi-5.6 {a struct by value to libm: cabs (msvcrt: _cabs)} -constraints libm -body {
+    namespace eval ::ffz {
+        tjit::cstruct complex {x:double y:double}
+        tjit::cfunc m [expr {$::tcl_platform(platform) eq "windows" ? {_cabs cabs} : "cabs"}] {z:struct.complex:byval} double
+        tjit::proc f {x:double} double { cabs [dict create x $x y 4.0] }
+    }
+    list [::ffz::cabs {x 3 y 4}] [::ffz::f 3.0]
+} -cleanup { namespace delete ::ffz } -result {5.0 5.0}
+
 cleanupTests

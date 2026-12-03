@@ -1725,12 +1725,16 @@ proc ::tjit::codegen::FfiC {res argv base} {
                     set set "jt_ffi_ptrobj(_fo$j, [cstr [dict get $p tag]], 1)"
                 }
                 array {
-                    set code [dict get $p elem code]
+                    # elements: numbers, strings, pointers, or structs (by name)
+                    set es [dict get $p elem sname]
+                    set code [expr {$es eq "" ? [dict get $p elem code] : [cstr $es]}]
+                    set ain [expr {$es eq "" ? "jt_ffi_arr_in" : "jt_ffi_sarr_in"}]
+                    set aout [expr {$es eq "" ? "jt_ffi_arr_out" : "jt_ffi_sarr_out"}]
                     append decls "void *_fA$j = NULL; Tcl_WideInt _fn$j = 0; "
-                    append conv2 "_fn$j = [LenOf $p lenIn]; if (!(_fA$j = jt_ffi_arr_in(interp, [expr {$io ? "_fi$j" : "NULL"}], $code, _fn$j))) goto $fl; "
+                    append conv2 "_fn$j = [LenOf $p lenIn]; if (!(_fA$j = $ain\(interp, [expr {$io ? "_fi$j" : "NULL"}], $code, _fn$j))) goto $fl; "
                     lappend cargs "($ct)_fA$j"
                     append frees " jt_ffi_free(_fA$j);"
-                    set set "jt_ffi_arr_out(_fA$j, [LenOf $p lenOut] < _fn$j ? [LenOf $p lenOut] : _fn$j, $code)"
+                    set set "$aout\(_fA$j, [LenOf $p lenOut] < _fn$j ? [LenOf $p lenOut] : _fn$j, $code)"
                 }
                 buf {
                     append decls "unsigned char *_fB$j = NULL; Tcl_WideInt _fn$j = 0; "
@@ -1813,7 +1817,12 @@ proc ::tjit::codegen::FfiC {res argv base} {
                 append decls "void *_fA$j = NULL; "
                 # a declared length bounds the list
                 set cap [expr {[dict get $p len] eq "" ? -1 : [LenOf $p lenIn]}]
-                append conv2 "if (!(_fA$j = jt_ffi_arr_in(interp, $o, [dict get $p elem code], $cap))) goto $fl; "
+                set es [dict get $p elem sname]
+                if {$es eq ""} {
+                    append conv2 "if (!(_fA$j = jt_ffi_arr_in(interp, $o, [dict get $p elem code], $cap))) goto $fl; "
+                } else {
+                    append conv2 "if (!(_fA$j = jt_ffi_sarr_in(interp, $o, [cstr $es], $cap))) goto $fl; "
+                }
                 lappend cargs "($ct)_fA$j"
                 append frees " jt_ffi_free(_fA$j);"
             }
@@ -1823,7 +1832,7 @@ proc ::tjit::codegen::FfiC {res argv base} {
                 set sn [dict get $p sname]
                 append decls "void *_fS$j = NULL; "
                 append conv2 "if (!(_fS$j = jt_ffi_struct_new(interp, [cstr $sn], $o))) goto $fl; "
-                lappend cargs "(jts_$sn *)_fS$j"
+                lappend cargs [expr {[dict get $p byval] ? "*(jts_$sn *)_fS$j" : "(jts_$sn *)_fS$j"}]
                 append frees " jt_ffi_free(_fS$j);"
             }
         }
@@ -3078,6 +3087,14 @@ proc ::tjit::codegen::entry {i P ret} {
         default { append c "  Tcl_SetObjResult(interp, r); Tcl_DecrRefCount(r);\n" }
     }
     append c "  return TCL_OK;\n}\n\n"
+    # the typed function, exported for FFI callbacks that call this
+    # procedure directly (::tjit::ffi::CallbackAddr): not with tailcall,
+    # args, or upvar/uplevel into its caller (a callback runs at level #0)
+    if {!$defer && !$variadic && ![::tjit::analyze::FrameRel [dict get $P sig body]]} {
+        set tp [typedParams $P $ret]
+        append c "int JTX$i\([::join $tp {, }]) {\n  if (!jt_inited) jt_init();\n"
+        append c "  return JT$i\([::join [lmap x $tp {regexp -inline {\w+$} $x}] {, }]);\n}\n\n"
+    }
     if {$defer} {
         append c "int JTN$i\(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]) {\n"
         append c "  int _rc = JTB$i\(cd, interp, objc, objv);\n  return _rc == JT_TAILPEND ? jt_tramp(interp, 1) : _rc;\n}\n\n"
@@ -3142,6 +3159,7 @@ proc ::tjit::codegen::module {procs infos} {
             set fd [dict get $::tjit::ffi::funcs $id]
             foreach p [list {*}[dict get $fd params] [dict get $fd ret]] {
                 if {[dict get $p kind] eq "struct"} { lappend sns [dict get $p sname] }
+                if {[dict get $p kind] eq "array" && [dict get $p elem sname] ne ""} { lappend sns [dict get $p elem sname] }
             }
         }
         append protos [::tjit::ffi::StructDecls [lsort -unique $sns]]

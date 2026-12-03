@@ -393,10 +393,13 @@ JT_FN Tcl_Obj *jt_ffi_bufobj(const unsigned char *b, Tcl_WideInt len, Tcl_WideIn
 JT_FN void jt_ffi_free(void *p);
 JT_FN void *jt_ffi_struct_new(Tcl_Interp *interp, const char *name, Tcl_Obj *dict);
 JT_FN Tcl_Obj *jt_ffi_struct_get(const char *name, const void *mem);
+JT_FN void *jt_ffi_sarr_in(Tcl_Interp *interp, Tcl_Obj *list, const char *name, Tcl_WideInt cap);
+JT_FN Tcl_Obj *jt_ffi_sarr_out(const void *a, Tcl_WideInt n, const char *name);
 JT_FN int jt_ffi_cb(Tcl_Interp *interp, const char *type, Tcl_Obj *cmd, void **fn);
 JT_FN int jt_cb_invoke(Tcl_Interp *interp, Tcl_Obj *cmd, int n, Tcl_Obj **args, Tcl_Obj **res);
 JT_FN void jt_cb_fail(Tcl_Interp *interp);
 JT_FN int jt_cb_pending(Tcl_Interp *interp);
+JT_FN int jt_cb_direct(Tcl_Interp *interp, Tcl_Obj *cmd, void *proc, void *cd);
 JT_FN void jt_ffi_init(Tcl_Interp *interp);
 /* local arrays: a private Tcl array per call */
 JT_FN Tcl_Obj *jt_larray_new(const char *name);

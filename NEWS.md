@@ -25,7 +25,12 @@ package (`bench/sqlite.tcl`). Also: `inout` parameters, arrays and output
 buffers (`T[LEN]`, `bytes[LEN]`), structs (`tjit::cstruct`, layout checked
 against the C compiler), callbacks (`tjit::ccallback`: a C trampoline
 compiled per command), variadic functions, and a registry of tagged
-pointers (`:dispose`, `:nullok`, `tjit::pointer`).
+pointers (`:dispose`, `:nullok`, `tjit::pointer`). Structs can have bit
+fields (`name:uint:3`, laid out as the platform's C compiler does), arrays
+of structs (`struct.NAME[N]`), and be passed by value (`:byval`);
+`tjit::cunion` declares unions. A callback whose command is a `tjit::proc`
+calls its compiled code directly: a SQL function for SQLite runs 2.4x
+faster than with the sqlite3 package's `db function` (`bench/sqlfunc.tcl`).
 
 ## 0.1 — first release (as jitc::tcl)
 

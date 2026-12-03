@@ -130,18 +130,20 @@ Tcl's threaded allocator (the default build on Linux and macOS); without
 it, and on Windows, only `us` is returned. `malloc` is glibc only.
 `tjit::memtime` comes with the `mir` backend's library.
 
-## tjit::clib, tjit::cfunc, tjit::cstruct, tjit::ccallback, tjit::pointer
+## tjit::clib, tjit::cfunc, tjit::cstruct, tjit::cunion, tjit::ccallback, tjit::pointer
 
 ```
 tjit::clib name paths
 tjit::cfunc lib cname|{cname tclname} params ?result?
 tjit::cstruct name fields
+tjit::cunion name fields
 tjit::ccallback name params ?result? ?default?
 tjit::pointer register|unregister|registered ptr ?tag?
 ```
 
 Load a shared library and declare its C functions as commands, called
-directly from compiled code; declare structs and callback types; manage
+directly from compiled code; declare structs (with bit fields), unions and
+callback types (a `tjit::proc` as a callback is called directly); manage
 the pointer registry. See [Calling C libraries](ffi.md).
 
 ## Environment variables

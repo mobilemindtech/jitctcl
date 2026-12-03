@@ -2006,3 +2006,73 @@ Testes portáveis (`tests/ffi.test`): libc e libm (`div` por valor,
 `frexp`, `memcpy` com arrays e structs, `qsort` com callback e erro no
 callback, `snprintf`), zlib (`compress`/`uncompress` com inout) e SQLite
 (registro, dispose, `sqlite3_exec` com arrays de strings).
+
+## 46. FFI: bit fields, unions, arrays de structs, structs por valor, callbacks diretos
+
+- **Bit fields** (`nome:tipo:BITS`, tipo inteiro): o layout é calculado em
+  Tcl (`::tjit::ffi::Layout`) pelas regras da plataforma. System V (gcc,
+  clang em Linux/macOS): um campo de tipo de `s` bytes fica na unidade de
+  `s` bytes que contém sua posição, ou começa a próxima se não couber;
+  largura 0 alinha à unidade. MSVC (Windows, e o gcc do MinGW, que usa
+  `-mms-bitfields`): campos seguidos do mesmo tamanho dividem uma unidade
+  enquanto couberem; tipo de outro tamanho ou largura 0 fecham a unidade.
+  O descritor do runtime ganhou `shift` e `width` por campo (8 itens por
+  campo em `::jtmir::ffistruct define`); `jt_ffi_bitset/bitget` leem a
+  unidade, mascaram, estendem o sinal e checam a faixa (alvos
+  little-endian).
+- **O c2mir erra bit fields**: `struct { unsigned a:3; int b:5; unsigned
+  char c:2; unsigned long long d:40; short e; }` dá 8 bytes no c2mir e 16
+  no gcc (o `e` sobrepõe o `d`). Como quem compila a biblioteca é o
+  compilador C de verdade, o C gerado não declara os bit fields: a struct
+  vira os outros membros mais arrays de bytes (`unsigned char _bfN[k]`)
+  nos offsets calculados (`BitDecl`), com o mesmo tamanho e a mesma classe
+  de ABI (bytes de inteiros são INTEGER, como os bit fields). O c2mir
+  também não aceita `_Alignas` e ignora `aligned`; quando o alinhamento
+  dos bit fields passa o dos outros membros, o tipo vira `union { struct
+  {...} _m; long long _al; }` (ou `double`/`float` se os primeiros bytes
+  forem de ponto flutuante, para não mudar a classe do primeiro eightbyte).
+- **Unions** (`tjit::cunion`, tipo `union.NOME`): todos os campos no
+  offset 0, no mesmo registro das structs com `isunion`. `get` lê todos os
+  campos dos mesmos bytes; por isso `string` é recusada (lixo seria
+  desreferenciado) e ponteiros não são registrados (`reg` 0 descendo pelo
+  `jt_ffi_sget`).
+- **Arrays de structs**: campos `struct.X[N]` (lista de dicts) e
+  parâmetros `struct.X[]`, `struct.X[LEN]:out|inout` (`jt_ffi_sarr_in/out`,
+  pelo nome da struct em vez do código de elemento).
+- **Structs por valor como parâmetro** (`:byval`): o mesmo `jt_ffi_struct_new`
+  de sempre, passado como `*(jts_X *)p`; o protótipo declara `jts_X`, e o
+  c2mir/MIR aplica a ABI (registros SSE/INTEGER no System V, HFA no arm64,
+  por referência a uma cópia no Win64). Testado com 16 bytes de doubles,
+  `int`+`char`, `int`+`float`+`double` e 32 bytes (memória), e com o
+  `cabs` da libm (`_cabs` no msvcrt).
+- **Callbacks diretos**: cada `tjit::proc` sem `tailcall`, sem `args` e
+  sem `upvar`/`uplevel` no chamador (`FrameRel`; o callback roda no nível
+  #0) ganha `JTX<i>`, a função tipada exportada. `CallbackAddr`, quando o
+  comando é uma palavra que resolve (no namespace global) para um
+  `tjit::proc` cujos parâmetros recebem os argumentos como o Tcl os
+  passaria (`int` só de inteiro, `double` de inteiro ou double, sem tipo
+  de qualquer um; `bool`/`char` vão pelo Tcl), compila (ou recompila) o
+  módulo e pede `jtmir::cmdsym fq JTX<i>`: o `objProc` e o `clientData`
+  atuais do comando e o endereço de `JTX<i>`, e a unidade MIR fica
+  carregada para sempre. O trampolim chama `JTX<i>` com os números C
+  diretamente quando `jt_cb_direct` vê o comando ainda com aquele
+  `objProc`/`clientData` (a unidade nunca é liberada, então os endereços
+  não são reaproveitados); senão vai pelo Tcl. O resultado passa pela
+  mesma conversão do caminho Tcl (com atalho para número → número).
+  Redefinir o proc troca o `objProc`: o trampolim velho cai no caminho
+  Tcl, e o próximo `CallbackAddr` compila um novo.
+- O caminho Tcl dos callbacks (`jt_cb_invoke`) deixou de duplicar a lista
+  do comando a cada chamada: as palavras vão num vetor na pilha.
+
+Medidas (x86-64): 1.000.000 callbacks `int64 (int64, int64)` num `fold`
+em C: `tjit::proc` direto 16 ms, `tjit::proc` pelo Tcl 430 ms, proc Tcl
+330 ms (era 800 ms antes do `jt_cb_invoke` novo). Função SQL
+(`bench/sqlfunc.tcl`, 200.000 linhas): `tjit::proc` 87 ms, proc Tcl
+227 ms, `db function` do pacote sqlite3 211 ms; a consulta sozinha leva
+17 ms, e o resto é dos três objetos Tcl por chamada (`ctx`, a lista
+`argv` e o ponteiro dela; o `TclFreeObj` do Tcl do Fedora faz um
+`CreateHashEntry` por objeto).
+
+Os testes (`ffi-5.x`) compilam `tests/ffitest.c` com o compilador C da
+máquina (`cc`, `gcc` ou `clang`; sem compilador, pulados): o layout de
+referência é o dele.

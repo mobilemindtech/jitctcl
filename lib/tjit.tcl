@@ -47,7 +47,7 @@ foreach f {signature frontend analyze codegen ffi} {
 
 namespace eval ::tjit::la {}   ;# private arrays of local arrays (§23)
 namespace eval ::tjit {
-    namespace export proc compile dump configure report tcl cache memtime clib cfunc cstruct ccallback pointer
+    namespace export proc compile dump configure report tcl cache memtime clib cfunc cstruct cunion ccallback pointer
 }
 
 proc ::tjit::proc {name arglist args} {
@@ -311,7 +311,7 @@ proc ::tjit::CompileModule {module} {
             dict for {fq P} $procs {
                 set i [dict get $P idx]
                 dict set names JT$i $fq
-                foreach e {JTC JTN JTB} { dict set names $e$i "$fq (entry)" }
+                foreach e {JTC JTN JTB JTX} { dict set names $e$i "$fq (entry)" }
             }
             dict for {nm inf} $infos {
                 if {[dict exists $inf vP]} { dict set names JT[dict get $inf vP idx] $nm }
