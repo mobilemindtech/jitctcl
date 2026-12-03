@@ -2015,7 +2015,9 @@ callback, `snprintf`), zlib (`compress`/`uncompress` com inout) e SQLite
   `s` bytes que contém sua posição, ou começa a próxima se não couber;
   largura 0 alinha à unidade. MSVC (Windows, e o gcc do MinGW, que usa
   `-mms-bitfields`): campos seguidos do mesmo tamanho dividem uma unidade
-  enquanto couberem; tipo de outro tamanho ou largura 0 fecham a unidade.
+  enquanto couberem; tipo de outro tamanho fecha a unidade, e largura 0
+  depois de um bit field a fecha e alinha o campo seguinte ao tamanho do
+  seu tipo (`int :0` → 4).
   O descritor do runtime ganhou `shift` e `width` por campo (8 itens por
   campo em `::jtmir::ffistruct define`); `jt_ffi_bitset/bitget` leem a
   unidade, mascaram, estendem o sinal e checam a faixa (alvos

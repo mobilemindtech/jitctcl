@@ -319,7 +319,12 @@ proc ::tjit::ffi::Layout {name fields isunion ns} {
             if {$bits > $sz * 8} { Fail FIELD "bit field $fn of $what $name: $bits bits in a $ft" }
             if {$ms} {
                 if {$bits == 0} {
-                    if {[llength $run]} { set bpos [expr {([lindex $run 0] + [lindex $run 1]) * 8}]; set run {} }
+                    # after a bit field: the next field at an alignment of
+                    # this type
+                    if {[llength $run]} {
+                        set bpos [expr {[Align [expr {[lindex $run 0] + [lindex $run 1]}] $sz] * 8}]
+                        set run {}
+                    }
                     continue
                 }
                 if {[llength $run] && [lindex $run 1] == $sz && [lindex $run 2] + $bits <= $sz * 8} {

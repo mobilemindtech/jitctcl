@@ -256,12 +256,12 @@ test ffi-5.1 {bit fields: the C compiler's layout, values in and out, range} -co
         tjit::proc roundtrip {} { bits_fill b; list [bits_sum $b] $b }
     }
     namespace eval ::ffb {
-        list [list [bits size] [bits2 size] [bits3 size]] [list [bits_sizeof 1] [bits_sizeof 2] [bits_sizeof 3]] \
+        list [expr {[list [bits size] [bits2 size] [bits3 size]] eq [list [bits_sizeof 1] [bits_sizeof 2] [bits_sizeof 3]]}] \
             [roundtrip] [bits_sum {a 7 b -16 d 1099511627775}] \
             [bits2_fill v; set v] [bits3_fill v; set v] [bits3_sum $v] \
             [catch {bits_sum {a 8}} m] $m [catch {bits_sum {b 16}} m] $m [catch {bits_sum {c -1}} m] $m
     }
-} -cleanup { namespace delete ::ffb } -match glob -result {{16 8 *} {16 8 *} {4993060872 {a 5 b -7 c 3 d 78187493530 e -2}} 6984065535 {x 113 d 1094624909430} {a 6 b 703710 c 100 s -3} 703813 1 {integer value 8 out of range for bit field a of 3 bits} 1 {integer value 16 out of range for bit field b of 5 bits} 1 {integer value -1 out of range for bit field c of 2 bits}}
+} -cleanup { namespace delete ::ffb } -result {1 {4993060872 {a 5 b -7 c 3 d 78187493530 e -2}} 6984065535 {x 113 d 1094624909430} {a 6 b 703710 c 100 s -3} 703813 1 {integer value 8 out of range for bit field a of 3 bits} 1 {integer value 16 out of range for bit field b of 5 bits} 1 {integer value -1 out of range for bit field c of 2 bits}}
 
 test ffi-5.2 {unions} -constraints ffitest -body {
     namespace eval ::ffu {
