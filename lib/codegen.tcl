@@ -1331,14 +1331,22 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                     set kk [expr {$base + $j}]; set v [lindex $stack $kk]
                     lassign [Obj $kk $v] pre o post
                     set nv [llength $vl]
-                    append c "    { ${pre}Tcl_Size _n; Tcl_Obj **_e; int _rc = Tcl_ListObjGetElements(interp, $o, &_n, &_e);"
+                    # a typed vector (§53): the elements read from its C
+                    # array, into the variable's own number object when it can
+                    append c "    { ${pre}if (JT_VEC_IS($o)) { const JtVec *_v = JT_VEC_P($o);\n"
+                    set m 0
+                    foreach var $vl {
+                        append c "      { Tcl_WideInt _x = (Tcl_WideInt)fi$spc * $nv + $m; if (_x < _v->len) jt_vec_oset(&v$var, _v, (Tcl_Size)_x); else JT_OSET(v$var, jt_empty()); }\n"
+                        incr m
+                    }
+                    append c "    } else { Tcl_Size _n; Tcl_Obj **_e; int _rc = Tcl_ListObjGetElements(interp, $o, &_n, &_e);"
                     append c " if (_rc != TCL_OK) {$post goto [label E_out]; }\n"
                     set m 0
                     foreach var $vl {
                         append c "      { Tcl_WideInt _x = (Tcl_WideInt)fi$spc * $nv + $m; JT_OSET(v$var, _x < _n ? _e\[_x\] : jt_empty()); }\n"
                         incr m
                     }
-                    append c "    $post }\n"
+                    append c "    } $post }\n"
                     incr j
                 }
                 append c "    fi$spc++;\n[::join [lmap var [concat {*}$lists] {RefreshVar $var}] {}]    [Goto $out [dict get $d bodyPc]]\n  }\n"
@@ -1368,6 +1376,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 append c [Hz $pc [lmap av $argv {OE {*}$av}]]
                 switch -- [lindex $res 0] {
                     mathfunc { append c [Mathfunc [lindex $res 1] $argv $base] }
+                    vec { append c [VecC $res $argv $base $P] }
                     ffi { append c [FfiC $res $argv $base] }
                     call { append c [Call [lindex $res 1] $argv $base $infos $procs "" [lindex $res 2]] }
                     xcall - escape {
@@ -1392,6 +1401,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 # binary scan runs no Tcl code: only its operands may have
                 # changed representation (the data becomes a byte array)
                 set noTcl [expr {[lindex $res 0] in {mathfunc ffi}
+                    || ([lindex $res 0] eq "vec" && ([llength $res] < 3 || [dict get $localT [lindex $res 2]] ne "link"))
                     || ([lindex $res 0] eq "escape" && [lindex $res 2 0] eq "cmd" && [dict get [lindex $res 2] cmd] eq "binscan")}]
                 append c [expr {$noTcl ? [RefreshFor] : [RefreshAll]}]
             }
@@ -1873,7 +1883,8 @@ proc ::tjit::codegen::FfiC {res argv base} {
                 lassign [Obj $kk $v] p1 o p2
                 append box $p1; append post $p2
                 append decls "const unsigned char *_fb$j = NULL; "
-                append conv1 "if (!(_fb$j = Tcl_GetBytesFromObj(interp, $o, NULL))) goto $fl; "
+                # a typed vector (§53): its memory
+                append conv1 "if (!(_fb$j = jt_ffi_bytes(interp, $o))) goto $fl; "
                 lappend cargs "_fb$j"
             }
             pointer {
@@ -1901,12 +1912,16 @@ proc ::tjit::codegen::FfiC {res argv base} {
                 set cap [expr {[dict get $p len] eq "" ? -1 : [LenOf $p lenIn]}]
                 set es [dict get $p elem sname]
                 if {$es eq ""} {
-                    append conv2 "if (!(_fA$j = jt_ffi_arr_in(interp, $o, [dict get $p elem code], $cap))) goto $fl; "
+                    # a typed vector of the element type (§53): its memory
+                    set ec [dict get $p elem code]
+                    append decls "void *_fV$j = NULL; "
+                    append conv2 "if (!(_fA$j = _fV$j = jt_ffi_vecdata($o, $ec, $cap)) && !(_fA$j = jt_ffi_arr_in(interp, $o, $ec, $cap))) goto $fl; "
+                    append frees " if (!_fV$j) jt_ffi_free(_fA$j);"
                 } else {
                     append conv2 "if (!(_fA$j = jt_ffi_sarr_in(interp, $o, [cstr $es], $cap))) goto $fl; "
+                    append frees " jt_ffi_free(_fA$j);"
                 }
                 lappend cargs "($ct)_fA$j"
-                append frees " jt_ffi_free(_fA$j);"
             }
             struct {
                 lassign [Obj $kk $v] p1 o p2
@@ -3848,5 +3863,102 @@ proc ::tjit::codegen::DictWithStkC {pc stack P calls mirrors} {
     set c [Escape [dict get $calls $pc] $base "" $argv [dict get $P ns] {} [dict getdef $mirrors $pc {}] $P]
     append c "  JT_DROP([slot $base obj]);\n"
     append c [RefreshAll]
+    return $c
+}
+
+# ::tjit::data::vec get/len/set/push (design.md §53): res {vec sub ?var?},
+# argv the words after the command name ({k v}: the subcommand first).
+# The element access is inline (JT_VEC_* in rt.h): MIR does not inline a
+# function this size; the runtime functions take the other cases (a value
+# to convert, a shared vector, an index out of range, errors)
+proc ::tjit::codegen::VecC {res argv base P} {
+    variable curLocalT
+    lassign $res - sub vv
+    set args [lrange $argv 1 end]
+    set E_out [label E_out]
+    set drops [Drops [concat {*}$args]]
+    switch -- $sub {
+        get - len {
+            lassign [lindex $args 0] kv xv
+            lassign [Obj $kv $xv] p1 o p2
+            if {$sub eq "len"} {
+                return "  \{ ${p1}Tcl_WideInt _n = JT_VEC_IS($o) ? (Tcl_WideInt)JT_VEC_P($o)->len : jt_vec_len(interp, $o);$p2 if (_n < 0) goto $E_out;$drops [slot $base int] = _n; \}\n"
+            }
+            lassign [lindex $args 1] ki xi
+            lassign [NumSlot $base] nt ni nd
+            if {[K $xi] eq "int"} {
+                set c "  \{ ${p1}Tcl_WideInt _i = [E $ki $xi]; JtVec *_v;"
+                append c " if (JT_VEC_IS($o) && (Tcl_WideUInt)_i < (Tcl_WideUInt)(_v = JT_VEC_P($o))->len) \{ JT_VEC_LD(_v, _i, $nt, $ni, $nd) \}"
+                append c " else if (($nt = jt_vec_get(interp, $o, NULL, _i, &$ni, &$nd)) < 0) \{$p2 goto $E_out; \}$p2$drops \}\n"
+                return $c
+            }
+            lassign [Obj $ki $xi] q1 io q2
+            return "  \{ ${p1}${q1}Tcl_WideInt _w = 0; double _d = 0.0; int _t = jt_vec_get(interp, $o, $io, 0, &_w, &_d);$p2$q2 if (_t < 0) goto $E_out;$drops $nt = _t; $ni = _w; $nd = _d; \}\n"
+        }
+    }
+    # set VAR I X / push VAR X ...: the variable named by args[0]
+    set link [expr {[dict get $curLocalT $vv] eq "link"}]
+    set L [cstr [::tjit::analyze::VarName $P $vv]]
+    set pre ""; set post ""
+    set io NULL; set iw 0
+    if {$sub eq "set"} {
+        lassign [lindex $args 1] ki xi
+        if {[K $xi] eq "int"} { set iw [E $ki $xi] } else {
+            lassign [Obj $ki $xi] p1 io p2
+            append pre $p1; append post $p2
+        }
+        set op JT_VEC_SET
+        set vals [lrange $args 2 2]
+    } else {
+        set op JT_VEC_PUSH
+        set vals [lrange $args 1 end]
+    }
+    # each value: {t w d xo}
+    set tvs {}
+    foreach kx $vals {
+        lassign $kx k x
+        switch -- [K $x] {
+            int { lappend tvs [list 0 [E $k $x] 0.0 NULL] }
+            double { lappend tvs [list 1 0 [E $k $x] NULL] }
+            num { lappend tvs [list {*}[NumSlot $k] NULL] }
+            default {
+                lassign [Obj $k $x] p1 o p2
+                append pre $p1; append post $p2
+                lappend tvs [list 2 0 0.0 $o]
+            }
+        }
+    }
+    set c "  \{ $pre"
+    if {$link} {
+        append c "Tcl_Obj *_r = NULL;"
+        foreach tv $tvs {
+            append c " if (_r) Tcl_DecrRefCount(_r); _r = jt_tv_pvec(interp, &vp$vv, v$vv, $L, $op, $io, $iw, [::join $tv {, }]);"
+            append c " if (!_r) \{$post goto $E_out; \}"
+        }
+        append c "$post$drops [slot $base obj] = _r; \}\n"
+        return $c
+    }
+    append c "JtVec *_v; int _rc = TCL_OK;"
+    foreach tv $tvs {
+        lassign $tv t w d xo
+        set slow "_rc = jt_vec_opv(interp, &v$vv, $L, $op, $io, $iw, $t, $w, $d, $xo);"
+        if {$t eq "2" || $io ne "NULL"} {
+            append c "\n    if (_rc == TCL_OK) $slow"
+            continue
+        }
+        set at [expr {$op eq "JT_VEC_SET" ? $iw : "_v->len"}]
+        set room [expr {$op eq "JT_VEC_SET" ? "(Tcl_WideUInt)$iw < (Tcl_WideUInt)_v->len" : "_v->len < _v->cap"}]
+        set bump [expr {$op eq "JT_VEC_PUSH" ? " _v->len++;" : ""}]
+        set stw "JT_VEC_STW(_v, $at, $w)"
+        set std "if (JT_VEC_ISF(_v->code)) \{ JT_VEC_STD(_v, $at, $d);$bump \} else $slow"
+        switch -- $t {
+            0 { set st "\{ $stw$bump \}" }
+            1 { set st "$std" }
+            default { set st "if (!$t) \{ $stw$bump \} else $std" }
+        }
+        append c "\n    if (_rc == TCL_OK) \{ if (JT_VEC_MUT(v$vv) && (_v = JT_VEC_P(v$vv), $room)) $st else $slow \}"
+    }
+    append c "\n    $post if (_rc != TCL_OK) goto $E_out;$drops \}\n"
+    append c [RefreshVar $vv]
     return $c
 }

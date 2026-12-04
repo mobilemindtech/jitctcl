@@ -2281,3 +2281,66 @@ Oficializa o que `bench/tcllib.tcl` (`jitize`) e o levantamento já faziam:
 Exemplo: `tjit::jit ::sha2` compila 33 das 35 procs (as duas restantes
 usam `vwait`), mesmo resultado, `sha2::sha256 -hex` de 160 KB de 589 ms
 para 290 ms.
+
+## 53. Vetores tipados: `::tjit::data::vec`
+
+Um array C de números de um tipo só, como valor Tcl. Motivação: um byte
+array ou int array sem alocação por elemento, com acesso por índice e
+iteração rápidos — a lista do Tcl tem um `Tcl_Obj` por elemento (~56 MB
+para 1M inteiros) e cada mudança aloca.
+
+- **Representação**: `Tcl_ObjType` "tjit.vec" (libjtmir, `rt_impl.c` sob
+  `JT_AOT`), registrado com `Tcl_RegisterObjType`. `ptr1` aponta um
+  `JtVec {len, cap, code, esize, data, elems}`; `code` são os códigos de
+  elemento do FFI (`JT_E_I8`..`JT_E_I64`, `F32`, `F64`; sem `U64`, que não
+  cabe em `Tcl_WideInt`). Os módulos acham o tipo pelo nome
+  (`Tcl_GetObjType`, guardado em `jt_vectp` por módulo): os do backend
+  jitc têm a própria cópia do runtime, e a identidade do tipo tem que ser
+  a do registrado.
+- **Lista abstrata** (Tcl 9, `TCL_OBJTYPE_V2`): `lengthProc`, `indexProc`,
+  `sliceProc`, `reverseProc` e `getElementsProc`. `llength`, `lindex`,
+  `foreach`, `lrange`, `lreverse` usam o array C sem converter;
+  `getElementsProc` (lsort, `in`, ...) cria os objetos uma vez e os guarda
+  em `elems`, solto a cada mudança. Sem `setElementProc`/`replaceProc`:
+  `lappend`/`lset` viram lista comum. A string é a lista dos números
+  (`Tcl_PrintDouble` para float/double); `setFromAny` lê uma lista de
+  números (int64 se todos inteiros, senão double) e mantém a string como
+  escrita.
+- **Semântica de valor**: `set`/`push`/`fill`/`resize` mudam no lugar só
+  quando a variável tem a única referência (`jt_vec_own`: senão
+  `Tcl_DuplicateObj`), invalidando a string. Exceção pragmática: se a outra
+  referência é o resultado do interpretador deixado pelo comando que criou
+  o vetor (`set v [vec new ...]`, que no código compilado passa por
+  `jt_escape`/`jt_call_ns`), ele é limpo (`Tcl_ResetResult`) — senão o
+  primeiro `vec set` copiava o vetor inteiro.
+- **Inteiros cortados** à largura do elemento, como C e `binary format`;
+  double em vetor inteiro é erro com a mensagem e o errorCode do Tcl
+  (`TCL VALUE INTEGER`).
+- **Compilação**: `resolve` reconhece `::tjit::data::vec` (também
+  importado: `namespace origin`) com subcomando literal `get`, `len`,
+  `set`, `push` → `{vec SUB}`; `set`/`push` com nome qualificado ficam com o
+  comando. Na análise, `get` empilha `num`, `len` `int`; `set`/`push`
+  exigem nome literal de local (nome computado é erro de compilação) e
+  tratam a variável como `dict set`: local vira obj (unalias, nullable),
+  link vai por `jt_tv_pvec` (CREF incluído, no lugar quando só a variável
+  tem a referência). O codegen (`VecC`) emite o acesso inline com as
+  macros `JT_VEC_*` de `rt.h`: o MIR não faz inline de uma função desse
+  tamanho, e a versão `static inline` custava 12 ns por `set` contra
+  ~4 ns inline. O caminho lento (`jt_vec_opv`, `jt_vec_get`) cobre
+  conversão de valor, vetor compartilhado, índice string (`end-1`, via
+  `Tcl_GetIntForIndex`), fora do intervalo e crescimento. Um valor obj é
+  convertido antes de mexer no vetor: pode ser o próprio vetor.
+- **`foreach` compilado** sobre um vetor lê o array (`jt_vec_oset`) e
+  reaproveita o objeto número da variável do laço quando não compartilhado
+  (escreve `wideValue`/`doubleValue` direto; `Tcl_SetWideIntObj` passava
+  por `Tcl_StoreInternalRep`, 30% do tempo). O tipo "int" não é registrado
+  por nome no Tcl 9: os ponteiros vêm de objetos criados uma vez.
+- **FFI**: `T[]` de entrada recebe `data` do vetor sem cópia quando o
+  código do elemento é o mesmo e há elementos suficientes para `LEN`
+  (`jt_ffi_vecdata`; `_fV` evita o `free`); `bytes` recebe a memória de
+  qualquer vetor (`jt_ffi_bytes`). O wrapper interpretado do `cfunc` deixou
+  de tipar `bytes` (`:bytes` convertia o vetor para byte array na entrada).
+
+Medidas (1M elementos, `tjit::proc`): preencher com `vec set` 18 ms contra
+91 ms com `lappend`; soma por índice com `vec get` 5,8 ms; `foreach` 11,6 ms
+(lista: 12,6 ms).

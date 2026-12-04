@@ -20,6 +20,9 @@
   `variable`), changed in place as Tcl does. `break`/`continue` in the body
   of `dict update`/`dict with` inside a loop work.
 - `incr` on a generic local changes the value in place when unshared.
+- Fix (FFI): `NAME new` and `NAME set` of a `tjit::cstruct` stored a
+  `string` field as a pointer into the Tcl value, which dangled once the
+  value was freed. The field now gets its own copy, freed by `NAME free`.
 - Fix: a call with every local mirrored (computed variable names) that
   ended with an error lost the changes it had made to the variables.
 - tcllib coverage: 3534 of 3611 procedures compile (was 3525).
@@ -34,6 +37,15 @@
   descriptor of a Tcl channel, for `send`/`recv`/`sendfile`/`splice` on
   sockets and files Tcl opened. Socket I/O through `send`/`recv` runs 4.6x
   faster than through Tcl channels.
+
+- **Typed vectors**, `::tjit::data::vec`: a C array of numbers of one
+  element type (`int8`..`int64`, `uint8`..`uint32`, `float`, `double`) as a
+  Tcl value, with no object per element (1M `int32` take 4 MB). `get`,
+  `len`, `set` and `push` compile inline (5x faster than building a list
+  with `lappend`); the value is an abstract list, so `llength`, `lindex`,
+  `foreach`, `lrange`, `lsort` read the C array; copy on write as any Tcl
+  value. `tjit::cfunc` passes a vector to `T[]` and `bytes` parameters
+  without a copy.
 
 ## 0.2 — renamed to tjit
 

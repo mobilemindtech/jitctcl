@@ -79,6 +79,7 @@ extern unsigned char * Tcl_GetBytesFromObj(Tcl_Interp *interp, Tcl_Obj *objPtr, 
 extern Tcl_Size Tcl_GetCharLength(Tcl_Obj *objPtr);
 extern int Tcl_GetDoubleFromObj(Tcl_Interp *interp, Tcl_Obj *objPtr, double *doublePtr);
 extern Tcl_Obj * Tcl_GetObjResult(Tcl_Interp *interp);
+extern const Tcl_ObjType * Tcl_GetObjType(const char *typeName);
 extern Tcl_Obj * Tcl_GetReturnOptions(Tcl_Interp *interp, int result);
 extern char * Tcl_GetString(Tcl_Obj *objPtr);
 extern char * Tcl_GetStringFromObj(Tcl_Obj *objPtr, Tcl_Size *lengthPtr);

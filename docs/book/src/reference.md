@@ -170,6 +170,17 @@ callback types (a `tjit::proc` as a callback is called directly); manage
 the pointer registry; get the file descriptor of a Tcl channel. See
 [Calling C libraries](ffi.md).
 
+## tjit::data::vec
+
+```
+tjit::data::vec new|from|frombytes|get|len|type|list|bytes|set|push|fill|resize ...
+```
+
+A C array of numbers of one element type (`int8` to `int64`, `uint8` to
+`uint32`, `float`, `double`) as a Tcl value; `get`, `len`, `set` and `push`
+compile inline. See [Typed vectors](vectors.md). Comes with the `mir`
+backend's library.
+
 ## Environment variables
 
 | variable | meaning |

@@ -1238,6 +1238,7 @@ JT_FN void *jt_cmd_proc(Tcl_Interp *interp, Tcl_Obj *name) {
 static Tcl_HashTable jt_ptrs;            /* address -> tag (Tcl_Alloc'd) */
 static volatile unsigned long jt_ptr_gen = 1;   /* bumped by every unregistration */
 static Tcl_HashTable jt_structs;         /* name -> JtStruct* */
+static Tcl_HashTable jt_strown;          /* char * slot -> the copy it owns */
 static int jt_ffi_ready;
 TCL_DECLARE_MUTEX(jt_ffi_lock)
 
@@ -1245,6 +1246,7 @@ static void jt_ffi_tables(void) {
     if (!jt_ffi_ready) {
         Tcl_InitHashTable(&jt_ptrs, TCL_ONE_WORD_KEYS);
         Tcl_InitHashTable(&jt_structs, TCL_STRING_KEYS);
+        Tcl_InitHashTable(&jt_strown, TCL_ONE_WORD_KEYS);
         jt_ffi_ready = 1;
     }
 }
@@ -1547,7 +1549,51 @@ static JtStruct *jt_ffi_sfind(const char *name) {
     return d;
 }
 
-static int jt_ffi_sfill(Tcl_Interp *interp, const JtStruct *d, Tcl_Obj *dict, char *mem);
+static int jt_ffi_sfill(Tcl_Interp *interp, const JtStruct *d, Tcl_Obj *dict, char *mem, int own);
+
+/* string fields of structs in memory that outlives the call (NAME new,
+ * NAME set): the slot gets a copy of the string, owned by the slot until it
+ * is written again or the struct is freed (a copy the C side has replaced
+ * by another pointer is left alone).  o NULL: release the slot's copy */
+static void jt_ffi_sown(char **slot, Tcl_Obj *o) {
+    Tcl_HashEntry *e;
+    char *c = NULL, *old = NULL;
+    int isNew;
+    if (o) {
+        Tcl_Size n;
+        const char *s = Tcl_GetStringFromObj(o, &n);
+        c = Tcl_Alloc((size_t)n + 1);
+        memcpy(c, s, (size_t)n + 1);
+    }
+    Tcl_MutexLock(&jt_ffi_lock);
+    jt_ffi_tables();
+    if (c) {
+        e = Tcl_CreateHashEntry(&jt_strown, (char *)slot, &isNew);
+        if (!isNew) old = Tcl_GetHashValue(e);
+        Tcl_SetHashValue(e, c);
+    } else if ((e = Tcl_FindHashEntry(&jt_strown, (char *)slot))) {
+        old = Tcl_GetHashValue(e);
+        Tcl_DeleteHashEntry(e);
+    }
+    Tcl_MutexUnlock(&jt_ffi_lock);
+    if (old && *slot == old) Tcl_Free(old);
+    if (c) *slot = c; else if (old && *slot == old) *slot = NULL;
+}
+
+/* release the string copies of a struct (nested structs too) */
+static void jt_ffi_sdisown(const JtStruct *d, char *mem) {
+    int i, k;
+    for (i = 0; i < d->n; i++) {
+        const JtField *f = &d->f[i];
+        if (f->width > 0) continue;
+        if (f->code == JT_E_STR) {
+            for (k = 0; k < f->count; k++) jt_ffi_sown((char **)(mem + f->offset) + k, NULL);
+        } else if (f->code == JT_E_STRUCT) {
+            JtStruct *sd = jt_ffi_sfind(f->sub);
+            if (sd) for (k = 0; k < f->count; k++) jt_ffi_sdisown(sd, mem + f->offset + k * sd->size);
+        }
+    }
+}
 static Tcl_Obj *jt_ffi_sget(const JtStruct *d, const char *mem, int reg);
 
 static int jt_ffi_signed(int code) {
@@ -1581,7 +1627,7 @@ static Tcl_Obj *jt_ffi_bitget(const JtField *f, const char *src) {
     return Tcl_NewWideIntObj((Tcl_WideInt)u);
 }
 
-static int jt_ffi_fset(Tcl_Interp *interp, const JtField *f, Tcl_Obj *v, char *mem) {
+static int jt_ffi_fset(Tcl_Interp *interp, const JtField *f, Tcl_Obj *v, char *mem, int own) {
     char *dst = mem + f->offset;
     if (f->width > 0) return jt_ffi_bitset(interp, f, v, dst);
     if (f->code == JT_E_STRUCT) {
@@ -1589,7 +1635,7 @@ static int jt_ffi_fset(Tcl_Interp *interp, const JtField *f, Tcl_Obj *v, char *m
         Tcl_Size n, i;
         Tcl_Obj **e;
         if (!sd) return TCL_ERROR;
-        if (f->count == 1) return jt_ffi_sfill(interp, sd, v, dst);
+        if (f->count == 1) return jt_ffi_sfill(interp, sd, v, dst, own);
         /* an array of structs: a list of dicts */
         if (Tcl_ListObjGetElements(interp, v, &n, &e) != TCL_OK) return TCL_ERROR;
         if (n > f->count) {
@@ -1597,8 +1643,9 @@ static int jt_ffi_fset(Tcl_Interp *interp, const JtField *f, Tcl_Obj *v, char *m
             Tcl_SetErrorCode(interp, "TJIT", "FFI", "LENGTH", (char *)NULL);
             return TCL_ERROR;
         }
+        if (own) for (i = 0; i < f->count; i++) jt_ffi_sdisown(sd, dst + i * sd->size);
         memset(dst, 0, (size_t)f->count * (size_t)sd->size);
-        for (i = 0; i < n; i++) if (jt_ffi_sfill(interp, sd, e[i], dst + i * sd->size) != TCL_OK) return TCL_ERROR;
+        for (i = 0; i < n; i++) if (jt_ffi_sfill(interp, sd, e[i], dst + i * sd->size, own) != TCL_OK) return TCL_ERROR;
         return TCL_OK;
     }
     if (f->code == JT_E_CHARS) {
@@ -1619,15 +1666,21 @@ static int jt_ffi_fset(Tcl_Interp *interp, const JtField *f, Tcl_Obj *v, char *m
             Tcl_SetErrorCode(interp, "TJIT", "FFI", "LENGTH", (char *)NULL);
             return TCL_ERROR;
         }
+        if (own && f->code == JT_E_STR) {
+            for (i = 0; i < n; i++) jt_ffi_sown((char **)dst + i, e[i]);
+            for (; i < f->count; i++) jt_ffi_sown((char **)dst + i, NULL);
+            return TCL_OK;
+        }
         memset(dst, 0, (size_t)f->count * (size_t)sz);
         for (i = 0; i < n; i++) if (jt_ffi_eset(interp, e[i], f->code, dst + i * sz) != TCL_OK) return TCL_ERROR;
         return TCL_OK;
     }
+    if (own && f->code == JT_E_STR) { jt_ffi_sown((char **)dst, v); return TCL_OK; }
     if (f->code == JT_E_PTR && f->tag[0]) return jt_ffi_ptr(interp, v, f->tag, JT_P_NULLOK, (void **)dst);
     return jt_ffi_eset(interp, v, f->code, dst);
 }
 
-static int jt_ffi_sfill(Tcl_Interp *interp, const JtStruct *d, Tcl_Obj *dict, char *mem) {
+static int jt_ffi_sfill(Tcl_Interp *interp, const JtStruct *d, Tcl_Obj *dict, char *mem, int own) {
     Tcl_DictSearch s;
     Tcl_Obj *k, *v;
     int done, i;
@@ -1641,7 +1694,7 @@ static int jt_ffi_sfill(Tcl_Interp *interp, const JtStruct *d, Tcl_Obj *dict, ch
             Tcl_SetErrorCode(interp, "TJIT", "FFI", "FIELD", (char *)NULL);
             return TCL_ERROR;
         }
-        if (jt_ffi_fset(interp, &d->f[i], v, mem) != TCL_OK) { Tcl_DictObjDone(&s); return TCL_ERROR; }
+        if (jt_ffi_fset(interp, &d->f[i], v, mem, own) != TCL_OK) { Tcl_DictObjDone(&s); return TCL_ERROR; }
     }
     return TCL_OK;
 }
@@ -1693,7 +1746,7 @@ JT_FN void *jt_ffi_struct_new(Tcl_Interp *interp, const char *name, Tcl_Obj *dic
     }
     m = Tcl_Alloc((size_t)(d->size > 0 ? d->size : 1));
     memset(m, 0, (size_t)(d->size > 0 ? d->size : 1));
-    if (dict && jt_ffi_sfill(interp, d, dict, m) != TCL_OK) { Tcl_Free(m); return NULL; }
+    if (dict && jt_ffi_sfill(interp, d, dict, m, 0) != TCL_OK) { Tcl_Free(m); return NULL; }
     return m;
 }
 
@@ -1720,7 +1773,7 @@ JT_FN void *jt_ffi_sarr_in(Tcl_Interp *interp, Tcl_Obj *list, const char *name, 
     a = Tcl_Alloc((size_t)(cap > 0 ? cap : 1) * (size_t)(d->size > 0 ? d->size : 1));
     memset(a, 0, (size_t)(cap > 0 ? cap : 1) * (size_t)(d->size > 0 ? d->size : 1));
     for (i = 0; i < n; i++) {
-        if (jt_ffi_sfill(interp, d, e[i], a + i * d->size) != TCL_OK) { Tcl_Free(a); return NULL; }
+        if (jt_ffi_sfill(interp, d, e[i], a + i * d->size, 0) != TCL_OK) { Tcl_Free(a); return NULL; }
     }
     return a;
 }
@@ -1848,8 +1901,13 @@ static int jt_ffi_struct_cmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *co
         return TCL_OK;
     }
     if (strcmp(sub, "new") == 0 && (objc == 3 || objc == 4)) {
-        p = jt_ffi_struct_new(interp, Tcl_GetString(objv[2]), objc == 4 ? objv[3] : NULL);
-        if (!p) return TCL_ERROR;
+        if (!(d = jt_ffi_sfind(Tcl_GetString(objv[2])))) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("unknown struct \"%s\"", Tcl_GetString(objv[2])));
+            return TCL_ERROR;
+        }
+        p = Tcl_Alloc((size_t)(d->size > 0 ? d->size : 1));
+        memset(p, 0, (size_t)(d->size > 0 ? d->size : 1));
+        if (objc == 4 && jt_ffi_sfill(interp, d, objv[3], p, 1) != TCL_OK) { jt_ffi_sdisown(d, p); Tcl_Free(p); return TCL_ERROR; }
         Tcl_SetObjResult(interp, jt_ffi_ptrobj(p, Tcl_GetString(objv[2]), 1));
         return TCL_OK;
     }
@@ -1859,6 +1917,7 @@ static int jt_ffi_struct_cmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *co
             Tcl_SetObjResult(interp, Tcl_ObjPrintf("pointer \"%s\" is not registered", Tcl_GetString(objv[2])));
             return TCL_ERROR;
         }
+        if (p && (d = jt_ffi_sfind(t))) jt_ffi_sdisown(d, p);
         jt_ffi_unreg(p);
         jt_ffi_free(p);
         return TCL_OK;
@@ -1871,7 +1930,7 @@ static int jt_ffi_struct_cmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *co
         }
         if (jt_ffi_ptr(interp, objv[3], name, 0, &p) != TCL_OK) return TCL_ERROR;
         if (objc == 4) { Tcl_SetObjResult(interp, jt_ffi_sget(d, p, 1)); return TCL_OK; }
-        return jt_ffi_sfill(interp, d, objv[4], p);
+        return jt_ffi_sfill(interp, d, objv[4], p, 1);
     }
     Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad ffistruct call \"%s\"", sub));
     return TCL_ERROR;
@@ -2743,3 +2802,608 @@ JT_FN Tcl_Obj *jt_na_cmd(Tcl_Interp *interp, void **a, const char *sub, Tcl_Size
     }
     return r;
 }
+
+/* ---- typed vectors, ::tjit::data::vec (design.md §53) ---- */
+
+JT_FN const Tcl_ObjType *jt_vec_type(void) {
+    if (!jt_vectp) jt_vectp = Tcl_GetObjType("tjit.vec");
+    return jt_vectp;
+}
+static int jt_vec_esize(int code) {
+    switch (code) {
+    case JT_E_I8: case JT_E_U8: return 1;
+    case JT_E_I16: case JT_E_U16: return 2;
+    case JT_E_I32: case JT_E_U32: case JT_E_F32: return 4;
+    default: return 8;
+    }
+}
+/* element i: 0 (*w) or 1 (*d) */
+static int jt_vec_rd(const JtVec *v, Tcl_Size i, Tcl_WideInt *w, double *d) {
+    const unsigned char *p = v->data;
+    switch (v->code) {
+    case JT_E_I8: *w = ((const signed char *)p)[i]; return 0;
+    case JT_E_U8: *w = p[i]; return 0;
+    case JT_E_I16: *w = ((const short *)p)[i]; return 0;
+    case JT_E_U16: *w = ((const unsigned short *)p)[i]; return 0;
+    case JT_E_I32: *w = ((const int *)p)[i]; return 0;
+    case JT_E_U32: *w = ((const unsigned int *)p)[i]; return 0;
+    case JT_E_I64: *w = ((const Tcl_WideInt *)p)[i]; return 0;
+    case JT_E_F32: *d = ((const float *)p)[i]; return 1;
+    default: *d = ((const double *)p)[i]; return 1;
+    }
+}
+/* store an integer (t 0) or a double (t 1) into element i.  Integers are
+ * cut to the element's width, as C (and binary format) does; a double into
+ * an integer vector is an error, as in Tcl's integer operations */
+static int jt_vec_wr(Tcl_Interp *interp, JtVec *v, Tcl_Size i, int t, Tcl_WideInt w, double d) {
+    unsigned char *p = v->data;
+    if (t && !JT_VEC_ISF(v->code)) {
+        char buf[TCL_DOUBLE_SPACE];
+        Tcl_PrintDouble(NULL, d, buf);
+        if (interp) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("expected integer but got \"%s\"", buf));
+            Tcl_SetErrorCode(interp, "TCL", "VALUE", "INTEGER", (char *)NULL);
+        }
+        return TCL_ERROR;
+    }
+    switch (v->code) {
+    case JT_E_I8: case JT_E_U8: p[i] = (unsigned char)w; break;
+    case JT_E_I16: case JT_E_U16: ((unsigned short *)p)[i] = (unsigned short)w; break;
+    case JT_E_I32: case JT_E_U32: ((unsigned int *)p)[i] = (unsigned int)w; break;
+    case JT_E_I64: ((Tcl_WideInt *)p)[i] = w; break;
+    case JT_E_F32: ((float *)p)[i] = (float)(t ? d : (double)w); break;
+    default: ((double *)p)[i] = t ? d : (double)w; break;
+    }
+    return TCL_OK;
+}
+/* the number of an object for a vector of element code: 0 (*w) or 1 (*d),
+ * -1 with Tcl's error */
+static int jt_vec_num(Tcl_Interp *interp, Tcl_Obj *o, int code, Tcl_WideInt *w, double *d) {
+    if (JT_VEC_ISF(code)) return Tcl_GetDoubleFromObj(interp, o, d) == TCL_OK ? 1 : -1;
+    return Tcl_GetWideIntFromObj(interp, o, w) == TCL_OK ? 0 : -1;
+}
+static void jt_vec_dropelems(JtVec *v) {
+    if (v->elems) {
+        Tcl_Size i;
+        for (i = 0; i < v->len; i++) Tcl_DecrRefCount(v->elems[i]);
+        Tcl_Free((char *)v->elems);
+        v->elems = NULL;
+    }
+}
+static int jt_vec_nomem(Tcl_Interp *interp, Tcl_WideInt n) {
+    if (interp) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("not enough memory for a vec of %lld elements", (long long)n));
+        Tcl_SetErrorCode(interp, "TJIT", "VEC", "MEMORY", (char *)NULL);
+    }
+    return TCL_ERROR;
+}
+/* room for cap elements */
+static int jt_vec_reserve(Tcl_Interp *interp, JtVec *v, Tcl_WideInt cap) {
+    unsigned char *p;
+    if (cap <= v->cap) return TCL_OK;
+    if (cap > (Tcl_WideInt)(TCL_SIZE_MAX / 2) / v->esize) return jt_vec_nomem(interp, cap);
+    p = (unsigned char *)Tcl_AttemptRealloc((char *)v->data, (size_t)cap * (size_t)v->esize);
+    if (!p) return jt_vec_nomem(interp, cap);
+    v->data = p;
+    v->cap = (Tcl_Size)cap;
+    return TCL_OK;
+}
+/* the vector of an object, converting it (a list of numbers); NULL with an
+ * error */
+JT_FN JtVec *jt_vec_of(Tcl_Interp *interp, Tcl_Obj *o) {
+    const Tcl_ObjType *tp = jt_vec_type();
+    if (o->typePtr != tp && Tcl_ConvertToType(interp, o, tp) != TCL_OK) return NULL;
+    return (JtVec *)o->internalRep.twoPtrValue.ptr1;
+}
+/* an index for element access: in 0..len-1, or -1 with an error */
+static Tcl_WideInt jt_vec_index(Tcl_Interp *interp, JtVec *v, Tcl_Obj *io, Tcl_WideInt i) {
+    if (io) {
+        Tcl_Size x;
+        if (Tcl_GetIntForIndex(interp, io, v->len - 1, &x) != TCL_OK) return -1;
+        i = x;
+    }
+    if (i < 0 || i >= v->len) {
+        if (io) Tcl_SetObjResult(interp, Tcl_ObjPrintf("index \"%s\" out of range", Tcl_GetString(io)));
+        else Tcl_SetObjResult(interp, Tcl_ObjPrintf("index \"%lld\" out of range", (long long)i));
+        Tcl_SetErrorCode(interp, "TJIT", "VEC", "RANGE", (char *)NULL);
+        return -1;
+    }
+    return i;
+}
+JT_FN int jt_vec_get(Tcl_Interp *interp, Tcl_Obj *o, Tcl_Obj *io, Tcl_WideInt i, Tcl_WideInt *w, double *d) {
+    JtVec *v = jt_vec_of(interp, o);
+    if (!v || (i = jt_vec_index(interp, v, io, i)) < 0) return -1;
+    return jt_vec_rd(v, (Tcl_Size)i, w, d);
+}
+JT_FN Tcl_WideInt jt_vec_len(Tcl_Interp *interp, Tcl_Obj *o) {
+    JtVec *v = jt_vec_of(interp, o);
+    return v ? (Tcl_WideInt)v->len : -1;
+}
+/* the vector of *vp to change in place: unshared (a copy replaces a shared
+ * value), of the vec type, its string and element objects let go */
+static JtVec *jt_vec_own(Tcl_Interp *interp, Tcl_Obj **vp, const char *name) {
+    JtVec *v;
+    if (!*vp) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("can't read \"%s\": no such variable", name));
+        Tcl_SetErrorCode(interp, "TCL", "READ", "VARNAME", (char *)NULL);
+        return NULL;
+    }
+    if (!(v = jt_vec_of(interp, *vp))) return NULL;
+    /* the other reference is the interpreter's result, left by the command
+     * that made the vector (set v [vec new ...]): no one reads it */
+    if ((*vp)->refCount == 2 && Tcl_GetObjResult(interp) == *vp) Tcl_ResetResult(interp);
+    if (Tcl_IsShared(*vp)) {
+        Tcl_Obj *c = Tcl_DuplicateObj(*vp);
+        Tcl_IncrRefCount(c);
+        Tcl_DecrRefCount(*vp);
+        *vp = c;
+        v = (JtVec *)c->internalRep.twoPtrValue.ptr1;
+    }
+    jt_vec_dropelems(v);
+    Tcl_InvalidateStringRep(*vp);
+    return v;
+}
+/* vec set (op JT_VEC_SET, index io or i) or one value of vec push on the
+ * vector in *vp; the value is w (t 0), d (t 1) or the object xo (t 2) */
+JT_FN int jt_vec_opv(Tcl_Interp *interp, Tcl_Obj **vp, const char *name, int op, Tcl_Obj *io, Tcl_WideInt i, int t, Tcl_WideInt w, double d, Tcl_Obj *xo) {
+    JtVec *v;
+    if (t == 2) {
+        /* the number first: xo may be the vector itself */
+        JtVec *cur = *vp ? jt_vec_of(interp, *vp) : NULL;
+        if (*vp && !cur) return TCL_ERROR;
+        if (cur && (t = jt_vec_num(interp, xo, cur->code, &w, &d)) < 0) return TCL_ERROR;
+        if (!cur) t = 0;
+    }
+    if (!(v = jt_vec_own(interp, vp, name))) return TCL_ERROR;
+    if (op == JT_VEC_PUSH) {
+        if (v->len == v->cap && jt_vec_reserve(interp, v, v->cap < 8 ? 8 : (Tcl_WideInt)v->cap * 2) != TCL_OK) return TCL_ERROR;
+        if (jt_vec_wr(interp, v, v->len, t, w, d) != TCL_OK) return TCL_ERROR;
+        v->len++;
+        return TCL_OK;
+    }
+    if ((i = jt_vec_index(interp, v, io, i)) < 0) return TCL_ERROR;
+    return jt_vec_wr(interp, v, (Tcl_Size)i, t, w, d);
+}
+/* the same on a linked variable: the new value (a new reference), or NULL
+ * with an error; the variable's own reference is changed in place when it
+ * is the only one, as in Tcl */
+JT_FN Tcl_Obj *jt_tv_pvec(Tcl_Interp *interp, void **vp, Tcl_Obj *name, const char *local, int op, Tcl_Obj *io, Tcl_WideInt i, int t, Tcl_WideInt w, double d, Tcl_Obj *xo) {
+    Tcl_Obj *cur, *o, *r;
+    if (JT_ISCREF(*vp)) {
+        Tcl_Obj **slot = JT_CREF_SLOT(*vp);
+        if (jt_vec_opv(interp, slot, local, op, io, i, t, w, d, xo) != TCL_OK) return NULL;
+        Tcl_IncrRefCount(*slot);
+        return *slot;
+    }
+    if (!*vp) *vp = jt_tv_ref(interp, name);
+    cur = *vp == JT_BYNAME ? Tcl_ObjGetVar2(interp, name, NULL, 0)
+                           : JT_PTRGETVAR(interp, *vp, NULL, name, NULL, 0);
+    /* borrowed: jt_vec_opv lets go of the reference it replaces, which
+     * must then be ours */
+    o = cur;
+    if (o) Tcl_IncrRefCount(o);
+    if (o && o->refCount == 2) {
+        /* only the variable holds it: changed in place */
+        Tcl_DecrRefCount(o);
+        if (jt_vec_opv(interp, &o, local, op, io, i, t, w, d, xo) != TCL_OK) return NULL;
+        Tcl_IncrRefCount(o);
+    } else if (jt_vec_opv(interp, &o, local, op, io, i, t, w, d, xo) != TCL_OK) {
+        if (o) Tcl_DecrRefCount(o);
+        return NULL;
+    }
+    r = *vp == JT_BYNAME ? jt_tv_set(interp, name, NULL, o, 0, local)
+                         : JT_PTRSETVAR(interp, *vp, NULL, name, NULL, o, TCL_LEAVE_ERR_MSG);
+    if (!r && *vp != JT_BYNAME) jt_tv_fixerr(interp, name, local);
+    if (r) Tcl_IncrRefCount(r);
+    Tcl_DecrRefCount(o);
+    return r;
+}
+
+/* FFI: a typed vector passed as T[] (of the same element type, at least
+ * cap elements when the parameter has a length) or as bytes: its own
+ * memory, no copy -- NULL when o is not such a vector */
+JT_FN void *jt_ffi_vecdata(Tcl_Obj *o, int code, Tcl_WideInt cap) {
+    JtVec *v;
+    if (!jt_vec_type() || o->typePtr != jt_vectp) return NULL;
+    v = (JtVec *)o->internalRep.twoPtrValue.ptr1;
+    if (v->code != code || (cap >= 0 && v->len < cap)) return NULL;
+    return v->data;
+}
+JT_FN const unsigned char *jt_ffi_bytes(Tcl_Interp *interp, Tcl_Obj *o) {
+    if (jt_vec_type() && o->typePtr == jt_vectp) return ((JtVec *)o->internalRep.twoPtrValue.ptr1)->data;
+    return Tcl_GetBytesFromObj(interp, o, NULL);
+}
+/* foreach over a vector: element i into *vp -- the variable's own object
+ * changed when no one else holds it (no allocation per element) */
+JT_FN void jt_vec_oset(Tcl_Obj **vp, const JtVec *v, Tcl_Size i) {
+    Tcl_WideInt w = 0; double d = 0;
+    int t = jt_vec_rd(v, i, &w, &d);
+    Tcl_Obj *o = *vp;
+    static const Tcl_ObjType *it, *dt;
+    if (!it) {
+        /* the types of Tcl's numbers ("int" is not registered by name) */
+        Tcl_Obj *x = Tcl_NewWideIntObj(0), *y = Tcl_NewDoubleObj(0.5);
+        it = x->typePtr; dt = y->typePtr;
+        Tcl_IncrRefCount(x); Tcl_DecrRefCount(x);
+        Tcl_IncrRefCount(y); Tcl_DecrRefCount(y);
+    }
+    if (o && !Tcl_IsShared(o)) {
+        /* already a number of that kind: only the value (Tcl_Set*Obj
+         * frees and stores the representation again) */
+        if (o->typePtr && o->typePtr == (t ? dt : it)) {
+            if (o->bytes) Tcl_InvalidateStringRep(o);
+            if (t) o->internalRep.doubleValue = d; else o->internalRep.wideValue = w;
+        } else if (t) Tcl_SetDoubleObj(o, d);
+        else Tcl_SetWideIntObj(o, w);
+        return;
+    }
+    o = t ? Tcl_NewDoubleObj(d) : Tcl_NewWideIntObj(w);
+    Tcl_IncrRefCount(o);
+    if (*vp) Tcl_DecrRefCount(*vp);
+    *vp = o;
+}
+
+#ifdef JT_AOT
+/* the type itself and the command: in libjtmir only */
+static const char *const jt_vec_names[] = {
+    "", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "", "float", "double"
+};
+static int jt_vec_code(Tcl_Interp *interp, Tcl_Obj *o) {
+    static const char *const names[] = {
+        "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "float", "double",
+        "byte", "int", "uint", NULL
+    };
+    static const int codes[] = {
+        JT_E_I8, JT_E_U8, JT_E_I16, JT_E_U16, JT_E_I32, JT_E_U32, JT_E_I64, JT_E_F32, JT_E_F64,
+        JT_E_U8, JT_E_I32, JT_E_U32
+    };
+    int x;
+    if (Tcl_GetIndexFromObj(interp, o, names, "vec type", 0, &x) != TCL_OK) return 0;
+    return codes[x];
+}
+static Tcl_Obj *jt_vec_elem(const JtVec *v, Tcl_Size i) {
+    Tcl_WideInt w; double d;
+    return jt_vec_rd(v, i, &w, &d) ? Tcl_NewDoubleObj(d) : Tcl_NewWideIntObj(w);
+}
+/* a new vector object of n elements (zeroed when zero); NULL with an error */
+static Tcl_Obj *jt_vec_new(Tcl_Interp *interp, int code, Tcl_WideInt n, int zero) {
+    JtVec *v;
+    Tcl_Obj *o;
+    int es = jt_vec_esize(code);
+    if (n < 0) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("negative vec length %lld", (long long)n));
+        Tcl_SetErrorCode(interp, "TJIT", "VEC", "LENGTH", (char *)NULL);
+        return NULL;
+    }
+    v = (JtVec *)Tcl_Alloc(sizeof *v);
+    v->len = 0; v->cap = 0; v->code = code; v->esize = es; v->data = NULL; v->elems = NULL;
+    if (jt_vec_reserve(interp, v, n ? n : 1) != TCL_OK) { Tcl_Free((char *)v); return NULL; }
+    if (zero) memset(v->data, 0, (size_t)n * (size_t)es);
+    v->len = (Tcl_Size)n;
+    o = Tcl_NewObj();
+    Tcl_InvalidateStringRep(o);
+    o->internalRep.twoPtrValue.ptr1 = v;
+    o->internalRep.twoPtrValue.ptr2 = NULL;
+    o->typePtr = jt_vec_type();
+    return o;
+}
+static void jt_vec_freerep(Tcl_Obj *o) {
+    JtVec *v = (JtVec *)o->internalRep.twoPtrValue.ptr1;
+    jt_vec_dropelems(v);
+    Tcl_Free((char *)v->data);
+    Tcl_Free((char *)v);
+}
+static void jt_vec_duprep(Tcl_Obj *src, Tcl_Obj *dst) {
+    JtVec *s = (JtVec *)src->internalRep.twoPtrValue.ptr1;
+    JtVec *v = (JtVec *)Tcl_Alloc(sizeof *v);
+    size_t nb = (size_t)s->len * (size_t)s->esize;
+    v->len = v->cap = s->len; v->code = s->code; v->esize = s->esize; v->elems = NULL;
+    v->data = (unsigned char *)Tcl_Alloc(nb ? nb : 1);
+    memcpy(v->data, s->data, nb);
+    dst->internalRep.twoPtrValue.ptr1 = v;
+    dst->internalRep.twoPtrValue.ptr2 = NULL;
+    dst->typePtr = src->typePtr;
+}
+/* the string: a list of the numbers */
+static void jt_vec_updstr(Tcl_Obj *o) {
+    JtVec *v = (JtVec *)o->internalRep.twoPtrValue.ptr1;
+    Tcl_Size i, n = 0, cap = v->len * (JT_VEC_ISF(v->code) ? 8 : 4) + 1;
+    char *s = Tcl_Alloc(cap);
+    for (i = 0; i < v->len; i++) {
+        char buf[TCL_DOUBLE_SPACE + 2];
+        Tcl_WideInt w; double d;
+        Tcl_Size m;
+        if (jt_vec_rd(v, i, &w, &d)) Tcl_PrintDouble(NULL, d, buf);
+        else snprintf(buf, sizeof buf, "%lld", (long long)w);
+        m = (Tcl_Size)strlen(buf);
+        if (n + m + 2 > cap) { cap = (n + m + 2) * 2; s = Tcl_Realloc(s, cap); }
+        if (i) s[n++] = ' ';
+        memcpy(s + n, buf, (size_t)m);
+        n += m;
+    }
+    s[n] = 0;
+    o->bytes = s;
+    o->length = n;
+}
+/* from any value: a list of numbers -- int64 when they are all integers,
+ * double otherwise */
+static int jt_vec_fromany(Tcl_Interp *interp, Tcl_Obj *o) {
+    Tcl_Size n, i;
+    Tcl_Obj **e;
+    Tcl_Obj *r;
+    JtVec *v;
+    int code = JT_E_I64;
+    if (Tcl_ListObjGetElements(NULL, o, &n, &e) != TCL_OK) goto bad;
+    for (i = 0; i < n; i++) {
+        Tcl_WideInt w; double d;
+        if (Tcl_GetWideIntFromObj(NULL, e[i], &w) == TCL_OK) continue;
+        if (Tcl_GetDoubleFromObj(NULL, e[i], &d) != TCL_OK) goto bad;
+        code = JT_E_F64;
+    }
+    if (!(r = jt_vec_new(interp, code, n, 0))) return TCL_ERROR;
+    v = (JtVec *)r->internalRep.twoPtrValue.ptr1;
+    for (i = 0; i < n; i++) {
+        Tcl_WideInt w = 0; double d = 0;
+        int t = jt_vec_num(NULL, e[i], code, &w, &d);
+        jt_vec_wr(NULL, v, i, t, w, d);
+    }
+    /* move the representation over (the string stays: the numbers as
+     * written) */
+    (void)Tcl_GetString(o);
+    r->typePtr = NULL;
+    Tcl_FreeInternalRep(o);
+    o->internalRep.twoPtrValue.ptr1 = v;
+    o->internalRep.twoPtrValue.ptr2 = NULL;
+    o->typePtr = jt_vec_type();
+    Tcl_IncrRefCount(r);
+    Tcl_DecrRefCount(r);
+    return TCL_OK;
+bad:
+    if (interp) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("expected a vec (a list of numbers) but got \"%.50s%s\"",
+            Tcl_GetString(o), o->length > 50 ? "..." : ""));
+        Tcl_SetErrorCode(interp, "TJIT", "VEC", "VALUE", (char *)NULL);
+    }
+    return TCL_ERROR;
+}
+/* abstract list procedures: llength, lindex, foreach, lrange, lreverse
+ * and the commands that want all the elements work on the C array */
+static Tcl_Size jt_vec_llen(Tcl_Obj *o) { return ((JtVec *)o->internalRep.twoPtrValue.ptr1)->len; }
+static int jt_vec_lindex(Tcl_Interp *interp, Tcl_Obj *o, Tcl_Size i, Tcl_Obj **r) {
+    JtVec *v = (JtVec *)o->internalRep.twoPtrValue.ptr1;
+    (void)interp;
+    *r = i < 0 || i >= v->len ? NULL : jt_vec_elem(v, i);
+    return TCL_OK;
+}
+static int jt_vec_lslice(Tcl_Interp *interp, Tcl_Obj *o, Tcl_Size from, Tcl_Size to, Tcl_Obj **r) {
+    JtVec *v = (JtVec *)o->internalRep.twoPtrValue.ptr1;
+    Tcl_Size n;
+    if (from < 0) from = 0;
+    if (to >= v->len) to = v->len - 1;
+    n = to < from ? 0 : to - from + 1;
+    if (!(*r = jt_vec_new(interp, v->code, n, 0))) return TCL_ERROR;
+    if (n) memcpy(((JtVec *)(*r)->internalRep.twoPtrValue.ptr1)->data, v->data + (size_t)from * v->esize, (size_t)n * v->esize);
+    return TCL_OK;
+}
+static int jt_vec_lreverse(Tcl_Interp *interp, Tcl_Obj *o, Tcl_Obj **r) {
+    JtVec *v = (JtVec *)o->internalRep.twoPtrValue.ptr1, *nv;
+    Tcl_Size i;
+    if (!(*r = jt_vec_new(interp, v->code, v->len, 0))) return TCL_ERROR;
+    nv = (JtVec *)(*r)->internalRep.twoPtrValue.ptr1;
+    for (i = 0; i < v->len; i++)
+        memcpy(nv->data + (size_t)i * v->esize, v->data + (size_t)(v->len - 1 - i) * v->esize, (size_t)v->esize);
+    return TCL_OK;
+}
+static int jt_vec_lelems(Tcl_Interp *interp, Tcl_Obj *o, Tcl_Size *n, Tcl_Obj ***ev) {
+    JtVec *v = (JtVec *)o->internalRep.twoPtrValue.ptr1;
+    (void)interp;
+    if (!v->elems && v->len) {
+        Tcl_Size i;
+        v->elems = (Tcl_Obj **)Tcl_Alloc(sizeof(Tcl_Obj *) * (size_t)v->len);
+        for (i = 0; i < v->len; i++) { v->elems[i] = jt_vec_elem(v, i); Tcl_IncrRefCount(v->elems[i]); }
+    }
+    *n = v->len;
+    *ev = v->elems;
+    return TCL_OK;
+}
+static const Tcl_ObjType jt_vec_objtype = {
+    "tjit.vec", jt_vec_freerep, jt_vec_duprep, jt_vec_updstr, jt_vec_fromany,
+    TCL_OBJTYPE_V2(jt_vec_llen, jt_vec_lindex, jt_vec_lslice, jt_vec_lreverse,
+                   jt_vec_lelems, NULL, NULL, NULL)
+};
+
+/* the vector in the variable named by o, to change in place (a copy when
+ * shared); *vo the object, to set back */
+static JtVec *jt_vec_var(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj **vo) {
+    Tcl_Obj *o = Tcl_ObjGetVar2(interp, name, NULL, TCL_LEAVE_ERR_MSG);
+    JtVec *v;
+    if (!o) return NULL;
+    if (Tcl_IsShared(o)) {
+        /* a copy replaces our reference */
+        Tcl_IncrRefCount(o);
+        if (!(v = jt_vec_own(interp, &o, Tcl_GetString(name)))) { Tcl_DecrRefCount(o); return NULL; }
+    } else {
+        /* only the variable's: changed in place */
+        if (!(v = jt_vec_own(interp, &o, Tcl_GetString(name)))) return NULL;
+        Tcl_IncrRefCount(o);
+    }
+    *vo = o;
+    return v;
+}
+/* set the variable to the changed vector (and the result); drops *vo */
+static int jt_vec_setvar(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *o, int rc) {
+    Tcl_Obj *r = NULL;
+    if (rc == TCL_OK) r = Tcl_ObjSetVar2(interp, name, NULL, o, TCL_LEAVE_ERR_MSG);
+    if (r) Tcl_SetObjResult(interp, r);
+    Tcl_DecrRefCount(o);
+    return r ? TCL_OK : TCL_ERROR;
+}
+static int jt_vec_argn(Tcl_Interp *interp, Tcl_Obj *o, Tcl_WideInt *n) {
+    return Tcl_GetWideIntFromObj(interp, o, n);
+}
+
+static int jt_vec_cmd(void *cd, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[]) {
+    static const char *const subs[] = {
+        "new", "from", "get", "set", "len", "type", "push", "list", "fill",
+        "resize", "bytes", "frombytes", NULL
+    };
+    enum { V_NEW, V_FROM, V_GET, V_SET, V_LEN, V_TYPE, V_PUSH, V_LIST, V_FILL,
+           V_RESIZE, V_BYTES, V_FROMBYTES };
+    static const char *const usage[] = {
+        "new type n ?value?", "from type list", "get vec index", "set varName index value",
+        "len vec", "type vec", "push varName value ?value ...?", "list vec",
+        "fill varName value ?first? ?last?", "resize varName n", "bytes vec", "frombytes type bytes"
+    };
+    static const int nmin[] = {4, 4, 4, 5, 3, 3, 4, 3, 4, 4, 3, 4};
+    static const int nmax[] = {5, 4, 4, 5, 3, 3, -1, 3, 6, 4, 3, 4};
+    int sub, code, t;
+    JtVec *v;
+    Tcl_Obj *o;
+    Tcl_WideInt n, w = 0, i;
+    double d = 0;
+    (void)cd;
+    if (objc < 2) { Tcl_WrongNumArgs(interp, 1, objv, "subcommand ?arg ...?"); return TCL_ERROR; }
+    if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", 0, &sub) != TCL_OK) return TCL_ERROR;
+    if (objc < nmin[sub] || (nmax[sub] >= 0 && objc > nmax[sub])) {
+        Tcl_WrongNumArgs(interp, 1, objv, usage[sub]);
+        return TCL_ERROR;
+    }
+    switch (sub) {
+    case V_NEW:
+        if (!(code = jt_vec_code(interp, objv[2])) || jt_vec_argn(interp, objv[3], &n) != TCL_OK) return TCL_ERROR;
+        if (objc == 5 && (t = jt_vec_num(interp, objv[4], code, &w, &d)) < 0) return TCL_ERROR;
+        if (!(o = jt_vec_new(interp, code, n, objc == 4))) return TCL_ERROR;
+        if (objc == 5) {
+            v = (JtVec *)o->internalRep.twoPtrValue.ptr1;
+            for (i = 0; i < n; i++) jt_vec_wr(NULL, v, (Tcl_Size)i, t, w, d);
+        }
+        Tcl_SetObjResult(interp, o);
+        return TCL_OK;
+    case V_FROM: {
+        Tcl_Size m;
+        Tcl_Obj **e;
+        if (!(code = jt_vec_code(interp, objv[2]))) return TCL_ERROR;
+        if (objv[3]->typePtr == jt_vec_type()) {
+            /* another vector: converted element by element */
+            JtVec *s = (JtVec *)objv[3]->internalRep.twoPtrValue.ptr1;
+            if (!(o = jt_vec_new(interp, code, s->len, 0))) return TCL_ERROR;
+            v = (JtVec *)o->internalRep.twoPtrValue.ptr1;
+            for (i = 0; i < s->len; i++) {
+                t = jt_vec_rd(s, (Tcl_Size)i, &w, &d);
+                if (t && !JT_VEC_ISF(code)) { t = 0; w = (Tcl_WideInt)d; }
+                jt_vec_wr(NULL, v, (Tcl_Size)i, t, w, d);
+            }
+            Tcl_SetObjResult(interp, o);
+            return TCL_OK;
+        }
+        if (Tcl_ListObjGetElements(interp, objv[3], &m, &e) != TCL_OK) return TCL_ERROR;
+        if (!(o = jt_vec_new(interp, code, m, 0))) return TCL_ERROR;
+        Tcl_IncrRefCount(o);
+        v = (JtVec *)o->internalRep.twoPtrValue.ptr1;
+        for (i = 0; i < m; i++) {
+            if ((t = jt_vec_num(interp, e[i], code, &w, &d)) < 0) { Tcl_DecrRefCount(o); return TCL_ERROR; }
+            jt_vec_wr(NULL, v, (Tcl_Size)i, t, w, d);
+        }
+        Tcl_SetObjResult(interp, o);
+        Tcl_DecrRefCount(o);
+        return TCL_OK;
+    }
+    case V_GET:
+        if ((t = jt_vec_get(interp, objv[2], objv[3], 0, &w, &d)) < 0) return TCL_ERROR;
+        Tcl_SetObjResult(interp, t ? Tcl_NewDoubleObj(d) : Tcl_NewWideIntObj(w));
+        return TCL_OK;
+    case V_LEN:
+        if ((n = jt_vec_len(interp, objv[2])) < 0) return TCL_ERROR;
+        Tcl_SetObjResult(interp, Tcl_NewWideIntObj(n));
+        return TCL_OK;
+    case V_TYPE:
+        if (!(v = jt_vec_of(interp, objv[2]))) return TCL_ERROR;
+        Tcl_SetObjResult(interp, Tcl_NewStringObj(jt_vec_names[v->code], -1));
+        return TCL_OK;
+    case V_LIST: {
+        Tcl_Obj *l;
+        if (!(v = jt_vec_of(interp, objv[2]))) return TCL_ERROR;
+        l = Tcl_NewListObj(v->len, NULL);
+        for (i = 0; i < v->len; i++) Tcl_ListObjAppendElement(NULL, l, jt_vec_elem(v, (Tcl_Size)i));
+        Tcl_SetObjResult(interp, l);
+        return TCL_OK;
+    }
+    case V_BYTES:
+        if (!(v = jt_vec_of(interp, objv[2]))) return TCL_ERROR;
+        Tcl_SetObjResult(interp, Tcl_NewByteArrayObj(v->data, v->len * v->esize));
+        return TCL_OK;
+    case V_FROMBYTES: {
+        Tcl_Size nb;
+        const unsigned char *b;
+        int es;
+        if (!(code = jt_vec_code(interp, objv[2]))) return TCL_ERROR;
+        if (!(b = Tcl_GetBytesFromObj(interp, objv[3], &nb))) return TCL_ERROR;
+        es = jt_vec_esize(code);
+        if (nb % es) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("%lld bytes are not a whole number of %s elements",
+                (long long)nb, jt_vec_names[code]));
+            Tcl_SetErrorCode(interp, "TJIT", "VEC", "LENGTH", (char *)NULL);
+            return TCL_ERROR;
+        }
+        if (!(o = jt_vec_new(interp, code, nb / es, 0))) return TCL_ERROR;
+        if (nb) memcpy(((JtVec *)o->internalRep.twoPtrValue.ptr1)->data, b, (size_t)nb);
+        Tcl_SetObjResult(interp, o);
+        return TCL_OK;
+    }
+    case V_SET:
+        if (!(v = jt_vec_var(interp, objv[2], &o))) return TCL_ERROR;
+        /* o is a copy or only the variable's: no argument is o itself */
+        if ((i = jt_vec_index(interp, v, objv[3], 0)) < 0 || (t = jt_vec_num(interp, objv[4], v->code, &w, &d)) < 0)
+            return jt_vec_setvar(interp, objv[2], o, TCL_ERROR);
+        return jt_vec_setvar(interp, objv[2], o, jt_vec_wr(interp, v, (Tcl_Size)i, t, w, d));
+    case V_PUSH: {
+        Tcl_Size k;
+        int rc = TCL_OK;
+        if (!(v = jt_vec_var(interp, objv[2], &o))) return TCL_ERROR;
+        if (jt_vec_reserve(interp, v, (Tcl_WideInt)v->len + (objc - 3)) != TCL_OK) return jt_vec_setvar(interp, objv[2], o, TCL_ERROR);
+        for (k = 3; k < objc && rc == TCL_OK; k++) {
+            if ((t = jt_vec_num(interp, objv[k], v->code, &w, &d)) < 0) rc = TCL_ERROR;
+            else if ((rc = jt_vec_wr(interp, v, v->len, t, w, d)) == TCL_OK) v->len++;
+        }
+        return jt_vec_setvar(interp, objv[2], o, rc);
+    }
+    case V_FILL: {
+        Tcl_Size a = 0, b;
+        int rc = TCL_OK;
+        if (!(v = jt_vec_var(interp, objv[2], &o))) return TCL_ERROR;
+        b = v->len - 1;
+        if ((t = jt_vec_num(interp, objv[3], v->code, &w, &d)) < 0
+                || (objc > 4 && Tcl_GetIntForIndex(interp, objv[4], v->len - 1, &a) != TCL_OK)
+                || (objc > 5 && Tcl_GetIntForIndex(interp, objv[5], v->len - 1, &b) != TCL_OK)) {
+            return jt_vec_setvar(interp, objv[2], o, TCL_ERROR);
+        }
+        if (a < 0) a = 0;
+        if (b >= v->len) b = v->len - 1;
+        for (i = a; i <= b && rc == TCL_OK; i++) rc = jt_vec_wr(interp, v, (Tcl_Size)i, t, w, d);
+        return jt_vec_setvar(interp, objv[2], o, rc);
+    }
+    case V_RESIZE: {
+        Tcl_Size old;
+        if (jt_vec_argn(interp, objv[3], &n) != TCL_OK) return TCL_ERROR;
+        if (n < 0) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("negative vec length %lld", (long long)n));
+            Tcl_SetErrorCode(interp, "TJIT", "VEC", "LENGTH", (char *)NULL);
+            return TCL_ERROR;
+        }
+        if (!(v = jt_vec_var(interp, objv[2], &o))) return TCL_ERROR;
+        if (jt_vec_reserve(interp, v, n) != TCL_OK) return jt_vec_setvar(interp, objv[2], o, TCL_ERROR);
+        old = v->len;
+        if (n > old) memset(v->data + (size_t)old * v->esize, 0, (size_t)(n - old) * v->esize);
+        v->len = (Tcl_Size)n;
+        return jt_vec_setvar(interp, objv[2], o, TCL_OK);
+    }
+    }
+    return TCL_ERROR;
+}
+
+JT_FN void jt_vec_init(Tcl_Interp *interp) {
+    if (!Tcl_GetObjType("tjit.vec")) Tcl_RegisterObjType(&jt_vec_objtype);
+    jt_vectp = Tcl_GetObjType("tjit.vec");
+    Tcl_CreateObjCommand2(interp, "::tjit::data::vec", jt_vec_cmd, NULL, NULL);
+}
+#endif

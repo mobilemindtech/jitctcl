@@ -129,7 +129,9 @@ wrote (with `retlen`, the function's result does). When the result would
 leave most of a large buffer unused (more than half, and over 4 KB), the
 bytes are copied to an object of their size instead, so a small result
 does not hold a large allocation. An input `bytes` parameter passes the
-byte array's own bytes, also without a copy.
+byte array's own bytes, also without a copy. A typed vector
+([`tjit::data::vec`](vectors.md)) of the element type passes its own memory
+to `T[]`, and any vector to `bytes`.
 
 ```tcl
 tjit::clib z {libz.so.1 libz.dylib zlib1.dll}
@@ -172,6 +174,30 @@ cabs {x 3 y 4}               ;# 5.0
 
 An array of structs is a list of dicts: `pts:struct.point[]`, or
 `pts:struct.point[n]:out` for one the function fills.
+
+A field `struct.OTHER` holds the other struct itself (by value, as in C),
+and is a dict inside the dict; `OTHER` must be declared first. A pointer to
+a struct is a field `pointer.OTHER`, read with `OTHER get`:
+
+```tcl
+tjit::cstruct pt  {x:int32 y:int32}
+tjit::cstruct box {tl:struct.pt br:struct.pt next:pointer.box}
+box new {tl {x 1 y 2} br {x 3 y 4}}
+```
+
+**Memory of a struct argument.** For each call, a `struct.NAME` parameter
+is built in C memory from the dict, given to the function and freed after
+the call (in a `tjit::proc` too); a `string` field points to the dict's own
+string, with no copy, valid during the call only. An `:out` parameter or a
+struct result becomes a new dict. A function that keeps a struct, or one of
+its `string` pointers, after it returns needs memory from `NAME new`.
+
+**String fields.** A `string` field is a `const char *`. Reading it copies
+the C string into a Tcl string. In memory from `NAME new`, `NAME new` and
+`NAME set` give the field its own copy of the string, freed by `NAME free`
+or by the next `set` of the field (a copy is not freed if the C side has
+put another pointer in the field). A `set` into struct memory that C owns
+also copies the string; only a later `set` of the field frees that copy. For text kept inside the struct, use `char[N]`.
 
 **Bit fields** are fields `name:type:BITS` of an integer type:
 

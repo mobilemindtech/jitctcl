@@ -1,0 +1,325 @@
+# vec.test -- typed vectors, ::tjit::data::vec (design.md §53): the command,
+# its value as a Tcl list, and the forms compiled inline (get len set push)
+source [file join [file dirname [file normalize [info script]]] common.tcl]
+
+testConstraint vec [llength [info commands ::tjit::data::vec]]
+testConstraint linux [expr {$::tcl_platform(os) eq "Linux"}]
+namespace import ::tjit::data::vec
+
+# ---- the command, interpreted
+
+test vec-1.1 {new, len, type, get; the value is a list of numbers} vec {
+    set v [vec new int32 3 7]
+    list $v [vec len $v] [vec type $v] [vec get $v 0] [vec get $v end]
+} {{7 7 7} 3 int32 7 7}
+test vec-1.2 {new without a value: zeros; every element type} vec {
+    lmap t {int8 uint8 int16 uint16 int32 uint32 int64 float double byte int uint} {
+        set v [vec new $t 2]
+        list [vec type $v] $v
+    }
+} {{int8 {0 0}} {uint8 {0 0}} {int16 {0 0}} {uint16 {0 0}} {int32 {0 0}} {uint32 {0 0}} {int64 {0 0}} {float {0.0 0.0}} {double {0.0 0.0}} {uint8 {0 0}} {int32 {0 0}} {uint32 {0 0}}}
+test vec-1.3 {set and push change the variable; set returns the vector} vec {
+    set v [vec new int16 2]
+    set r [vec set v 1 -5]
+    vec push v 1 2 3
+    list $r $v [vec len $v]
+} {{0 -5} {0 -5 1 2 3} 5}
+test vec-1.4 {copy on write: another variable holding the vector keeps it} vec {
+    set v [vec from int32 {1 2 3}]
+    set w $v
+    vec set w 0 9
+    vec push w 4
+    list $v $w
+} {{1 2 3} {9 2 3 4}}
+test vec-1.5 {integers are cut to the element's width, as in C} vec {
+    set b [vec new uint8 3]
+    vec set b 0 300; vec set b 1 -1; vec set b 2 255
+    set s [vec new int8 2]
+    vec set s 0 200; vec set s 1 -129
+    set h [vec new uint16 1 70000]
+    list $b $s $h
+} {{44 255 255} {-56 127} 4464}
+test vec-1.6 {float and double elements; integers into them} vec {
+    set f [vec new float 2 0.5]
+    vec set f 1 3
+    set d [vec from double {1 2.25}]
+    list $f $d [vec get $d 1] [vec type $d]
+} {{0.5 3.0} {1.0 2.25} 2.25 double}
+test vec-1.7 {indexes: end, end-N, N+M} vec {
+    set v [vec from int64 {10 20 30 40}]
+    vec set v end-1 33
+    list [vec get $v end] [vec get $v end-1] [vec get $v 1+1] $v
+} {40 33 33 {10 20 33 40}}
+test vec-1.8 {list, fill, resize} vec {
+    set v [vec new int32 5 1]
+    vec fill v 8 1 2
+    set a $v
+    vec fill v 0
+    set b $v
+    vec resize v 2
+    set c $v
+    vec resize v 4
+    list $a $b $c $v [vec list [vec from uint8 {1 2}]]
+} {{1 8 8 1 1} {0 0 0 0 0} {0 0} {0 0 0 0} {1 2}}
+test vec-1.8b {list gives a plain list} -constraints vec -body {
+    set l [vec list [vec from uint8 {1 2}]]
+    list $l [tcl::unsupported::representation $l]
+} -match glob -result {{1 2} {value is a list *}}
+test vec-1.9 {bytes and frombytes: the memory of the elements} vec {
+    set v [vec frombytes uint16 [binary format s3 {1 -1 256}]]
+    list $v [vec type $v] [binary encode hex [vec bytes [vec from uint8 {1 2 255}]]] \
+        [vec len [vec frombytes double [vec bytes [vec from double {1.5 2.5}]]]]
+} {{1 65535 256} uint16 0102ff 2}
+test vec-1.10 {from another vector converts the elements} vec {
+    set d [vec from double {1.9 -2.7 3}]
+    set i [vec from int32 $d]
+    list $i [vec type $i] [vec from double [vec from uint8 {1 2}]]
+} {{1 -2 3} int32 {1.0 2.0}}
+test vec-1.11 {a string becomes a vector: int64 when all are integers, else double} vec {
+    list [vec type {1 2 3}] [vec type {1 2.5}] [vec get {4 5 6} 1] [vec len {}] [vec type 0x10]
+} {int64 double 5 0 int64}
+test vec-1.12 {the string is kept as written when a value is converted} vec {
+    set s {0x10 1e3}
+    vec len $s
+    set s
+} {0x10 1e3}
+
+# ---- as a Tcl list: llength, lindex, foreach, lrange, lreverse, lsort, in
+
+test vec-2.1 {list commands read the C array} vec {
+    set v [vec from int32 {5 3 9 1}]
+    set acc {}
+    foreach x $v { lappend acc [expr {$x * 2}] }
+    list [llength $v] [lindex $v 2] [lindex $v 9] $acc [lsort -integer $v] [expr {9 in $v}] [lmap x $v {incr x}]
+} {4 9 {} {10 6 18 2} {1 3 5 9} 1 {6 4 10 2}}
+test vec-2.2 {lrange and lreverse give vectors of the same type} vec {
+    set v [vec from uint16 {1 2 3 4 5}]
+    set r [lrange $v 1 3]
+    set q [lreverse $v]
+    list $r [vec type $r] $q [vec type $q] [lrange $v 3 1] [lrange $v -5 1]
+} {{2 3 4} uint16 {5 4 3 2 1} uint16 {} {1 2}}
+test vec-2.3 {llength and lindex keep the vector (no shimmer)} vec {
+    set v [vec new int8 3 1]
+    llength $v; lindex $v 0; foreach x $v {}
+    lsort $v
+    vec type $v
+} int8
+test vec-2.4 {lappend makes a list: the element type is lost} vec {
+    set v [vec new uint8 2 1]
+    lappend v 3
+    list $v [vec type $v]
+} {{1 1 3} int64}
+test vec-2.5 {string operations see the list} vec {
+    set v [vec from int32 {1 22 333}]
+    list [string length $v] "<$v>" [string range $v 2 3] [join $v +]
+} {8 {<1 22 333>} 22 1+22+333}
+
+# ---- errors
+
+test vec-3.1 {index out of range} vec {
+    set v [vec new int32 2]
+    list [catch {vec get $v 2} m] $m $::errorCode [catch {vec set v -1 0} m] $m [catch {vec get $v end+1} m] $m
+} {1 {index "2" out of range} {TJIT VEC RANGE} 1 {index "-1" out of range} 1 {index "end+1" out of range}}
+test vec-3.2 {a double into an integer vector} vec {
+    set v [vec new int32 1]
+    list [catch {vec set v 0 1.5} m] $m $::errorCode [catch {vec push v 2.0} m] $m $v
+} {1 {expected integer but got "1.5"} {TCL VALUE NUMBER} 1 {expected integer but got "2.0"} 0}
+test vec-3.3 {not a vector} vec {
+    list [catch {vec get {a b} 0} m] $m $::errorCode [catch {vec len "\{"} m]
+} {1 {expected a vec (a list of numbers) but got "a b"} {TJIT VEC VALUE} 1}
+test vec-3.4 {bad type, length, subcommand, arguments} vec {
+    list [catch {vec new foo 1} m] $m [catch {vec new int8 -1} m] $m \
+        [catch {vec frob} m] $m [catch {vec get} m] $m [catch {vec frombytes int32 abc} m] $m
+} {1 {bad vec type "foo": must be int8, uint8, int16, uint16, int32, uint32, int64, float, double, byte, int, or uint} 1 {negative vec length -1} 1 {bad subcommand "frob": must be new, from, get, set, len, type, push, list, fill, resize, bytes, or frombytes} 1 {wrong # args: should be "vec get vec index"} 1 {3 bytes are not a whole number of int32 elements}}
+test vec-3.5 {set and push on an unset variable} vec {
+    unset -nocomplain nov
+    list [catch {vec set nov 0 1} m] $m [catch {vec push nov 1} m] $m
+} {1 {can't read "nov": no such variable} 1 {can't read "nov": no such variable}}
+test vec-3.6 {a failed set leaves the vector as it was} vec {
+    set v [vec from int32 {1 2}]
+    catch {vec set v 5 9}
+    catch {vec set v 0 x}
+    set v
+} {1 2}
+
+# ---- compiled: get len set push inline, against the same code in Tcl
+
+test vec-4.1 {sum with get and len} vec {
+    difftest vsum {v} - {
+        set s 0
+        for {set i 0} {$i < [vec len $v]} {incr i} { incr s [vec get $v $i] }
+        return $s
+    } [list [list [vec from int32 {1 2 3}]] [list [vec new uint8 0]] [list {4 5 6}] \
+        [list [vec from int8 {-1 -2}]] [list {a b}]]
+} {}
+test vec-4.2 {fill with set and push; integer and string indexes} vec {
+    difftest vfill {n t} - {
+        set v [vec new $t $n]
+        for {set i 0} {$i < $n} {incr i} { vec set v $i [expr {$i * 3}] }
+        vec push v 7 8
+        vec set v end 99
+        vec set v end-1 [expr {$n + 1}]
+        list $v [vec len $v] [vec get $v end]
+    } {{3 int32} {0 uint8} {2 double} {300 uint8} {1 float} {-1 int32} {2 foo}}
+} {}
+test vec-4.3 {double vectors: get gives doubles, set takes doubles and integers} vec {
+    difftest vdbl {v} - {
+        set s 0.0
+        foreach i {0 1} { set s [expr {$s + [vec get $v $i]}] }
+        vec set v 0 [expr {$s / 2}]
+        vec set v 1 4
+        vec push v [expr {sqrt(2)}]
+        list $s $v
+    } [list [list [vec from double {1.5 2.25}]] [list [vec from float {0.5 1}]] [list [vec from int32 {1 2}]]]
+} {}
+test vec-4.4 {values of any kind: num, strings, booleans} vec {
+    difftest vkinds {v x} - {
+        set y [expr {$x > 2 ? $x * 2 : $x / 2.0}]
+        vec push v $y
+        vec push v $x "12" 0x7
+        vec set v 0 [string length $x]
+        set v
+    } [list [list [vec new double 1] 3] [list [vec new double 1] 1] [list [vec new int32 1] 3] \
+        [list [vec new int32 1] 1] [list [vec new int64 1] abc]]
+} {}
+test vec-4.5 {copy on write inside a procedure} vec {
+    difftest vcow {v} - {
+        set w $v
+        vec set w 0 100
+        vec push w 5
+        set u $w
+        vec push u 6
+        list $v $w $u
+    } [list [list [vec from int16 {1 2}]]]
+} {}
+test vec-4.6 {errors: range, unset variable, double into an integer vector} vec {
+    difftest verr {v i x} - {
+        vec set v $i $x
+        set q [vec get $v $i]
+        list $v $q
+    } [list [list [vec new int32 2] 1 5] [list [vec new int32 2] 2 5] [list [vec new int32 2] end 5] \
+        [list [vec new int32 2] end+1 5] [list [vec new int32 2] 0 1.5] [list [vec new int32 2] 0 x] \
+        [list {1 2} 0 7] [list [vec new double 2] 1 1.5]]
+} {}
+test vec-4.7 {set on an unset local; push and get in an expression} vec {
+    difftest vunset {n} - {
+        if {$n} { set v [vec new int32 1] }
+        vec push v 4
+        expr {[vec get $v 0] + [vec get $v end] * 2}
+    } {1 0}
+} {}
+test vec-4.8 {foreach over a vector in compiled code} vec {
+    difftest vfe {v} - {
+        set s 0; set l {}
+        foreach x $v { incr s $x; lappend l $x }
+        foreach {a b} $v { lappend l [list $a $b] }
+        list $s $l
+    } [list [list [vec from int32 {1 2 3}]] [list [vec from uint8 {}]] [list {4 5}] [list [vec from double {1 2.5}]]]
+} {}
+test vec-4.9 {a vector that grows past its capacity, then shared} vec {
+    difftest vgrow {n} - {
+        set v [vec new int64 0]
+        for {set i 0} {$i < $n} {incr i} { vec push v $i }
+        set w $v
+        vec push v -1
+        list [vec len $v] [vec len $w] [vec get $v end] [vec get $w end]
+    } {1 8 9 100 1000}
+} {}
+test vec-4.10 {the result of set and push is the vector} vec {
+    difftest vres {} - {
+        set v [vec new uint8 2]
+        list [vec set v 0 1] [vec push v 2 3] [llength [vec push v 4]]
+    } {{}}
+} {}
+
+# ---- linked variables: global, upvar, qualified names
+
+proc bothv {setup arglist body calls} {
+    set out {}
+    foreach kind {j p} {
+        set ns ::vv$kind
+        if {[namespace exists $ns]} { namespace delete $ns }
+        namespace eval $ns $setup
+        set b [string map [list %NS $ns] $body]
+        if {$kind eq "j"} {
+            namespace eval $ns [list tjit::proc f $arglist $b]
+        } else {
+            namespace eval $ns [list proc f $arglist $b]
+        }
+        set r {}
+        foreach c $calls {
+            set rc [catch {uplevel #0 [string map [list %NS $ns] $c]} res]
+            lappend r [list $rc [string map [list $ns ::NS] $res]]
+        }
+        lappend out $r
+    }
+    lassign $out j p
+    if {$j eq $p} return
+    return "jit: $j\ntcl: $p"
+}
+test vec-5.1 {set and push on a namespace variable and a global} vec {
+    bothv {variable g; set g [::tjit::data::vec new int32 2]; set ::vecG [::tjit::data::vec new uint8 1]} {} {
+        variable g
+        global vecG
+        vec set g 1 5
+        vec push g 6
+        vec set vecG 0 [expr {[vec get $vecG 0] + 1}]
+        list $g $vecG
+    } {%NS::f %NS::f {set %NS::g}}
+} {}
+test vec-5.2 {by reference: upvar 1 to a variable of the caller} vec {
+    bothv {} {} {
+        proc %NS::push2 {name a b} { upvar 1 $name v; vec push v $a $b; vec len $v }
+        set x [vec new int16 0]
+        %NS::push2 x 1 2
+        %NS::push2 x 3 4
+        set x
+    } {%NS::f}
+} {}
+test vec-5.3 {a qualified variable name: the command} vec {
+    bothv {variable q} {} {
+        set %NS::q [vec new int32 1]
+        vec set %NS::q 0 3
+        vec push ::%NS::q 4
+        set %NS::q
+    } {%NS::f}
+} {}
+test vec-5.4 {a computed variable name is not compiled} vec {
+    namespace eval ::vc {}
+    set r [catch {tjit::proc ::vc::f {n} { set v [vec new int8 1]; vec set $n 0 1 }; ::vc::f v} m]
+    list $r [string match "*computed variable name*" $m]
+} {1 1}
+
+namespace eval ::vr {}
+test vec-5.5 {by reference between procedures of one module (direct call)} vec {
+    tjit::proc ::vr::push2 {name a b} { upvar 1 $name v; vec push v $a $b; vec set v 0 [vec len $v]; vec len $v } -module vr
+    tjit::proc ::vr::main {} {
+        set x [vec new int16 1]
+        push2 x 1 2
+        set y $x
+        push2 x 3 4
+        list $x $y
+    } -module vr
+    ::vr::main
+} {{5 1 2 3 4} {3 1 2}}
+
+# ---- C functions: a vector passed without a copy
+
+test vec-6.1 {bytes and T[] parameters take a vector's memory} {vec linux} {
+    tjit::clib vc {libc.so.6}
+    tjit::cfunc vc {strnlen vstrnlen} {s:bytes n:size_t} size_t
+    tjit::cfunc vc {memcmp vmemcmp} {a:int32[] b:int32[] n:size_t} int
+    set x [vec from int32 {1 2 3}]
+    list [vstrnlen [vec from uint8 {65 66 0 67}] 4] [vmemcmp $x $x 12] [vmemcmp $x {1 2 3} 12] \
+        [vmemcmp $x [vec from int64 {1 2 3}] 12] [expr {[vmemcmp $x {1 2 4} 12] < 0}] [vec type $x]
+} {2 0 0 0 1 int32}
+test vec-6.2 {from a compiled procedure} {vec linux} {
+    tjit::proc vcall {n} {
+        set v [vec new uint8 $n 65]
+        vec set v end 0
+        vstrnlen $v $n
+    }
+    list [vcall 5] [vcall 1]
+} {4 0}
+
+cleanupTests

@@ -248,7 +248,8 @@ proc ::tjit::ffi::Wrapper {id extra} {
             lappend call __tmp_$pn
             append postset "set __out_$pn \$__tmp_$pn\n"
         } else {
-            set tt [dict getdef {int int double double string string bytes bytes} [dict get $p kind] ""]
+            # bytes: untyped, so a typed vector arrives as it is (§53)
+            set tt [dict getdef {int int double double string string} [dict get $p kind] ""]
             lappend wparams [expr {$tt eq "" ? $pn : "$pn:$tt"}]
             lappend call "\$$pn"
         }

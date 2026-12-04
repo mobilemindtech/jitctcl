@@ -51,6 +51,10 @@ AMD Ryzen 7 3700U, Tcl 9.0.2, `mir` backend, idle machine:
 library already defined, unmodified; the ones that don't compile stay
 interpreted.
 
+`::tjit::data::vec` holds numbers in a C array (int8 to int64, float,
+double) as a Tcl value: no object per element, `get`/`set`/`push` inline in
+compiled code, and C functions get its memory without a copy.
+
 As a coverage test, 98% of tcllib's procedures (3534 of 3611) compile
 without type annotations, and none triggers a compiler error. See
 [Performance](docs/book/src/performance.md) for the full tables and what

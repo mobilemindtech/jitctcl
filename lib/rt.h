@@ -482,3 +482,57 @@ JT_FN void jt_err_bscount(Tcl_Interp *interp);
  * Tcl would read as more of the format) */
 JT_FN int jt_bs_count(Tcl_Interp *interp, Tcl_Obj *o, Tcl_WideInt *out);
 JT_FN int jt_binscan(Tcl_Interp *interp, Tcl_Obj *data, Tcl_Obj *fmt, Tcl_Size nvars, Tcl_Obj **out, Tcl_WideInt *n);
+/* typed vectors, ::tjit::data::vec (design.md §53): a Tcl value whose
+ * internal representation is a C array of numbers of one element type (the
+ * JT_E_* codes I8..I64, F32, F64).  The type is the one libjtmir registers
+ * as "tjit.vec"; every module looks it up by name (jitc modules carry their
+ * own copy of the runtime). */
+typedef struct JtVec {
+    Tcl_Size len, cap;      /* elements used, allocated */
+    int code, esize;        /* element code, size in bytes */
+    unsigned char *data;
+    Tcl_Obj **elems;        /* element objects (getElementsProc), or NULL */
+} JtVec;
+enum { JT_VEC_SET, JT_VEC_PUSH };
+JT_FN const Tcl_ObjType *jt_vec_type(void);
+JT_FN JtVec *jt_vec_of(Tcl_Interp *interp, Tcl_Obj *o);
+JT_FN int jt_vec_get(Tcl_Interp *interp, Tcl_Obj *o, Tcl_Obj *io, Tcl_WideInt i, Tcl_WideInt *w, double *d);
+JT_FN Tcl_WideInt jt_vec_len(Tcl_Interp *interp, Tcl_Obj *o);
+JT_FN int jt_vec_opv(Tcl_Interp *interp, Tcl_Obj **vp, const char *name, int op, Tcl_Obj *io, Tcl_WideInt i, int t, Tcl_WideInt w, double d, Tcl_Obj *xo);
+JT_FN Tcl_Obj *jt_tv_pvec(Tcl_Interp *interp, void **vp, Tcl_Obj *name, const char *local, int op, Tcl_Obj *io, Tcl_WideInt i, int t, Tcl_WideInt w, double d, Tcl_Obj *xo);
+JT_FN void *jt_ffi_vecdata(Tcl_Obj *o, int code, Tcl_WideInt cap);
+JT_FN const unsigned char *jt_ffi_bytes(Tcl_Interp *interp, Tcl_Obj *o);
+JT_FN void jt_vec_oset(Tcl_Obj **vp, const JtVec *v, Tcl_Size i);
+JT_FN void jt_vec_init(Tcl_Interp *interp);
+static const Tcl_ObjType *jt_vectp;   /* per module: "tjit.vec" */
+static inline void jt_vec_used(void) { (void)jt_vectp; }
+/* inline element access, emitted by codegen VecC: the vector of o when it
+ * is one (JT_VEC_IS), changeable in place (JT_VEC_MUT: the variable's
+ * alone, no string, no element objects); loads and stores by element code */
+#define JT_VEC_TP() (jt_vectp ? jt_vectp : (jt_vectp = Tcl_GetObjType("tjit.vec")))
+#define JT_VEC_P(o) ((JtVec *)(o)->internalRep.twoPtrValue.ptr1)
+#define JT_VEC_IS(o) ((o)->typePtr == JT_VEC_TP())
+#define JT_VEC_MUT(o) ((o) && JT_VEC_IS(o) && (o)->refCount == 1 && !(o)->bytes && !JT_VEC_P(o)->elems)
+/* t = 0, w = element i (integer vector); t = 1, d = element i (float) */
+#define JT_VEC_LD(v, i, t, w, d) switch ((v)->code) { \
+    case JT_E_I8: (t) = 0; (w) = ((const signed char *)(v)->data)[i]; break; \
+    case JT_E_U8: (t) = 0; (w) = (v)->data[i]; break; \
+    case JT_E_I16: (t) = 0; (w) = ((const short *)(v)->data)[i]; break; \
+    case JT_E_U16: (t) = 0; (w) = ((const unsigned short *)(v)->data)[i]; break; \
+    case JT_E_I32: (t) = 0; (w) = ((const int *)(v)->data)[i]; break; \
+    case JT_E_U32: (t) = 0; (w) = ((const unsigned int *)(v)->data)[i]; break; \
+    case JT_E_I64: (t) = 0; (w) = ((const Tcl_WideInt *)(v)->data)[i]; break; \
+    case JT_E_F32: (t) = 1; (d) = ((const float *)(v)->data)[i]; break; \
+    default: (t) = 1; (d) = ((const double *)(v)->data)[i]; break; }
+/* store the integer w (cut to the element's width) */
+#define JT_VEC_STW(v, i, w) switch ((v)->code) { \
+    case JT_E_I8: case JT_E_U8: (v)->data[i] = (unsigned char)(w); break; \
+    case JT_E_I16: case JT_E_U16: ((unsigned short *)(v)->data)[i] = (unsigned short)(w); break; \
+    case JT_E_I32: case JT_E_U32: ((unsigned int *)(v)->data)[i] = (unsigned int)(w); break; \
+    case JT_E_I64: ((Tcl_WideInt *)(v)->data)[i] = (w); break; \
+    case JT_E_F32: ((float *)(v)->data)[i] = (float)(w); break; \
+    default: ((double *)(v)->data)[i] = (double)(w); break; }
+/* store the double d: float vectors only (JT_VEC_ISF) */
+#define JT_VEC_ISF(code) ((code) == JT_E_F32 || (code) == JT_E_F64)
+#define JT_VEC_STD(v, i, d) do { if ((v)->code == JT_E_F32) ((float *)(v)->data)[i] = (float)(d); \
+    else ((double *)(v)->data)[i] = (d); } while (0)

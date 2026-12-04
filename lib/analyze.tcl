@@ -727,7 +727,18 @@ proc ::tjit::analyze::resolve {P pc name registry argv} {
             Strict $P $pc "call to tjit::proc $c of another module"
             return [list xcall $c]
         }
-        if {[llength [info commands $c]]} break
+        if {[llength [info commands $c]]} {
+            # typed vectors (§53): get/len/set/push compiled inline
+            if {[namespace origin $c] eq "::tjit::data::vec" && [llength $argv]
+                    && [HasA [lindex $argv 0] text] && [A [lindex $argv 0] text] in {get len set push}} {
+                set vsub [A [lindex $argv 0] text]
+                set vn [expr {$vsub in {set push} && [llength $argv] > 1 && [HasA [lindex $argv 1] text]
+                    ? [A [lindex $argv 1] text] : ""}]
+                # set/push on a qualified variable: the command, in Tcl
+                if {![string match *::* $vn]} { return [list vec $vsub] }
+            }
+            break
+        }
     }
     set fc [FrameCheck $P $pc $name $argv]
     # the value form calls the builtin: not a command of the namespace
@@ -1755,6 +1766,54 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                 switch -- [lindex $res 0] {
                     upvarStk - builtin { }
                     mathfunc { lappend stack [mathfunc $P $pc [lindex $res 1] [lrange $words 1 end]] }
+                    vec {
+                        # ::tjit::data::vec get V I | len V | set VAR I X | push VAR X ?X ...?
+                        set vsub [lindex $res 1]
+                        set vargv [lrange $words 2 end]
+                        set vnargs [llength $vargv]
+                        if {($vsub eq "get" && $vnargs != 2) || ($vsub eq "len" && $vnargs != 1)
+                                || ($vsub eq "set" && $vnargs != 3) || ($vsub eq "push" && $vnargs < 2)} {
+                            Err $P $pc "wrong # args: should be \"vec [dict get {get {get vec index} len {len vec} set {set varName index value} push {push varName value ?value ...?}} $vsub]\""
+                        }
+                        switch -- $vsub {
+                            get {
+                                needStr $P $pc [lindex $vargv 0] "vec get"
+                                if {[K [lindex $vargv 1]] ni {int obj char}} { needStr $P $pc [lindex $vargv 1] "vec get index" }
+                                lappend stack [V num]
+                            }
+                            len {
+                                needStr $P $pc [lindex $vargv 0] "vec len"
+                                lappend stack [V int]
+                            }
+                            set - push {
+                                set vw [lindex $vargv 0]
+                                if {![HasA $vw text]} { Err $P $pc "vec $vsub with a computed variable name: name a local variable" }
+                                if {[string match *(* [A $vw text]]} { Err $P $pc "vec $vsub on an array element: use a scalar variable" }
+                                set vnames [lmap x [dict get $P bc vars] {dict get $x name}]
+                                set vv [lsearch -exact $vnames [A $vw text]]
+                                if {$vv < 0} { Err $P $pc "vec $vsub on \"[A $vw text]\": not a local variable of the procedure" }
+                                if {$vsub eq "set" && [K [lindex $vargv 1]] ni {int obj char}} { needStr $P $pc [lindex $vargv 1] "vec set index" }
+                                foreach vx [lrange $vargv [expr {$vsub eq "set" ? 2 : 1}] end] {
+                                    if {[K $vx] ni {int double num}} { needStr $P $pc $vx "vec $vsub value" }
+                                }
+                                switch -- [dict get $localT $vv] {
+                                    larray { Err $P $pc "vec $vsub on an array (a vec is a scalar value)" }
+                                    link {
+                                        NeedLinked $P $pc $localT $assigned $vv
+                                        lappend stack [V obj]
+                                    }
+                                    default {
+                                        SetVar $P $pc localT changed $vv obj
+                                        if {![dict exists $assigned $vv]} { dict set nullable $vv 1 }
+                                        dict set assigned $vv 1
+                                        set stack [unalias $stack $vv]
+                                        lappend stack [V obj src $vv]
+                                    }
+                                }
+                                dict set calls $pc [list vec $vsub $vv]
+                            }
+                        }
+                    }
                     ffi {
                         # a C function: the arguments typed by its declaration;
                         # outputs are literal local names, set after the call

@@ -159,6 +159,23 @@ test ffi-3.3 {structs: out parameter, nested access, new/get/set/free} -constrai
     list $r $g [::ffs3::box size] [::ffs3::box fields] [catch {::ffs3::box get $p} m] [catch {::ffs3::box new {nope 1}} m] $m
 } -result {{name abc tl {x 1 y 2} br {x 3 y 4} flags {1 2 3 0} scale 0.5} {name toolong tl {x 1 y 2} br {x 3 y 4} flags {1 2 3 0} scale 2.0} 40 {name tl br flags scale} 1 1 {unknown struct field "nope"}}
 
+test ffi-3.3b {structs: new/set copy string fields, which outlive their Tcl values} -constraints libc -body {
+    namespace eval ::ffs3b {
+        tjit::cstruct who {name:string tags:string[2]}
+        tjit::cstruct rec {id:int w:struct.who}
+        tjit::cfunc c strlen {s:pointer} size_t
+    }
+    set p [::ffs3b::rec new [list id 1 w [list name [string repeat ab 4] tags [list [string repeat x 3] y]]]]
+    for {set i 0} {$i < 2000} {incr i} { set junk($i) [string repeat z 16] }
+    set a [::ffs3b::rec get $p]
+    ::ffs3b::rec set $p [list w [list name [string repeat cd 2]]]
+    unset junk
+    for {set i 0} {$i < 2000} {incr i} { set junk($i) [string repeat q 16] }
+    set b [::ffs3b::rec get $p]
+    ::ffs3b::rec free $p
+    list $a $b
+} -result {{id 1 w {name abababab tags {xxx y}}} {id 1 w {name cdcd tags {xxx y}}}}
+
 test ffi-3.4 {zlib: an output buffer sized by an inout length} -constraints libz -body {
     namespace eval ::ffz {
         tjit::cfunc z compressBound {n:ulong} ulong

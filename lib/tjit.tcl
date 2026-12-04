@@ -46,6 +46,8 @@ foreach f {signature frontend analyze codegen ffi} {
 }
 
 namespace eval ::tjit::la {}   ;# private arrays of local arrays (§23)
+# typed vectors (§53): ::tjit::data::vec, a command of libjtmir
+namespace eval ::tjit::data { namespace export vec }
 namespace eval ::tjit {
     namespace export proc compile dump configure report tcl cache memtime clib cfunc cstruct cunion ccallback pointer chanfd jit
 }

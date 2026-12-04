@@ -941,5 +941,6 @@ DLLEXPORT int Jtmir_Init(Tcl_Interp *interp) {
     Tcl_CreateObjCommand(interp, "::jtmir::cmdsym", CmdSymCmd, NULL, NULL);
     Tcl_CreateObjCommand(interp, "::jtmir::interp", InterpCmd, NULL, NULL);
     jt_ffi_init(interp);
+    jt_vec_init(interp);
     return Tcl_PkgProvide(interp, PACKAGE_NAME, PACKAGE_VERSION);
 }
