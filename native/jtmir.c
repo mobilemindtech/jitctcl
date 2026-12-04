@@ -886,7 +886,7 @@ static Tcl_WideInt MallocInUse(void) {
 
 static int MemTimeCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     int count = 1, i, rc = TCL_OK;
-    MemSnap a, z;
+    MemSnap a, z, o0, o1;
     Tcl_WideInt ma, mz;
     Tcl_Time t0, t1;
     Tcl_Obj *r;
@@ -895,6 +895,9 @@ static int MemTimeCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const obj
     if (objc == 3 && Tcl_GetIntFromObj(interp, objv[2], &count) != TCL_OK) return TCL_ERROR;
     if (count < 1) count = 1;
     Tcl_IncrRefCount(objv[1]);
+    /* what a snapshot itself allocates (Tcl_GetMemoryInfo's report),
+     * subtracted below: an empty script reports 0 */
+    Snap(&o0); Snap(&o1);
     Snap(&a); ma = MallocInUse(); Tcl_GetTime(&t0);
     for (i = 0; i < count && rc == TCL_OK; i++) rc = Tcl_EvalObjEx(interp, objv[1], 0);
     Tcl_GetTime(&t1); mz = MallocInUse(); Snap(&z);
@@ -904,9 +907,9 @@ static int MemTimeCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const obj
 #define PUT(k, v) Tcl_DictObjPut(NULL, r, Tcl_NewStringObj(k, -1), v)
     PUT("us", Tcl_NewDoubleObj(((double)(t1.sec - t0.sec) * 1e6 + (double)(t1.usec - t0.usec)) / count));
     if (getMemInfo) {
-        PUT("allocs", Tcl_NewDoubleObj((double)(z.allocs - a.allocs) / count));
-        PUT("frees", Tcl_NewDoubleObj((double)(z.frees - a.frees) / count));
-        PUT("held", Tcl_NewWideIntObj(z.held - a.held));
+        PUT("allocs", Tcl_NewDoubleObj((double)(z.allocs - a.allocs - (o1.allocs - o0.allocs)) / count));
+        PUT("frees", Tcl_NewDoubleObj((double)(z.frees - a.frees - (o1.frees - o0.frees)) / count));
+        PUT("held", Tcl_NewWideIntObj(z.held - a.held - (o1.held - o0.held)));
     }
     if (ma >= 0) PUT("malloc", Tcl_NewWideIntObj(mz - ma));
 #undef PUT

@@ -138,13 +138,20 @@ It returns a dict:
 |---|---|
 | `us` | microseconds per iteration |
 | `allocs`, `frees` | memory blocks allocated and freed per iteration by Tcl's allocator (this thread) |
-| `held` | change in the bytes Tcl's allocator holds, over the whole run |
+| `held` | change in the bytes Tcl's allocator holds, over the whole run: memory allocated and not yet freed when the run ends (results kept, caches, leaks); negative when the run freed more than it allocated |
 | `malloc` | change in the bytes in use by `malloc` (glibc), over the whole run; blocks over 16 KB go there directly |
 
 ```tcl
 tjit::memtime {build 1000} 10
 ;# us 1058.2 allocs 2012.6 frees 1812.1 held 47684 malloc 38416
 ```
+
+What `tjit::memtime` itself allocates is subtracted: an empty script
+reports 0. The first run of a script object includes its compilation to
+bytecode, and the first call of a `proc` or `tjit::proc` its compilation:
+call it once before, and give a `count` for short calls (`us` has the
+clock's resolution, 1 µs). The same script in a variable is compiled once:
+`set s {f $x}; tjit::memtime $s; tjit::memtime $s 100000`.
 
 `Tcl_Obj` structures come from a cache of their own and are not counted
 in `allocs`; their strings and list storage are. The allocation keys need
